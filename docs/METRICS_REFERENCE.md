@@ -9,7 +9,7 @@ it via `conv-mesh-hook metrics`.
 | Profile | Fast-Path Behavior | Best For |
 | :--- | :--- | :--- |
 | `off` | Telemetry recording disabled completely. | Strict minimal setups. |
-| `minimal` (default) | Zero writes on steady-state silent `PreToolUse`; records slow-path safety counters and hot-file leaderboard only. | Everyday multi-agent coding (`< 75 ms` P50 target; `48.687 ms` P50 / `53.648 ms` P95 / `55.541 ms` P99 measured `-I -S -O`, `n=50`). |
+| `minimal` (default) | Zero writes on steady-state silent `PreToolUse`; records slow-path safety counters and hot-file leaderboard only. | Everyday multi-agent coding (`< 75 ms` P50 target; `58.751 ms` RO P50 / `66.543 ms` P95 / `71.017 ms` P99 measured `-I -S -O`, `n=200`). |
 | `finops` | Adds per-turn observation counts for exact KV-cache prefix preservation and estimated injected tokens (`chars / 4`). | Token and prompt-cache optimization. |
 | `hardware` | Tracks peak VRAM deltas, minimum available RAM, and slot contention counters. | Local GPU / ML workstations. |
 | `full` | Enables everything above plus a bounded 256-sample rolling ring for `hook_pretool_p50_ms` and `hook_pretool_p95_ms`. | Hook latency tuning and profiling. |

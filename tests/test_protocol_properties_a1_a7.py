@@ -2,7 +2,7 @@
 """Formal properties regression suite [A1..A7] for conv_mesh.
 
 Pure Python stdlib + conv_mesh.* only. Strict 7-bit ASCII, zero emojis,
-allow_nan=False, and isolated test state under scratch/shm/cm_unit_test_a1_a7_*.
+allow_nan=False, and isolated temporary test state cleaned on teardown.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -24,10 +25,20 @@ from unittest import mock
 
 PKG_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = PKG_ROOT / "src"
-REPO_ROOT = PKG_ROOT.parents[1]
 
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
+
+
+def _make_isolated_work_dir() -> Path:
+    run_tag = f"cm_unit_test_a1_a7_{os.getpid()}_{secrets.token_hex(4)}"
+    if PKG_ROOT.parent.name == "packages" and len(PKG_ROOT.parents) >= 2:
+        shm_root = PKG_ROOT.parents[1] / "scratch" / "shm"
+        if shm_root.is_dir():
+            work_dir = (shm_root / run_tag).resolve()
+            work_dir.mkdir(parents=True, exist_ok=True)
+            return work_dir
+    return Path(tempfile.mkdtemp(prefix=f"{run_tag}_")).resolve()
 
 
 def _rmtree_safe(path: Path) -> None:
@@ -175,11 +186,7 @@ class TestFormalPropertiesA1A7(unittest.TestCase):
     """Deterministic unit proofs for formal mathematical properties A1..A7."""
 
     def setUp(self) -> None:
-        shm_root = REPO_ROOT / "scratch" / "shm"
-        shm_root.mkdir(parents=True, exist_ok=True)
-        run_tag = f"cm_unit_test_a1_a7_{os.getpid()}_{secrets.token_hex(4)}"
-        self.work_dir = (shm_root / run_tag).resolve()
-        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir = _make_isolated_work_dir()
         self.repo_dir = self.work_dir / "repo"
         self.repo_dir.mkdir(parents=True, exist_ok=True)
         (self.repo_dir / "Cargo.lock").write_text("version = 3\n", encoding="ascii")
@@ -571,9 +578,11 @@ class TestFormalPropertiesA1A7(unittest.TestCase):
 
     def test_a5_monotonic_posttool_ttl_fenced_release_manifest_and_worktree_id(self) -> None:
         from conv_mesh.hooks.posttool import handle_post_tool_use
+        from conv_mesh.paths import normalize_canonical_rel_path
         from conv_mesh.sqlite_backend import _compute_file_sha256
 
         cargo_path = self.repo_dir / "Cargo.lock"
+        expected_rel = normalize_canonical_rel_path(cargo_path, self.repo_dir)
         backend = self._make_sqlite_backend(worktree_id="main")
 
         m1 = backend.claim_manifest("Cargo.lock", "cid-a5", ttl_sec=600.0)
@@ -601,7 +610,7 @@ class TestFormalPropertiesA1A7(unittest.TestCase):
         )
 
         snap_after_post = backend.status_snapshot()
-        man_rows = [m for m in snap_after_post["manifests"] if m["canonical_rel_path"] == "cargo.lock"]
+        man_rows = [m for m in snap_after_post["manifests"] if m["canonical_rel_path"] == expected_rel]
         self.assertEqual(len(man_rows), 1)
         after_exp = int(man_rows[0]["expires_ns"])
         self.assertGreaterEqual(after_exp, before_exp)
@@ -620,7 +629,7 @@ class TestFormalPropertiesA1A7(unittest.TestCase):
         self.assertEqual(stale_rel["reason"], "FENCING_TOKEN_MISMATCH")
 
         snap_held = backend.status_snapshot()
-        held_rows = [m for m in snap_held["manifests"] if m["canonical_rel_path"] == "cargo.lock"]
+        held_rows = [m for m in snap_held["manifests"] if m["canonical_rel_path"] == expected_rel]
         self.assertEqual(len(held_rows), 1)
         self.assertEqual(int(held_rows[0]["fencing_token"]), t2)
 
@@ -635,7 +644,8 @@ class TestFormalPropertiesA1A7(unittest.TestCase):
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         try:
             wt_rows = conn.execute(
-                "SELECT worktree_id, owner_cid FROM file_leases WHERE canonical_rel_path = 'cargo.lock' ORDER BY worktree_id ASC"
+                "SELECT worktree_id, owner_cid FROM file_leases WHERE canonical_rel_path = ? ORDER BY worktree_id ASC",
+                (expected_rel,),
             ).fetchall()
         finally:
             conn.close()

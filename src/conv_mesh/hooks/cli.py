@@ -792,6 +792,13 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
         except Exception:
             shared_physical_gpu_warning = ""
 
+    vram_telemetry_warning = ""
+    if sys.platform == "darwin" and not gpu_probe_tool:
+        vram_telemetry_warning = (
+            "UNSUPPORTED_VRAM_TELEMETRY: macOS IOKit IOAccelerator counter unavailable; "
+            "GPU VRAM leak containment requires physical Apple Silicon IOKit or a custom Tier-B health_provider."
+        )
+
     hardware_synced = hw_profile_synced
     if (
         ns.sync_hw
@@ -861,6 +868,7 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
             "hardware_synced": hardware_synced,
             "gui_path_warning": gui_path_warning,
             "shared_physical_gpu_warning": shared_physical_gpu_warning,
+            "vram_telemetry_warning": vram_telemetry_warning,
             "available_presets": sorted(INIT_PRESETS.keys()),
             "supported_ides": list(SUPPORTED_IDES),
             "detected_ides": detect_present_ides(repo_root),

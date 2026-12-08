@@ -47,6 +47,8 @@ jobs:
           python -O -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Build sdist and wheel
+        env:
+          SOURCE_DATE_EPOCH: "1767225600"
         run: |
           python -m pip install build==1.2.2.post1
           python -m build --outdir dist
@@ -147,18 +149,28 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Download Python package distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-package-distributions
+          path: dist/
+
       - name: Download Profile A plugin bundles and checksums
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: profile-a-plugin-bundles
           path: dist_plugins/
 
-      - name: Upload Profile A ZIPs and SHA256SUMS.txt to GitHub Release
+      - name: Upload wheel, sdist, Profile A ZIPs, and SHA256SUMS.txt to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           gh release upload "${{ github.event.release.tag_name }}" \
+            --repo "${{ github.repository }}" \
+            dist/*.whl \
+            dist/*.tar.gz \
             dist_plugins/conv-mesh-plugin-win.zip \
             dist_plugins/conv-mesh-plugin-unix.zip \
             dist_plugins/SHA256SUMS.txt \

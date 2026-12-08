@@ -84,6 +84,7 @@ if TYPE_CHECKING:
 SESSION_ENV_VARS: Tuple[str, ...] = (
     "CONV_MESH_HOLDER_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
     "GEMINI_CLI_SESSION_ID",
     "CURSOR_COMPOSER_ID",
@@ -571,7 +572,7 @@ def adapt_hook_output(
             }
         if schema == "cursor":
             add_ctx = str(result.get("additionalContext") or "").strip()
-            return {"agentMessage": add_ctx} if add_ctx else {}
+            return {"agent_message": add_ctx, "agentMessage": add_ctx} if add_ctx else {}
         if schema in ("codex", "goose", "vscode"):
             add_ctx = str(result.get("additionalContext") or "").strip()
             return {"additionalContext": add_ctx} if add_ctx else {}
@@ -631,12 +632,17 @@ def adapt_hook_output(
         perm = "deny" if dec == "deny" else ("ask" if dec in ("ask", "force_ask") else "allow")
         out_cur: Dict[str, Any] = {"permission": perm}
         if result.get("reason"):
-            out_cur["userMessage"] = str(result["reason"])
-            out_cur["agentMessage"] = str(result["reason"])
+            reason_s = str(result["reason"])
+            out_cur["user_message"] = reason_s
+            out_cur["agent_message"] = reason_s
+            out_cur["userMessage"] = reason_s
+            out_cur["agentMessage"] = reason_s
         add_ctx = str(result.get("additionalContext") or "").strip()
         if add_ctx:
-            prev = str(out_cur.get("agentMessage") or "").strip()
-            out_cur["agentMessage"] = f"{prev} | {add_ctx}" if prev else add_ctx
+            prev = str(out_cur.get("agent_message") or "").strip()
+            combined = f"{prev} | {add_ctx}" if prev else add_ctx
+            out_cur["agent_message"] = combined
+            out_cur["agentMessage"] = combined
         return out_cur
 
     if schema in ("codex", "goose", "vscode"):

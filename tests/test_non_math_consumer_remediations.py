@@ -496,6 +496,71 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
                 exp_sha, fname = ln.split("  ", 1)
                 self.assertEqual(hashlib.sha256((zip_out / fname).read_bytes()).hexdigest(), exp_sha)
 
+    def test_08_exp075_wire_cursor_macos_iokit_and_publish_workflow_guards(self) -> None:
+        from conv_mesh.health import (
+            AutoGpuHealthProvider,
+            _parse_darwin_iokit_vram_output,
+            sample_generic_gpu_vram_mb,
+        )
+        from conv_mesh.hooks.wire_adapter import SESSION_ENV_VARS, adapt_hook_output
+
+        # Q09: CLAUDE_CODE_SESSION_ID in SESSION_ENV_VARS and dual snake/camel Cursor schema
+        self.assertIn("CLAUDE_CODE_SESSION_ID", SESSION_ENV_VARS)
+        cur_out = adapt_hook_output(
+            {"hook_event_name": "preToolUse", "conversation_id": "cur-1", "cursor_version": "1.0"},
+            {"decision": "deny", "reason": "LOCKED", "additionalContext": "hold"},
+        )
+        self.assertEqual(cur_out.get("permission"), "deny")
+        self.assertEqual(cur_out.get("user_message"), "LOCKED")
+        self.assertEqual(cur_out.get("agent_message"), "LOCKED | hold")
+        self.assertEqual(cur_out.get("userMessage"), "LOCKED")
+        self.assertEqual(cur_out.get("agentMessage"), "LOCKED | hold")
+        cur_post = adapt_hook_output(
+            {"hook_event_name": "postToolUse", "conversation_id": "cur-1", "cursor_version": "1.0"},
+            {"additionalContext": "note"},
+            hook_event="PostToolUse",
+        )
+        self.assertEqual(cur_post.get("agent_message"), "note")
+        self.assertEqual(cur_post.get("agentMessage"), "note")
+
+        # Q12: macOS IOKit parser + honest UNSUPPORTED_VRAM_TELEMETRY on headless VMs
+        parsed = _parse_darwin_iokit_vram_output(
+            '  "PerformanceStatistics" = {"inUseSystemMemory"=536870912,"allocSystemMemory"=1073741824}\n'
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["backend"], "macos-iokit")
+        self.assertAlmostEqual(parsed["used_mb"], 512.0, places=2)
+        self.assertTrue(parsed["telemetry_supported"])
+
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch("shutil.which", return_value=None):
+            mac_snap = sample_generic_gpu_vram_mb("auto")
+            self.assertIsNotNone(mac_snap)
+            self.assertFalse(mac_snap.get("telemetry_supported"))
+            self.assertEqual(mac_snap.get("warning"), "UNSUPPORTED_VRAM_TELEMETRY")
+            hp_mac = AutoGpuHealthProvider(gpu_backend="macos-unified", ram_sampler=lambda: 16384.0)
+            res_mac = hp_mac.evaluate_slot_release_health("mac0:gpu_train", baseline_vram_mb=None)
+            self.assertTrue(res_mac.clean, res_mac.reason)
+            self.assertEqual(res_mac.reason, "UNSUPPORTED_VRAM_TELEMETRY")
+            # Real macOS IOKit leak (> 64 MB delta) MUST taint cleanly
+            hp_iokit_leak = AutoGpuHealthProvider(
+                vram_sampler=lambda: {"backend": "macos-iokit", "used_mb": 1024.0, "total_mb": None, "unified_memory": True, "telemetry_supported": True},
+                ram_sampler=lambda: 16384.0,
+            )
+            res_leak = hp_iokit_leak.evaluate_slot_release_health("mac0:gpu_train", baseline_vram_mb=256.0)
+            self.assertFalse(res_leak.clean)
+            self.assertEqual(res_leak.state, "TAINTED_RECOVERY")
+
+        # Q02: publish-pypi.yml attach-release-assets uploads all 4 dists with --repo and SOURCE_DATE_EPOCH
+        pub_yml = (PKG_ROOT / ".github" / "workflows" / "publish-pypi.yml").read_text(encoding="utf-8")
+        self.assertIn("SOURCE_DATE_EPOCH", pub_yml)
+        attach = pub_yml.split("attach-release-assets:")[1]
+        self.assertIn("--repo", attach)
+        self.assertIn("python-package-distributions", attach)
+        self.assertIn("dist/*.whl", attach)
+        self.assertIn("dist/*.tar.gz", attach)
+        manifest_in = (PKG_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+        self.assertIn("PATRONS.md", manifest_in)
+
 
 if __name__ == "__main__":
     unittest.main()

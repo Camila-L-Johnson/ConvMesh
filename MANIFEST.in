@@ -9,11 +9,12 @@ include CONTRIBUTING.md
 include ECOSYSTEM.md
 include FUNDING.md
 include GOVERNANCE.md
+include PATRONS.md
 include SECURITY.md
 include SUPPORT.md
 recursive-include plugin_bundle *
 recursive-include docs *
 recursive-include benchmarks *.py
 recursive-include scripts *.py
-recursive-include tests *.py
+recursive-include tests *.py *.mjs
 global-exclude __pycache__ *.py[cod] *.tmp *.bak

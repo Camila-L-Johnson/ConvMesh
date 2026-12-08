@@ -146,7 +146,7 @@ and universal skills, and verify diagnostics:
 
 ```sh
 conv-mesh-hook audit . --markdown
-conv-mesh-hook init . --preset multi-agent --ide auto --with-skills
+conv-mesh-hook init . --preset multi-agent --ide auto --with-skills --resolve-paths
 conv-mesh-hook doctor .
 ```
 
@@ -219,8 +219,9 @@ conv-mesh-hook metrics . --format markdown
   pure-stdlib NATS JetStream, paired with an unread-once `.mailbox_open` wakeup
   sidecar so prompt prefix caches stay intact on idle turns.
 - **Opt-In GPU Health Checks**: Enable pure-stdlib VRAM baseline tracking with
-  machine-local `CONV_MESH_GPU_PROBE=auto|nvidia|amd|rocm|pdh` (including
-  Windows PDH fallback for AMD/Intel GPUs without CLI tools, or
+  machine-local `CONV_MESH_GPU_PROBE=auto|nvidia|amd|rocm|pdh|linux-drm|macos-iokit`
+  (Windows PDH for AMD/Intel GPUs, Linux DRM sysfs, macOS IOKit `IOAccelerator`
+  with explicit `UNSUPPORTED_VRAM_TELEMETRY` warning on headless VMs, or
   `conv_mesh.health:AutoGpuHealthProvider`). Leaked VRAM transitions the slot to
   `TAINTED_RECOVERY` and blocks subsequent peers until a clean health check
   clears the fault.

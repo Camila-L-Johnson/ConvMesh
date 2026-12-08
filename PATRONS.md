@@ -6,7 +6,7 @@ routed through a transparent fiscal host.
 
 ## Active Institutional Patrons
 
-No institutional patrons have been onboarded yet for the `1.1.x` release line.
+No institutional patrons have been onboarded yet for the `1.2.x` release line.
 
 ## Recognition Policy
 

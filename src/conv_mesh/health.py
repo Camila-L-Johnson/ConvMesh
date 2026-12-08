@@ -1573,8 +1573,57 @@ def _sample_linux_drm_vram_mb(drm_root: Path = Path("/sys/class/drm")) -> Option
         return None
 
 
+def _parse_darwin_iokit_vram_output(stdout: str) -> Optional[Dict[str, Any]]:
+    """Parse `ioreg -r -c IOAccelerator` output for Apple Silicon unified GPU memory."""
+    total_bytes = 0
+    matched = 0
+    for m in re.finditer(r'"inUseSystemMemory"\s*=\s*(\d+)', str(stdout or "")):
+        try:
+            val = int(m.group(1))
+        except ValueError:
+            continue
+        if val >= 0:
+            total_bytes += val
+            matched += 1
+    if matched == 0:
+        return None
+    return {
+        "backend": "macos-iokit",
+        "used_mb": round(total_bytes / (1024.0 * 1024.0), 2),
+        "total_mb": None,
+        "unified_memory": True,
+        "telemetry_supported": True,
+        "gpu_count": float(matched),
+    }
+
+
+def _sample_darwin_iokit_vram_mb(timeout_sec: float = 1.5) -> Optional[Dict[str, Any]]:
+    """Sample macOS IOAccelerator inUseSystemMemory via pure stdlib ioreg."""
+    if sys.platform != "darwin":
+        return None
+    exe = shutil.which("ioreg")
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run(
+            [exe, "-r", "-c", "IOAccelerator"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.2, min(3.0, float(timeout_sec))),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_darwin_iokit_vram_output(proc.stdout or "")
+
+
 def detect_gpu_probe_tool(*, include_os_native: bool = True) -> str:
-    """Return the first available generic GPU probe backend (CLI, Windows PDH, or Linux DRM)."""
+    """Return the first available generic GPU probe backend (CLI, Windows PDH, Linux DRM, or macOS IOKit)."""
     for tool in ("nvidia-smi", "amd-smi", "rocm-smi"):
         if shutil.which(tool):
             return tool
@@ -1583,6 +1632,8 @@ def detect_gpu_probe_tool(*, include_os_native: bool = True) -> str:
             return "windows-pdh"
         if sys.platform.startswith("linux") and _sample_linux_drm_vram_mb() is not None:
             return "linux-drm"
+        if sys.platform == "darwin" and _sample_darwin_iokit_vram_mb() is not None:
+            return "macos-iokit"
     return ""
 
 
@@ -1798,7 +1849,7 @@ def sample_generic_gpu_vram_mb(
         order = ("windows-pdh",)
     elif eff_backend in ("linux-drm", "drm"):
         order = ("linux-drm",)
-    elif eff_backend == "macos-unified":
+    elif eff_backend in ("macos-unified", "macos-iokit", "iokit"):
         order = ("macos-unified",)
     else:
         return None
@@ -1869,12 +1920,17 @@ def sample_generic_gpu_vram_mb(
             if drm_snap is not None:
                 return drm_snap
         elif kind == "macos-unified":
-            if sys.platform == "darwin" or eff_backend == "macos-unified":
+            if sys.platform == "darwin" or eff_backend in ("macos-unified", "macos-iokit", "iokit"):
+                iokit_snap = _sample_darwin_iokit_vram_mb(eff_timeout)
+                if iokit_snap is not None:
+                    return iokit_snap
                 return {
                     "backend": "macos-unified",
                     "used_mb": 0.0,
                     "total_mb": None,
                     "unified_memory": True,
+                    "telemetry_supported": False,
+                    "warning": "UNSUPPORTED_VRAM_TELEMETRY",
                 }
     return None
 
@@ -2025,8 +2081,16 @@ class AutoGpuHealthProvider(NeutralHealthProvider):
                         matched_key = (str(slot_key), latest[0])
                         base_mb = latest[1]
 
+        unsupported_vram_telemetry = (
+            snap.get("telemetry_supported") is False
+            and bool(snap.get("unified_memory"))
+            and math.isfinite(used_mb)
+            and used_mb == 0.0
+        )
         force_reason = ""
-        if base_mb is not None:
+        if unsupported_vram_telemetry and self._max_absolute_vram_mb == 0.0:
+            delta_mb = 0.0
+        elif base_mb is not None:
             delta_mb = max(0.0, used_mb - base_mb)
         elif self._max_absolute_vram_mb > 0.0:
             delta_mb = max(0.0, used_mb - self._max_absolute_vram_mb)
@@ -2097,6 +2161,16 @@ class AutoGpuHealthProvider(NeutralHealthProvider):
             max_vram_delta_mb=self._max_vram_delta_mb,
             min_ram_avail_mb=self._min_ram_avail_mb,
         )
+        if unsupported_vram_telemetry and res.clean:
+            res = HealthCheckResult(
+                clean=True,
+                state=res.state,
+                vram_delta_mb=0.0,
+                ram_avail_mb=res.ram_avail_mb,
+                isolation_viol=res.isolation_viol,
+                reason="UNSUPPORTED_VRAM_TELEMETRY",
+                checked_ns=ts_ns,
+            )
         if consume and res.clean and matched_key is not None:
             with self._lock:
                 self._baselines.pop(matched_key, None)
@@ -2166,6 +2240,8 @@ def create_default_health_provider(config: object = None) -> Any:
         "linux-drm",
         "drm",
         "macos-unified",
+        "macos-iokit",
+        "iokit",
     ):
         max_delta = _parse_optional_nonneg_float(os.environ.get("CONV_MESH_GPU_MAX_VRAM_DELTA_MB"), 64.0)
         max_abs = _parse_optional_nonneg_float(os.environ.get("CONV_MESH_GPU_MAX_VRAM_MB"), 0.0)
