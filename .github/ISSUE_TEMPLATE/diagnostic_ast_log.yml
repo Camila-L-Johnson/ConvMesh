@@ -1,0 +1,37 @@
+name: Diagnostic / Scrubbed AST Log Report
+description: Submit a user-inspected, zero-code scrubbed conv-mesh-diag/v1 bundle
+title: "[diag] "
+labels: ["diagnostic", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `conv-mesh` never collects or transmits telemetry. To report an IDE
+        hook, AST symbol-advisory, or concurrency issue without sharing source
+        code, run:
+        ```sh
+        conv-mesh-hook support-bundle .
+        ```
+        Inspect the generated plain-text JSON file first (default `--redact strict`
+        copies zero source code, zero filenames, zero usernames, and zero symbol
+        identifiers; max 128 KiB).
+  - type: textarea
+    id: summary
+    attributes:
+      label: Markdown Triage Header (from support-bundle output)
+      description: Paste the summary header printed by `conv-mesh-hook support-bundle`.
+    validations:
+      required: true
+  - type: textarea
+    id: bundle
+    attributes:
+      label: Scrubbed conv-mesh-diag/v1 JSON Bundle (or drag-and-drop file)
+      description: Confirm `privacy_audit.self_audit_passed` is true before posting.
+    validations:
+      required: false
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true

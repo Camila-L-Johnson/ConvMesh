@@ -1,0 +1,471 @@
+"""Strictly read-only multi-agent workspace readiness auditor for conv-mesh.
+
+Pure Python 3.11+ stdlib. Inspects a repository and computes a 0-100 readiness
+score across 8 checks without creating or modifying any files on disk.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_INSTRUCTION_CANDIDATES: Tuple[str, ...] = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".github/copilot-instructions.md",
+    ".goosehints",
+)
+
+_COMMON_LOCKFILES: Tuple[str, ...] = (
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "uv.lock",
+    "poetry.lock",
+    "go.sum",
+    "Gemfile.lock",
+    "composer.lock",
+    "flake.lock",
+)
+
+_EXTRA_SCHEMA_CANDIDATES: Tuple[str, ...] = (
+    "prisma/schema.prisma",
+    "alembic.ini",
+)
+
+_HOOK_CONFIG_CANDIDATES: Tuple[str, ...] = (
+    ".agents/hooks.json",
+    ".claude/settings.local.json",
+    ".claude/settings.json",
+    ".gemini/settings.json",
+    ".cursor/hooks.json",
+)
+
+
+def detect_repo_stacks(repo_root: Path, *, has_gpu_cli: Optional[bool] = None) -> List[str]:
+    """Auto-detect programming and infrastructure stacks present in repo_root."""
+    root = Path(repo_root).expanduser().resolve()
+    stacks: List[str] = []
+
+    if any((root / f).is_file() for f in ("Cargo.toml", "Cargo.lock")):
+        stacks.append("rust")
+    if any((root / f).is_file() for f in ("pyproject.toml", "setup.py", "requirements.txt", "uv.lock", "poetry.lock")):
+        stacks.append("python")
+    if any((root / f).is_file() for f in ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock")):
+        stacks.append("node")
+    if any((root / f).is_file() for f in ("go.mod", "go.sum")):
+        stacks.append("go")
+    if any((root / f).is_file() for f in ("Dockerfile", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")):
+        stacks.append("docker")
+
+    gpu_flag = has_gpu_cli
+    if gpu_flag is None:
+        gpu_flag = any(bool(shutil.which(cmd)) for cmd in ("nvidia-smi", "amd-smi", "rocm-smi"))
+    if not gpu_flag:
+        pp = root / "pyproject.toml"
+        if pp.is_file():
+            try:
+                txt = pp.read_text(encoding="utf-8", errors="ignore").lower()
+                if any(tok in txt for tok in ("torch", "deepspeed", "accelerate", "cuda", "rocm")):
+                    gpu_flag = True
+            except OSError:
+                pass
+    if gpu_flag:
+        stacks.append("gpu")
+    return stacks
+
+
+def recommend_preset(stacks: Sequence[str]) -> str:
+    s = set(stacks)
+    if "python" in s and "rust" in s:
+        return "polyglot-ml"
+    if "python" in s and "gpu" in s and len(s - {"python", "gpu", "docker"}) == 0:
+        return "python-gpu"
+    if "python" in s and "gpu" in s:
+        return "polyglot-ml"
+    langs = s & {"rust", "python", "node", "go"}
+    if len(langs) >= 2:
+        return "multi-agent"
+    if "rust" in s:
+        return "rust-cargo"
+    if "node" in s:
+        return "node-monorepo"
+    if "go" in s:
+        return "go-service"
+    if "docker" in s:
+        return "docker-compose"
+    return "multi-agent"
+
+
+def _grade_from_score(score: int) -> str:
+    if score >= 90:
+        return "A"
+    if score >= 75:
+        return "B"
+    if score >= 60:
+        return "C"
+    return "D"
+
+
+def _inspect_hook_configs(root: Path) -> Tuple[bool, bool, List[str]]:
+    found_any = False
+    found_fast = False
+    sources: List[str] = []
+    for rel in _HOOK_CONFIG_CANDIDATES:
+        fp = root / rel
+        if not fp.is_file():
+            continue
+        try:
+            raw = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "conv-mesh-hook" in raw or "run_hook.py" in raw:
+            found_any = True
+            sources.append(rel)
+            if ("-S" in raw and "-O" in raw) or "run_hook.py" in raw:
+                found_fast = True
+    return found_any, found_fast, sources
+
+
+def _inspect_installed_skills_and_rules(root: Path) -> Tuple[bool, List[str]]:
+    found: List[str] = []
+    for rel in (
+        ".agents/skills/conv_mesh/SKILL.md",
+        ".claude/skills/conv_mesh/SKILL.md",
+        ".gemini/skills/conv_mesh/SKILL.md",
+        ".cursor/rules/conv-mesh.mdc",
+    ):
+        if (root / rel).is_file():
+            found.append(rel)
+    for rel in (".github/copilot-instructions.md", ".goosehints", "AGENTS.md"):
+        fp = root / rel
+        if fp.is_file():
+            try:
+                if "<!-- conv-mesh:start -->" in fp.read_text(encoding="utf-8", errors="ignore"):
+                    found.append(rel)
+            except OSError:
+                pass
+    return bool(found), found
+
+
+def audit_workspace(
+    project_root: Path | str = ".",
+    *,
+    data_dir: Optional[Path | str] = None,
+    gpu_probe_tool_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run all 8 read-only workspace readiness checks and return a 0-100 report."""
+    from conv_mesh.config import load_config
+    from conv_mesh.hooks.ide_installers import detect_present_ides
+    from conv_mesh.paths import resolve_db_path, resolve_git_common_dir
+    from conv_mesh.worktree_queue import check_git_version
+
+    root = Path(project_root).expanduser().resolve()
+    git_info = resolve_git_common_dir(root)
+    git_ok, git_ver, git_msg = check_git_version(root)
+
+    gpu_tool = ""
+    if gpu_probe_tool_override is not None:
+        gpu_tool = str(gpu_probe_tool_override).strip()
+    else:
+        for cand in ("nvidia-smi", "amd-smi", "rocm-smi"):
+            if shutil.which(cand):
+                gpu_tool = cand
+                break
+
+    cfg = load_config(root, data_dir=data_dir)
+    db_path = resolve_db_path(root, config=cfg, ensure_exclude=False)
+    detected_ides = detect_present_ides(root)
+    detected_stacks = detect_repo_stacks(root, has_gpu_cli=bool(gpu_tool))
+    rec_preset = recommend_preset(detected_stacks)
+
+    checks: List[Dict[str, Any]] = []
+    recommendations: List[str] = []
+
+    # 1. Git worktree readiness (15 pts)
+    if git_info.is_git_repo and git_ok:
+        c1_pts, c1_status = 15, "pass"
+        c1_detail = f"Git {'.'.join(str(x) for x in git_ver)} ready for merge-tree worktrees."
+    elif git_info.is_git_repo:
+        c1_pts, c1_status = 6, "warn"
+        c1_detail = f"Git repository detected, but version check reported: {git_msg}"
+        recommendations.append("Upgrade Git to >= 2.38 to enable serialized git merge-tree worktree merges.")
+    else:
+        c1_pts, c1_status = 0, "fail"
+        c1_detail = "Not inside a Git repository; linked worktree isolation is unavailable."
+        recommendations.append("Initialize Git (`git init`) to unlock linked worktrees and merge-queue safety.")
+    checks.append(
+        {
+            "id": "git_worktree_readiness",
+            "score": c1_pts,
+            "max_score": 15,
+            "status": c1_status,
+            "detail": c1_detail,
+        }
+    )
+
+    # 2. Config & preset alignment (15 pts)
+    has_toml = bool(cfg.config_path and Path(cfg.config_path).is_file())
+    has_rules = len(cfg.command_rules) > 0
+    if has_toml and has_rules:
+        c2_pts, c2_status = 15, "pass"
+        c2_detail = f".conv_mesh.toml loaded with {len(cfg.command_rules)} command rule(s)."
+    elif has_toml:
+        c2_pts, c2_status = 8, "warn"
+        c2_detail = ".conv_mesh.toml exists but defines no [[hooks.command_rules]] for heavy local commands."
+        recommendations.append(
+            f"Run `conv-mesh-hook init . --preset {rec_preset} --force` or add [[hooks.command_rules]] for {detected_stacks or ['your stack']}."
+        )
+    else:
+        c2_pts, c2_status = 0, "fail"
+        c2_detail = f"No .conv_mesh.toml found; recommended preset for detected stacks ({', '.join(detected_stacks) or 'generic'}): {rec_preset}."
+        recommendations.append(f"Bootstrap `.conv_mesh.toml` via `conv-mesh-hook init . --preset {rec_preset}`.")
+    checks.append(
+        {
+            "id": "config_and_preset_alignment",
+            "score": c2_pts,
+            "max_score": 15,
+            "status": c2_status,
+            "detail": c2_detail,
+        }
+    )
+
+    # 3. Lockfile & manifest OCC coverage (15 pts)
+    eff_mans = {m.lower() for m in cfg.effective_manifests}
+    present_locks = [lf for lf in _COMMON_LOCKFILES if (root / lf).is_file()]
+    present_extra = [ex for ex in _EXTRA_SCHEMA_CANDIDATES if (root / ex).is_file()]
+    uncovered = [p for p in (present_locks + present_extra) if p.lower() not in eff_mans]
+    if not uncovered:
+        c3_pts, c3_status = 15, "pass"
+        c3_detail = (
+            f"All {len(present_locks) + len(present_extra)} detected lockfile/schema manifest(s) covered by SHA-256 OCC."
+            if (present_locks or present_extra)
+            else "Default lockfile OCC protection active (10 standard lockfile names)."
+        )
+    else:
+        c3_pts, c3_status = 8, "warn"
+        c3_detail = f"Uncovered repo manifests detected: {', '.join(uncovered)}."
+        recommendations.append(f"Add {uncovered} under `[manifests] extra_paths` in `.conv_mesh.toml`.")
+    checks.append(
+        {
+            "id": "lockfile_occ_coverage",
+            "score": c3_pts,
+            "max_score": 15,
+            "status": c3_status,
+            "detail": c3_detail,
+        }
+    )
+
+    # 4. Always-loaded instruction prompt budget (15 pts)
+    instr_sizes: Dict[str, int] = {}
+    for rel in _INSTRUCTION_CANDIDATES:
+        fp = root / rel
+        if fp.is_file():
+            try:
+                instr_sizes[rel] = int(fp.stat().st_size)
+            except OSError:
+                pass
+    max_instr = max(instr_sizes.values()) if instr_sizes else 0
+    if max_instr <= 8192:
+        c4_pts, c4_status = 15, "pass"
+        c4_detail = (
+            f"All root instruction files fit <= 8 KB (max={max_instr} B), keeping prompt prefix caches lean."
+            if instr_sizes
+            else "No oversized root instruction files detected."
+        )
+    elif max_instr <= 24576:
+        c4_pts, c4_status = 9, "warn"
+        biggest = max(instr_sizes.items(), key=lambda kv: kv[1])
+        c4_detail = f"Instruction file '{biggest[0]}' is {biggest[1]} B (> 8 KB); consider progressive-disclosure skills."
+        recommendations.append(
+            f"Trim '{biggest[0]}' below 8 KB by moving long reference procedures into on-demand SKILL.md files."
+        )
+    else:
+        c4_pts, c4_status = 3, "fail"
+        biggest = max(instr_sizes.items(), key=lambda kv: kv[1])
+        c4_detail = f"Instruction file '{biggest[0]}' is {biggest[1]} B (> 24 KB truncation and KV-cache bloat risk)."
+        recommendations.append(
+            f"Split '{biggest[0]}' ({biggest[1]} B) into compact root rules (< 4 KB) plus progressive-disclosure SKILL.md modules."
+        )
+    checks.append(
+        {
+            "id": "instruction_prompt_budget",
+            "score": c4_pts,
+            "max_score": 15,
+            "status": c4_status,
+            "detail": c4_detail,
+            "files": instr_sizes,
+        }
+    )
+
+    # 5. Hook startup profile (10 pts)
+    has_hook, has_fast_hook, hook_sources = _inspect_hook_configs(root)
+    if has_fast_hook:
+        c5_pts, c5_status = 10, "pass"
+        c5_detail = f"Fast -S -O / direct hook invocation configured in {', '.join(hook_sources)}."
+    elif has_hook:
+        c5_pts, c5_status = 7, "pass"
+        c5_detail = f"conv-mesh hooks configured in {', '.join(hook_sources)} (Profile B CLI entrypoint)."
+    else:
+        c5_pts, c5_status = 0, "warn"
+        c5_detail = "No workspace IDE lifecycle hooks wired for conv-mesh yet."
+        recommendations.append("Wire non-destructive IDE hooks via `conv-mesh-hook init . --ide auto --with-skills`.")
+    checks.append(
+        {
+            "id": "hook_startup_profile",
+            "score": c5_pts,
+            "max_score": 10,
+            "status": c5_status,
+            "detail": c5_detail,
+        }
+    )
+
+    # 6. Hardware GPU guard (10 pts)
+    if not gpu_tool:
+        c6_pts, c6_status = 10, "pass"
+        c6_detail = "No local GPU CLI (nvidia-smi/amd-smi/rocm-smi) detected; CPU-only mode nominal."
+    else:
+        has_hg = len(cfg.health_gated_slots) > 0
+        has_probe_env = bool(os.environ.get("CONV_MESH_GPU_PROBE", "").strip())
+        if has_hg and has_probe_env:
+            c6_pts, c6_status = 10, "pass"
+            c6_detail = f"GPU CLI '{gpu_tool}' guarded by health_gated slots and CONV_MESH_GPU_PROBE."
+        elif has_hg or has_probe_env:
+            c6_pts, c6_status = 6, "warn"
+            c6_detail = f"GPU CLI '{gpu_tool}' partially guarded (health_gated={has_hg}, CONV_MESH_GPU_PROBE={has_probe_env})."
+            recommendations.append("Enable both `[slots.health_gated]` GPU slots and `CONV_MESH_GPU_PROBE=auto` to block cascading VRAM leaks.")
+        else:
+            c6_pts, c6_status = 2, "warn"
+            c6_detail = f"GPU CLI '{gpu_tool}' detected with no health-gated GPU slots configured."
+            recommendations.append("Configure `[slots.health_gated] slots = [\"gpu_train\"]` and set `CONV_MESH_GPU_PROBE=auto`.")
+    checks.append(
+        {
+            "id": "hardware_gpu_guard",
+            "score": c6_pts,
+            "max_score": 10,
+            "status": c6_status,
+            "detail": c6_detail,
+        }
+    )
+
+    # 7. Trust boundary & health posture (10 pts)
+    tainted_slots: List[str] = []
+    if db_path.is_file():
+        try:
+            from conv_mesh.sqlite_backend import SqliteLocalBackend
+
+            eff_prefix = str(getattr(cfg, "table_prefix", "mesh_") or "mesh_").strip() or "mesh_"
+            snap = SqliteLocalBackend(
+                db_path=db_path,
+                project_root=root,
+                config=cfg,
+                table_prefix=eff_prefix,
+            ).status_snapshot()
+            tainted_slots = list(snap.get("tainted_slots") or [])
+        except Exception:
+            tainted_slots = []
+    ignored_keys = list(cfg.untrusted_ignored_keys)
+    c7_pts = 10
+    issues_7: List[str] = []
+    if tainted_slots:
+        c7_pts -= 5
+        issues_7.append(f"active tainted slots: {', '.join(tainted_slots)}")
+        recommendations.append("Inspect GPU/RAM health and clear TAINTED_RECOVERY slots before resuming jobs.")
+    if ignored_keys:
+        c7_pts -= 5
+        issues_7.append(f"untrusted Tier-B keys ignored: {', '.join(ignored_keys)}")
+        recommendations.append("Review `.conv_mesh.toml` and run `conv-mesh-hook trust add .` if Tier-B overrides are intentional.")
+    c7_status = "pass" if c7_pts == 10 else ("warn" if c7_pts >= 5 else "fail")
+    c7_detail = "Trust boundary clean and zero tainted slots." if not issues_7 else "; ".join(issues_7)
+    checks.append(
+        {
+            "id": "trust_boundary_posture",
+            "score": max(0, c7_pts),
+            "max_score": 10,
+            "status": c7_status,
+            "detail": c7_detail,
+        }
+    )
+
+    # 8. IDE & universal skill readiness (10 pts)
+    has_skills, skill_sources = _inspect_installed_skills_and_rules(root)
+    if has_skills and (has_hook or not detected_ides):
+        c8_pts, c8_status = 10, "pass"
+        c8_detail = f"Universal conv-mesh skills/rules installed ({', '.join(skill_sources[:3])})."
+    elif has_skills or has_hook:
+        c8_pts, c8_status = 5, "warn"
+        c8_detail = (
+            f"Partial IDE setup (hooks={has_hook}, skills={has_skills}, detected_ides={detected_ides or ['none']})."
+        )
+        recommendations.append("Run `conv-mesh-hook init . --ide auto --with-skills` to install both hooks and universal skills.")
+    else:
+        c8_pts, c8_status = 0, "warn"
+        c8_detail = f"Universal skills not yet installed (detected IDEs: {', '.join(detected_ides) or 'none'})."
+        recommendations.append("Run `conv-mesh-hook init . --ide auto --with-skills` to install universal skills and IDE configs.")
+    checks.append(
+        {
+            "id": "ide_and_skill_readiness",
+            "score": c8_pts,
+            "max_score": 10,
+            "status": c8_status,
+            "detail": c8_detail,
+        }
+    )
+
+    total_score = sum(int(c["score"]) for c in checks)
+    max_score = sum(int(c["max_score"]) for c in checks)
+    ide_flag = "auto" if detected_ides else "claude-code,vscode"
+    rec_cmd = f"conv-mesh-hook init . --preset {rec_preset} --ide {ide_flag} --with-skills"
+
+    # Deduplicate recommendations while preserving order
+    dedup_recs: List[str] = []
+    for r in recommendations:
+        if r not in dedup_recs:
+            dedup_recs.append(r)
+
+    return {
+        "ok": True,
+        "read_only": True,
+        "score": total_score,
+        "max_score": max_score,
+        "grade": _grade_from_score(total_score),
+        "detected_stacks": detected_stacks,
+        "detected_ides": detected_ides,
+        "recommended_preset": rec_preset,
+        "recommended_command": rec_cmd,
+        "checks": checks,
+        "recommendations": dedup_recs,
+    }
+
+
+def format_audit_markdown(report: Mapping[str, Any]) -> str:
+    """Format a workspace audit report as a concise Markdown scorecard."""
+    score = int(report.get("score", 0))
+    max_score = int(report.get("max_score", 100))
+    grade = str(report.get("grade", "D"))
+    stacks = ", ".join(report.get("detected_stacks") or ()) or "generic"
+    ides = ", ".join(report.get("detected_ides") or ()) or "none detected"
+    lines = [
+        f"### conv-mesh Workspace Readiness Audit: **{score}/{max_score} (Grade {grade})**",
+        "",
+        f"- Detected stacks: `{stacks}` | Detected IDEs: `{ides}`",
+        f"- Recommended setup command: `{report.get('recommended_command', '')}`",
+        "",
+        "| Check | Score | Status | Detail |",
+        "| :--- | ---: | :--- | :--- |",
+    ]
+    for chk in report.get("checks") or ():
+        lines.append(
+            f"| `{chk['id']}` | {chk['score']}/{chk['max_score']} | {str(chk['status']).upper()} | {chk['detail']} |"
+        )
+    recs = report.get("recommendations") or ()
+    if recs:
+        lines.extend(["", "#### Recommended Next Steps", ""])
+        for idx, rec in enumerate(recs, start=1):
+            lines.append(f"{idx}. {rec}")
+    return "\n".join(lines) + "\n"

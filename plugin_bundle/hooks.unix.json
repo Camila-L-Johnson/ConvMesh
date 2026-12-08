@@ -1,0 +1,30 @@
+{
+  "conv-mesh-pretool": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -S -O \"${PLUGIN_ROOT}/hooks/run_hook.py\" pretool",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "conv-mesh-posttool": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -S -O \"${PLUGIN_ROOT}/hooks/run_hook.py\" posttool",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

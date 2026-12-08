@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "conv-mesh"
+version = "1.1.1"
+description = "Zero-dependency cross-IDE, model-agnostic multi-agent coordination core, lifecycle hooks, and MCP server"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Build Tools",
+]
+
+[project.urls]
+Homepage = "https://github.com/Camila-L-Johnson/ConvMesh"
+Repository = "https://github.com/Camila-L-Johnson/ConvMesh"
+Issues = "https://github.com/Camila-L-Johnson/ConvMesh/issues"
+Formal-Verification = "https://github.com/Camila-L-Johnson/ConvMeshFormal"
+
+[project.scripts]
+conv-mesh-mcp = "conv_mesh.mcp.server:main"
+conv-mesh-hook = "conv_mesh.hooks.cli:main"
+conv-mesh-triage = "conv_mesh.triage:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"conv_mesh.mcp" = ["ui/app.html"]
+"conv_mesh.community" = ["skills/*/SKILL.md"]

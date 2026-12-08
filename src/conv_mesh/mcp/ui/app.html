@@ -1,0 +1,1431 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Conv Mesh</title>
+<style>
+:root {
+  --surface-ground: var(--color-background-primary, #07090e);
+  --surface-base: var(--color-background-secondary, #0c1017);
+  --surface-elevated: var(--color-background-tertiary, #131924);
+  --surface-overlay: #1b2333;
+  --border-primary: var(--color-border-primary, #232e42);
+  --border-secondary: var(--color-border-secondary, #172030);
+  --text-primary: var(--color-text-primary, #f1f5f9);
+  --text-secondary: var(--color-text-secondary, #94a3b8);
+  --text-muted: var(--color-text-tertiary, #64748b);
+  --accent-emerald: var(--color-background-success, #10b981);
+  --accent-cyan: #06b6d4;
+  --accent-blue: var(--color-ring-primary, #3b82f6);
+  --accent-amber: var(--color-background-warning, #f59e0b);
+  --accent-rose: var(--color-background-danger, #f43f5e);
+  --cm-font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", sans-serif);
+  --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
+}
+
+html[data-theme="light"] {
+  --surface-ground: var(--color-background-primary, #f8fafc);
+  --surface-base: var(--color-background-secondary, #ffffff);
+  --surface-elevated: var(--color-background-tertiary, #f1f5f9);
+  --surface-overlay: #e2e8f0;
+  --border-primary: var(--color-border-primary, #cbd5e1);
+  --border-secondary: var(--color-border-secondary, #e2e8f0);
+  --text-primary: var(--color-text-primary, #0f172a);
+  --text-secondary: var(--color-text-secondary, #475569);
+  --text-muted: var(--color-text-tertiary, #64748b);
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--surface-ground);
+  color: var(--text-primary);
+  font-family: var(--cm-font-sans);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-x: hidden;
+}
+.app-shell { display: flex; flex-direction: column; min-height: 100vh; padding: 10px 12px 16px; gap: 10px; }
+.topbar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 10px 12px; background: var(--surface-base);
+  border: 1px solid var(--border-primary); border-radius: 8px;
+}
+.brand { display: flex; flex-direction: column; gap: 2px; }
+.brand-title { font-size: 14px; font-weight: 700; letter-spacing: 0.02em; display: flex; align-items: center; gap: 8px; }
+.brand-sub { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.btn {
+  appearance: none; border: 1px solid var(--border-primary); background: var(--surface-elevated);
+  color: var(--text-primary); border-radius: 6px; padding: 5px 9px; font-size: 11px;
+  font-weight: 600; cursor: pointer; transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.btn:hover:not(:disabled) { border-color: var(--accent-blue); background: var(--surface-overlay); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-primary { border-color: rgba(59, 130, 246, 0.55); background: rgba(59, 130, 246, 0.16); }
+.btn-danger { border-color: rgba(244, 63, 94, 0.5); background: rgba(244, 63, 94, 0.12); }
+.btn-armed { border-color: rgba(245, 158, 11, 0.85); background: rgba(245, 158, 11, 0.24); color: #fef3c7; }
+.btn-ok { border-color: rgba(16, 185, 129, 0.5); background: rgba(16, 185, 129, 0.12); }
+.badge {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 4px;
+  font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  border: 1px solid var(--border-primary); background: var(--surface-elevated); color: var(--text-secondary);
+}
+.badge-ok { color: #34d399; border-color: rgba(16, 185, 129, 0.4); background: rgba(16, 185, 129, 0.12); }
+.badge-warn { color: #fbbf24; border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.12); }
+.badge-bad { color: #fb7185; border-color: rgba(244, 63, 94, 0.4); background: rgba(244, 63, 94, 0.12); }
+.badge-info { color: #38bdf8; border-color: rgba(6, 182, 212, 0.4); background: rgba(6, 182, 212, 0.12); }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.kpi-card { background: var(--surface-base); border: 1px solid var(--border-primary); border-radius: 7px; padding: 8px 10px; }
+.kpi-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
+.kpi-val { font-family: var(--font-mono); font-size: 14px; font-weight: 700; margin-top: 2px; }
+.kpi-sub { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); margin-top: 2px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--border-primary); padding-bottom: 6px; }
+.tab-btn {
+  appearance: none; border: 1px solid transparent; background: transparent; color: var(--text-secondary);
+  padding: 5px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.tab-btn.active { color: var(--text-primary); background: var(--surface-elevated); border-color: var(--border-primary); }
+.panel { display: none; flex-direction: column; gap: 10px; }
+.panel.active { display: flex; }
+.card { background: var(--surface-base); border: 1px solid var(--border-primary); border-radius: 8px; padding: 10px 12px; }
+.card-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.card-title { font-size: 12px; font-weight: 700; letter-spacing: 0.02em; }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; }
+.form-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.input, .select {
+  width: 100%; background: var(--surface-elevated); color: var(--text-primary);
+  border: 1px solid var(--border-primary); border-radius: 5px; padding: 5px 8px;
+  font-family: var(--font-mono); font-size: 11px;
+}
+.input:focus, .select:focus { outline: none; border-color: var(--accent-blue); }
+.field { flex: 1 1 130px; display: flex; flex-direction: column; gap: 3px; }
+.field label { font-size: 10px; color: var(--text-secondary); font-family: var(--font-mono); }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 11px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border-secondary); vertical-align: top; }
+th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform: uppercase; }
+.mono { font-family: var(--font-mono); }
+.muted { color: var(--text-secondary); }
+.status-bar {
+  font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary);
+  padding: 6px 10px; background: var(--surface-base); border: 1px solid var(--border-primary);
+  border-radius: 6px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.hidden { display: none !important; }
+.list-stack { display: flex; flex-direction: column; gap: 6px; }
+.item-box { background: var(--surface-elevated); border: 1px solid var(--border-secondary); border-radius: 6px; padding: 7px 9px; }
+.item-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<div class="app-shell" id="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-title">
+        <span>Conv Mesh</span>
+        <span id="badge-conn" class="badge badge-warn">INIT</span>
+        <span id="badge-trust" class="badge badge-info">PASSIVE</span>
+      </div>
+      <div class="brand-sub" id="header-meta">awaiting host handshake</div>
+    </div>
+    <div class="toolbar">
+      <select id="workspace-select" class="input" style="width:185px" title="Active Workspace Root">
+        <option value="">Workspace: active</option>
+      </select>
+      <select id="live-peer-select" class="input" style="width:160px" title="Active Peer Identity (CID)">
+        <option value="">Peer: auto (conv-ui)</option>
+      </select>
+      <select id="auto-refresh-select" class="input" style="width:92px" title="Digest-gated auto-refresh">
+        <option value="0">Auto: Off</option>
+        <option value="5000">Auto: 5s</option>
+        <option value="15000">Auto: 15s</option>
+      </select>
+      <input id="filter-input" class="input" style="width:135px" type="text" placeholder="Filter cid / slot / branch">
+      <button id="btn-reap-expired" class="btn" type="button" title="Evict expired slots and mailbox rows">Reap Expired</button>
+      <button id="btn-refresh" class="btn btn-primary" type="button">Refresh</button>
+      <button id="btn-send-msg" class="btn hidden" type="button">Send Summary</button>
+      <button id="btn-attach-ctx" class="btn hidden" type="button">Attach Context</button>
+    </div>
+  </header>
+
+  <section class="kpi-grid" id="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Compute Slots</div>
+      <div class="kpi-val" id="kpi-slots">0 held</div>
+      <div class="kpi-sub" id="kpi-slots-sub">Tainted: 0 | Waiters: 0</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Node Health</div>
+      <div class="kpi-val" id="kpi-health">ALLOW</div>
+      <div class="kpi-sub" id="kpi-health-sub">RAM -- | Node --</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Worktrees &amp; Queue</div>
+      <div class="kpi-val" id="kpi-wt">0 worktrees</div>
+      <div class="kpi-sub" id="kpi-mq">Merge queue: 0</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Peer Mailbox</div>
+      <div class="kpi-val" id="kpi-mailbox">0 open Q&amp;A</div>
+      <div class="kpi-sub" id="kpi-peers">Active peers: 0</div>
+    </div>
+  </section>
+
+  <nav class="tabs" id="tab-bar">
+    <button class="tab-btn active" data-tab="slots" type="button">Slots &amp; Health</button>
+    <button class="tab-btn" data-tab="worktrees" type="button">Worktrees &amp; Merge Queue</button>
+    <button class="tab-btn" data-tab="mailbox" type="button">Peer Mailbox</button>
+    <button class="tab-btn" data-tab="metrics" type="button">Metrics</button>
+  </nav>
+
+  <main>
+    <section id="panel-slots" class="panel active">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Compute Slots</span>
+            <span id="slots-status-badge" class="badge badge-ok">NOMINAL</span>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="claim-slot-input">Slot Name</label>
+              <input id="claim-slot-input" class="input" type="text" placeholder="docker">
+            </div>
+            <div class="field">
+              <label for="claim-slot-intent">Intent</label>
+              <input id="claim-slot-intent" class="input" type="text" placeholder="UI slot claim">
+            </div>
+            <div class="field" style="flex:0 0 auto;justify-content:flex-end">
+              <button id="btn-claim-slot" class="btn btn-ok" type="button">Claim Slot</button>
+            </div>
+          </div>
+          <div id="compute-slots-list" class="list-stack"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Node Health &amp; Config</span>
+            <span id="node-id-badge" class="badge badge-info">LOCAL</span>
+          </div>
+          <div id="multi-node-health-cards" class="kpi-grid" style="margin-bottom:8px"></div>
+          <div id="node-health-box" class="list-stack"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Hard-Exclusive Manifests &amp; Advisory File Leases</span>
+          <span id="leases-count-badge" class="badge">0</span>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="manifest-cid">Owner CID</label>
+            <input id="manifest-cid" class="input" type="text" placeholder="conv-ui">
+          </div>
+          <div class="field">
+            <label for="manifest-path-input">Manifest Path</label>
+            <input id="manifest-path-input" class="input" type="text" placeholder="Cargo.lock">
+          </div>
+          <div class="field">
+            <label for="manifest-intent-input">Intent Summary</label>
+            <input id="manifest-intent-input" class="input" type="text" placeholder="Lockfile update">
+          </div>
+          <div class="field" style="flex:0 0 auto;justify-content:flex-end">
+            <button id="btn-claim-manifest" class="btn btn-primary" type="button">Claim Manifest</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Kind</th>
+                <th>Worktree</th>
+                <th>Path</th>
+                <th>Owner CID</th>
+                <th>Intent</th>
+                <th>TTL (s)</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="file-leases-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-worktrees" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Active Git Worktrees</span>
+            <span id="merge-queue-lock-badge" class="badge badge-ok">local:merge_queue FREE</span>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="wt-create-run-id">Run ID</label>
+              <input id="wt-create-run-id" class="input" type="text" placeholder="manual" value="manual">
+            </div>
+            <div class="field">
+              <label for="wt-create-branch">Branch Name</label>
+              <input id="wt-create-branch" class="input" type="text" placeholder="feat/my-branch">
+            </div>
+            <div class="field">
+              <label for="wt-create-base-ref">Base Ref</label>
+              <input id="wt-create-base-ref" class="input" type="text" value="HEAD">
+            </div>
+            <div class="field" style="flex:0 0 auto;justify-content:flex-end">
+              <button id="btn-create-worktree" class="btn btn-ok" type="button">Create Worktree</button>
+            </div>
+          </div>
+          <div id="worktrees-list" class="list-stack"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Serialized Merge Queue</span>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="merge-branch-input">Branch Name</label>
+              <input id="merge-branch-input" class="input" type="text" placeholder="feat/my-branch">
+            </div>
+            <div class="field">
+              <label for="merge-base-input">Base Branch</label>
+              <input id="merge-base-input" class="input" type="text" value="main">
+            </div>
+            <div class="field" style="flex:0 0 auto;justify-content:flex-end">
+              <button id="btn-merge-worktree" class="btn btn-primary" type="button">Merge Worktree</button>
+            </div>
+          </div>
+          <div id="merge-result-box" class="item-box mono muted">Idle; serialized via git merge-tree --write-tree.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Merge Queue Entries</span>
+          <span id="merge-queue-count-badge" class="badge">0</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Queue ID</th>
+                <th>Branch</th>
+                <th>Owner CID</th>
+                <th>Status</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody id="merge-queue-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-mailbox" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Ask Peer (Async Q&amp;A Mailbox)</span>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="ask-from">From CID</label>
+              <input id="ask-from" class="input" type="text" placeholder="conv-ui">
+            </div>
+            <div class="field">
+              <label for="ask-to">To CID (* broadcast or live peer)</label>
+              <select id="ask-to-select" class="input" style="margin-bottom:4px">
+                <option value="*">* (Broadcast to active peers)</option>
+              </select>
+              <input id="ask-to" class="input" type="text" value="*">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="ask-question">Question</label>
+              <input id="ask-question" class="input" type="text" placeholder="Need review or interface confirmation">
+            </div>
+          </div>
+          <button id="btn-ask-peer" class="btn btn-primary" type="button">Send Peer Question</button>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Peer Mailbox</span>
+          </div>
+          <div id="mailbox-list" class="list-stack"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-metrics" class="panel">
+      <div class="kpi-grid" id="metrics-kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Lockfile &amp; Edit Protection</div>
+          <div class="kpi-val" id="metric-leases-val">0 manifests</div>
+          <div class="kpi-sub" id="metric-leases-sub">Advisory watches: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Compute Slot Guard</div>
+          <div class="kpi-val" id="metric-slots-val">0 live PID</div>
+          <div class="kpi-sub" id="metric-slots-sub">Held: 0 | Waiters: 0 | Tainted: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Merge Queue Reliability</div>
+          <div class="kpi-val" id="metric-merge-val">100.0%</div>
+          <div class="kpi-sub" id="metric-merge-sub">Merged: 0 | Conflicts: 0 | Failed: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Peer Coordination</div>
+          <div class="kpi-val" id="metric-peers-val">0 active</div>
+          <div class="kpi-sub" id="metric-peers-sub">Answered Q&amp;A: 0 | Open: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">KV-Cache Hygiene</div>
+          <div class="kpi-val" id="metric-kv-val">100.0%</div>
+          <div class="kpi-sub" id="metric-kv-sub">Est. tokens: 0.0 | Retries prevented: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">OCC &amp; Fault Blocks</div>
+          <div class="kpi-val" id="metric-occ-val">0 blocked</div>
+          <div class="kpi-sub" id="metric-occ-sub">OCC: 0 | Taint: 0 | Stale PIDs: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Hook &amp; Merge Latency</div>
+          <div class="kpi-val" id="metric-lat-val">--</div>
+          <div class="kpi-sub" id="metric-lat-sub">Contention: 0.0% | Profile: minimal</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Symbol &amp; Trust Guard</div>
+          <div class="kpi-val" id="metric-sym-val">0 overlaps</div>
+          <div class="kpi-sub" id="metric-sym-sub">Disjoint: 0 | Live-PID blocks: 0</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Top Colliding Files (Hotspots)</span>
+          <span id="metrics-hotspots-count-badge" class="badge badge-info">0</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Repository File</th>
+                <th>OCC Blocks</th>
+                <th>Symbol Overlaps</th>
+                <th>Advisory Collisions</th>
+                <th>Total</th>
+              </tr>
+            </thead>
+            <tbody id="metrics-hotspots-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Active Peer Sessions</span>
+          <span id="metrics-peers-count-badge" class="badge badge-info">0</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Peer CID</th>
+                <th>Label / Title</th>
+                <th>Class</th>
+                <th>File Leases</th>
+                <th>Compute Slots</th>
+                <th>Source</th>
+              </tr>
+            </thead>
+            <tbody id="metrics-peers-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="status-bar">
+    <span id="status-text">Ready</span>
+    <span id="inflight-text">RPC in-flight: 0/4</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var PROTOCOL_VERSION = "2026-01-26";
+  var MAX_IN_FLIGHT = 4;
+  var state = {
+    nextId: 1,
+    pending: new Map(),
+    inFlightCount: 0,
+    callQueue: [],
+    hostCapabilities: {},
+    hostContext: {},
+    snapshot: null,
+    activeTab: "slots",
+    filterText: "",
+    selectedPeerCid: "",
+    selectedWorkspace: "",
+    lastChangeDigest: null,
+    autoRefreshTimer: null,
+    autoRefreshMs: 0,
+    lastSentWidth: 0,
+    lastSentHeight: 0,
+    initialized: false
+  };
+
+  function byId(id) { return document.getElementById(id); }
+
+  function escapeHtml(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function buildFileUri(rawPath, wsRoot) {
+    var rel = String(rawPath || "").replace(/\\/g, "/").trim();
+    if (!rel) return "";
+    if (/^file:\/\//i.test(rel)) {
+      if (!/^file:\/\/\//i.test(rel)) return "";
+      if (rel.indexOf("/../") !== -1 || /\/\.\.$/.test(rel)) return "";
+      return rel;
+    }
+    var rootClean = String(wsRoot || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    var absPath = (!/^[A-Za-z]:\//.test(rel) && rel.charAt(0) !== "/" && rootClean)
+      ? (rootClean + "/" + rel.replace(/^\/+/, ""))
+      : rel;
+    var trimmed = absPath.replace(/^\/+/, "");
+    var parts = trimmed.split("/");
+    var encodedParts = [];
+    for (var i = 0; i < parts.length; i += 1) {
+      var seg = parts[i];
+      if (seg === "..") return "";
+      if (seg === "." || seg === "") continue;
+      if (i === 0 && /^[A-Za-z]:$/.test(seg)) {
+        encodedParts.push(seg);
+      } else {
+        encodedParts.push(encodeURIComponent(seg));
+      }
+    }
+    return encodedParts.length ? ("file:///" + encodedParts.join("/")) : "";
+  }
+
+  function getActivePeerCid(inputId) {
+    var inp = inputId ? byId(inputId) : null;
+    if (inp && inp.value && inp.value.trim()) return inp.value.trim();
+    if (state.selectedPeerCid) return state.selectedPeerCid;
+    var sel = byId("live-peer-select");
+    if (sel && sel.value && sel.value.trim()) return sel.value.trim();
+    return "conv-ui";
+  }
+
+  function setStatus(msg) {
+    var el = byId("status-text");
+    if (el) el.textContent = String(msg || "");
+  }
+
+  function updateInFlightBadge() {
+    var el = byId("inflight-text");
+    if (el) el.textContent = "RPC in-flight: " + state.inFlightCount + "/" + MAX_IN_FLIGHT + " (queued: " + state.callQueue.length + ")";
+  }
+
+  function postToHost(payload) {
+    if (window.parent && typeof window.parent.postMessage === "function") {
+      window.parent.postMessage(payload, "*");
+    }
+  }
+
+  function sendSizeChanged(width, height) {
+    var w = Math.max(100, Math.ceil(Number(width || 0)));
+    var h = Math.max(120, Math.ceil(Number(height || 0)));
+    if (w === state.lastSentWidth && h === state.lastSentHeight) return;
+    state.lastSentWidth = w;
+    state.lastSentHeight = h;
+    postToHost({
+      jsonrpc: "2.0",
+      method: "ui/notifications/size-changed",
+      params: { width: w, height: h }
+    });
+  }
+
+  function setupResizeObserver() {
+    var target = byId("app-shell") || document.body;
+    if (!target || typeof ResizeObserver === "undefined") return;
+    var ro = new ResizeObserver(function (entries) {
+      if (!entries || !entries.length) return;
+      var rect = entries[0].contentRect || target.getBoundingClientRect();
+      sendSizeChanged(rect.width || target.scrollWidth, rect.height || target.scrollHeight);
+    });
+    ro.observe(target);
+  }
+
+  function sendRawRequest(method, params) {
+    return new Promise(function (resolve, reject) {
+      var id = state.nextId++;
+      state.pending.set(id, { resolve: resolve, reject: reject, method: method });
+      postToHost({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+    });
+  }
+
+  function drainCallQueue() {
+    while (state.inFlightCount < MAX_IN_FLIGHT && state.callQueue.length > 0) {
+      var item = state.callQueue.shift();
+      state.inFlightCount += 1;
+      updateInFlightBadge();
+      (function (task) {
+        sendRawRequest("tools/call", { name: task.name, arguments: task.args || {} })
+          .then(function (res) {
+            state.inFlightCount = Math.max(0, state.inFlightCount - 1);
+            updateInFlightBadge();
+            drainCallQueue();
+            task.resolve(res);
+          })
+          .catch(function (err) {
+            state.inFlightCount = Math.max(0, state.inFlightCount - 1);
+            updateInFlightBadge();
+            drainCallQueue();
+            task.reject(err);
+          });
+      })(item);
+    }
+  }
+
+  function callServerTool(name, args) {
+    return new Promise(function (resolve, reject) {
+      state.callQueue.push({ name: name, args: args || {}, resolve: resolve, reject: reject });
+      drainCallQueue();
+    });
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    state.hostContext = Object.assign({}, state.hostContext, ctx);
+    if (ctx.theme === "light" || ctx.theme === "dark") {
+      document.documentElement.dataset.theme = ctx.theme;
+    }
+    var vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === "object") {
+      Object.keys(vars).forEach(function (k) {
+        var val = vars[k];
+        if (
+          typeof k === "string" &&
+          /^--[A-Za-z0-9_-]{1,64}$/.test(k) &&
+          typeof val === "string" &&
+          val.length <= 128 &&
+          !/url\s*\(|[;{}<>]/i.test(val)
+        ) {
+          document.documentElement.style.setProperty(k, val);
+        }
+      });
+    }
+  }
+
+  function updateCapabilityButtons() {
+    var caps = state.hostCapabilities || {};
+    var msgBtn = byId("btn-send-msg");
+    var ctxBtn = byId("btn-attach-ctx");
+    if (msgBtn) { if (caps.message) msgBtn.classList.remove("hidden"); else msgBtn.classList.add("hidden"); }
+    if (ctxBtn) { if (caps.updateModelContext) ctxBtn.classList.remove("hidden"); else ctxBtn.classList.add("hidden"); }
+  }
+
+  function parseToolResultPayload(result) {
+    if (!result || typeof result !== "object") return null;
+    if (result.structuredContent && typeof result.structuredContent === "object") return result.structuredContent;
+    if (Array.isArray(result.content)) {
+      for (var i = 0; i < result.content.length; i += 1) {
+        var blk = result.content[i];
+        if (blk && blk.type === "text" && typeof blk.text === "string") {
+          try { return JSON.parse(blk.text); } catch (_e) { return null; }
+        }
+      }
+    }
+    return null;
+  }
+
+  function matchesFilter(text) {
+    var f = (state.filterText || "").trim().toLowerCase();
+    return !f || String(text || "").toLowerCase().indexOf(f) !== -1;
+  }
+
+  var TAB_ALIASES = {
+    slots: "slots",
+    leases: "slots",
+    overview: "slots",
+    worktrees: "worktrees",
+    merge_queue: "worktrees",
+    mailbox: "mailbox",
+    messages: "mailbox",
+    metrics: "metrics",
+    telemetry: "metrics",
+    analytics: "metrics"
+  };
+
+  var ARM_TIMEOUT_MS = 8000;
+  var armedButtons = new WeakMap();
+
+  function disarmButton(btn) {
+    if (!btn) return;
+    var rec = armedButtons.get(btn);
+    if (rec && rec.timer) clearTimeout(rec.timer);
+    if (rec && typeof rec.origText === "string") btn.textContent = rec.origText;
+    if (btn.dataset) delete btn.dataset.armed;
+    if (btn.classList) btn.classList.remove("btn-armed");
+    armedButtons.delete(btn);
+  }
+
+  function armOrConfirmAction(btn, armedText) {
+    if (!btn || !btn.dataset) return true;
+    if (btn.dataset.armed === "1") {
+      disarmButton(btn);
+      return true;
+    }
+    var origText = btn.textContent || "";
+    btn.dataset.armed = "1";
+    btn.textContent = armedText || ("Confirm " + origText);
+    if (btn.classList) btn.classList.add("btn-armed");
+    var timer = setTimeout(function () { disarmButton(btn); }, ARM_TIMEOUT_MS);
+    armedButtons.set(btn, { origText: origText, timer: timer });
+    setStatus("Armed: click again within 8s to confirm");
+    return false;
+  }
+
+  function resolveInitialTab(viewName) {
+    if (typeof viewName !== "string") return null;
+    var norm = viewName.trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(TAB_ALIASES, norm) ? TAB_ALIASES[norm] : null;
+  }
+
+  function switchTab(tabName) {
+    var canonical = resolveInitialTab(tabName) || "slots";
+    state.activeTab = canonical;
+    var btns = document.querySelectorAll(".tab-btn");
+    for (var i = 0; i < btns.length; i += 1) {
+      if (btns[i].dataset.tab === canonical) btns[i].classList.add("active");
+      else btns[i].classList.remove("active");
+    }
+    var panels = document.querySelectorAll(".panel");
+    for (var j = 0; j < panels.length; j += 1) {
+      if (panels[j].id === "panel-" + canonical) panels[j].classList.add("active");
+      else panels[j].classList.remove("active");
+    }
+  }
+
+  function renderWorkspaceSelector(workspaces, currentRoot) {
+    var sel = byId("workspace-select");
+    if (!sel) return;
+    var list = Array.isArray(workspaces) ? workspaces : [];
+    var activePath = state.selectedWorkspace || currentRoot || "";
+    if (list.length === 0 && currentRoot) {
+      list = [{ path: currentRoot, name: currentRoot.split("/").pop() || currentRoot, active: true }];
+    }
+    var opts = list.map(function (ws) {
+      var p = String(ws.path || "");
+      var label = String(ws.name || p) + (ws.worktree_id && ws.worktree_id !== "main" ? " (" + ws.worktree_id + ")" : "");
+      return '<option value="' + escapeHtml(p) + '">' + escapeHtml(label) + '</option>';
+    });
+    if (opts.length === 0) {
+      opts.push('<option value="">Workspace: default</option>');
+    }
+    sel.innerHTML = opts.join("");
+    if (activePath) {
+      sel.value = activePath;
+      if (sel.value === activePath) state.selectedWorkspace = activePath;
+    }
+  }
+
+  function renderSnapshot(snap) {
+    if (!snap || typeof snap !== "object") return;
+    state.snapshot = snap;
+    if (snap.change_digest) state.lastChangeDigest = snap.change_digest;
+    if (snap.workspace_root && !state.selectedWorkspace) state.selectedWorkspace = snap.workspace_root;
+    var initialTab = resolveInitialTab(snap.initial_view || snap.tab);
+    if (initialTab) switchTab(initialTab);
+    if (typeof snap.filter_text === "string" && snap.filter_text) {
+      state.filterText = snap.filter_text;
+      if (byId("filter-input")) byId("filter-input").value = snap.filter_text;
+    }
+
+    var slots = Array.isArray(snap.slots) ? snap.slots : [];
+    var tainted = Array.isArray(snap.tainted_slots) ? snap.tainted_slots : [];
+    var waiters = Array.isArray(snap.waiters) ? snap.waiters : [];
+    var nh = snap.node_health || {};
+    var ln = nh.local_node || {};
+    var cfg = snap.config || {};
+    var manifests = Array.isArray(snap.manifests) ? snap.manifests : [];
+    var advFiles = Array.isArray(snap.advisory_files) ? snap.advisory_files : [];
+    var worktrees = Array.isArray(snap.worktrees) ? snap.worktrees : [];
+    var mergeQueue = Array.isArray(snap.merge_queue) ? snap.merge_queue : [];
+    var mailbox = Array.isArray(snap.mailbox) ? snap.mailbox : [];
+    var lp = snap.live_peers || {};
+
+    var tBadge = byId("badge-trust");
+    if (tBadge) {
+      var trusted = Boolean(cfg.trusted);
+      tBadge.textContent = trusted ? "TRUSTED" : "PASSIVE";
+      tBadge.className = "badge " + (trusted ? "badge-ok" : "badge-info");
+    }
+    var hm = byId("header-meta");
+    if (hm) {
+      hm.textContent = "WS: " + (snap.workspace_root || "n/a") + " | DB: " + (snap.db_path || "n/a") + " | v" + (snap.server_version || "1.0.0");
+    }
+
+    var heldCount = slots.filter(function (s) { return s.health_state === "HELD"; }).length;
+    if (byId("kpi-slots")) byId("kpi-slots").textContent = heldCount + " held / " + slots.length;
+    if (byId("kpi-slots-sub")) byId("kpi-slots-sub").textContent = "Tainted: " + tainted.length + " | Waiters: " + waiters.length;
+    if (byId("kpi-health")) byId("kpi-health").textContent = String(nh.decision || "ALLOW").toUpperCase();
+    if (byId("kpi-health-sub")) {
+      byId("kpi-health-sub").textContent = "RAM " + (ln.ram_available_mb != null ? ln.ram_available_mb + "MB" : "--") + " | Node " + (ln.node_id || "local");
+    }
+    if (byId("kpi-wt")) byId("kpi-wt").textContent = worktrees.length + " worktrees";
+    if (byId("kpi-mq")) byId("kpi-mq").textContent = "Merge queue: " + mergeQueue.length;
+    var openMb = mailbox.filter(function (x) { return x.status === "OPEN"; }).length;
+    if (byId("kpi-mailbox")) byId("kpi-mailbox").textContent = openMb + " open Q&A";
+    if (byId("kpi-peers")) byId("kpi-peers").textContent = "Active peers: " + ((lp.active_top_level_cids || []).length);
+
+    renderWorkspaceSelector(snap.workspaces, snap.workspace_root);
+    renderLivePeersDropdowns(lp, snap.viewer_cid || "");
+    renderComputeSlots(slots, tainted);
+    renderNodeHealth(nh, cfg);
+    renderFileLeases(manifests, advFiles);
+    renderWorktreesAndMergeQueue(worktrees, mergeQueue, slots);
+    renderMailbox(mailbox);
+    renderMetrics(snap.metrics || null, lp, slots, manifests, advFiles, mergeQueue, mailbox);
+  }
+
+  function formatPeerDisplay(p) {
+    var cid = String((p && p.cid) || "");
+    var shortCid = cid.slice(0, 8);
+    var lbl = String((p && (p.title || p.label)) || "").trim();
+    var cls = String((p && p.peer_class) || "PEER");
+    return lbl ? (shortCid + " - " + lbl.slice(0, 36) + " [" + cls + "]") : (shortCid + " [" + cls + "]");
+  }
+
+  function renderLivePeersDropdowns(lp, viewerCid) {
+    var peers = Array.isArray(lp.peers) ? lp.peers : [];
+    var sel = byId("live-peer-select");
+    var askToSel = byId("ask-to-select");
+    if (sel) {
+      var prevVal = state.selectedPeerCid || sel.value || "";
+      var opts = ['<option value="">Peer: auto (conv-ui)</option>'];
+      peers.forEach(function (p) {
+        var cid = String(p.cid || "");
+        if (!cid) return;
+        opts.push('<option value="' + escapeHtml(cid) + '">' + escapeHtml(formatPeerDisplay(p)) + '</option>');
+      });
+      sel.innerHTML = opts.join("");
+      var autoCid = prevVal || viewerCid || (Array.isArray(lp.active_top_level_cids) && lp.active_top_level_cids[0]) || "";
+      if (autoCid) {
+        sel.value = autoCid;
+        if (sel.value === autoCid) state.selectedPeerCid = autoCid;
+      }
+    }
+    if (askToSel) {
+      var curTo = askToSel.value || "*";
+      var toOpts = ['<option value="*">* (Broadcast to active peers)</option>'];
+      peers.forEach(function (p) {
+        if (p.peer_class === "ARCHIVED" || (p.peer_class === "CHILD_AGENT" && !p.is_running)) return;
+        var cid = String(p.cid || "");
+        if (!cid) return;
+        toOpts.push('<option value="' + escapeHtml(cid) + '">' + escapeHtml(formatPeerDisplay(p)) + '</option>');
+      });
+      askToSel.innerHTML = toOpts.join("");
+      askToSel.value = curTo;
+    }
+  }
+
+  function renderComputeSlots(slots, tainted) {
+    var host = byId("compute-slots-list");
+    var stBadge = byId("slots-status-badge");
+    if (stBadge) {
+      stBadge.textContent = tainted.length > 0 ? ("TAINTED (" + tainted.length + ")") : "NOMINAL";
+      stBadge.className = "badge " + (tainted.length > 0 ? "badge-bad" : "badge-ok");
+    }
+    if (!host) return;
+    var filtered = slots.filter(function (s) {
+      return matchesFilter((s.slot_key || "") + " " + (s.owner_cid || "") + " " + (s.intent_summary || ""));
+    });
+    if (filtered.length === 0) {
+      host.innerHTML = '<div class="muted mono">No compute slots tracked yet. Claim a slot above to register one.</div>';
+      return;
+    }
+    host.innerHTML = filtered.map(function (s) {
+      var slotKey = String(s.slot_key || "");
+      var hs = String(s.health_state || "CLEAN_FREE");
+      var pidVal = Number(s.pid || 0);
+      var pidAlive = Boolean(s.pid_alive && pidVal > 0);
+      var pidRemote = Boolean(s.pid_remote && pidVal > 0);
+      var tokVal = Number(s.fencing_token || 0);
+      var badgeCls = hs === "TAINTED_RECOVERY" ? "badge-bad" : (hs === "HELD" ? "badge-warn" : "badge-ok");
+      var badgeTxt = hs === "HELD" ? ("HELD: " + s.owner_cid + " (" + (s.mode || "EXCLUSIVE") + ")") : (hs === "TAINTED_RECOVERY" ? ("TAINTED_RECOVERY: " + (s.taint_reason || "UNVERIFIED")) : "CLEAN_FREE");
+      var livePidBadge = pidRemote
+        ? (' <span class="badge badge-bad">REMOTE PID ' + escapeHtml(pidVal) + '</span>')
+        : (pidAlive ? (' <span class="badge badge-bad">LIVE PID ' + escapeHtml(pidVal) + '</span>') : "");
+      var btns = "";
+      if (hs === "TAINTED_RECOVERY") {
+        btns = '<button class="btn btn-primary" data-action="clear-taint" data-slot="' + escapeHtml(slotKey) + '" type="button">Clear Taint</button>';
+      } else if (hs === "HELD" && s.mode !== "SHARED_PARENT") {
+        btns = '<button class="btn btn-danger" data-action="release-slot" data-slot="' + escapeHtml(slotKey) + '" data-cid="' + escapeHtml(s.owner_cid) + '" data-fencing-token="' + escapeHtml(tokVal) + '" data-pid="' + escapeHtml(pidVal) + '" data-pid-alive="' + (pidAlive ? "1" : "0") + '" data-pid-remote="' + (pidRemote ? "1" : "0") + '" type="button">Release</button>';
+      } else if (hs === "CLEAN_FREE") {
+        btns = '<button class="btn btn-ok" data-action="claim-slot" data-slot="' + escapeHtml(slotKey) + '" type="button">Claim</button>';
+      }
+      var parentTag = s.parent_slot ? ('<span class="muted"> [child of ' + escapeHtml(s.parent_slot) + ']</span>') : "";
+      return '<div class="item-box"><div class="item-head"><span class="mono">' + escapeHtml(slotKey) + parentTag + livePidBadge + '</span><span class="badge ' + badgeCls + '">' + escapeHtml(badgeTxt) + '</span></div>' +
+        '<div class="muted mono" style="font-size:10px;margin-bottom:5px">pid=' + escapeHtml(pidVal) + ' | token=' + escapeHtml(tokVal) +
+        (s.intent_summary ? (' | ' + escapeHtml(s.intent_summary)) : "") + '</div>' + btns + '</div>';
+    }).join("");
+  }
+
+  function renderMetrics(metricsObj, lp, slots, manifests, advFiles, mergeQueue, mailbox) {
+    var m = metricsObj || {};
+    var manCnt = m.manifests_locked != null ? Number(m.manifests_locked) : manifests.length;
+    var advCnt = m.advisory_files_active != null ? Number(m.advisory_files_active) : advFiles.length;
+    var heldCnt = m.slots_held != null ? Number(m.slots_held) : slots.filter(function (s) { return s.health_state === "HELD"; }).length;
+    var livePidCnt = m.slots_live_pid != null ? Number(m.slots_live_pid) : slots.filter(function (s) { return s.health_state === "HELD" && s.pid_alive; }).length;
+    var taintCnt = m.slots_tainted != null ? Number(m.slots_tainted) : slots.filter(function (s) { return s.health_state === "TAINTED_RECOVERY"; }).length;
+    var waitCnt = m.waiters_active != null ? Number(m.waiters_active) : 0;
+    var mergedCnt = m.merge_queue_merged != null ? Number(m.merge_queue_merged) : mergeQueue.filter(function (q) { return q.status === "MERGED"; }).length;
+    var confCnt = m.merge_queue_conflicts != null ? Number(m.merge_queue_conflicts) : mergeQueue.filter(function (q) { return q.status === "CONFLICT"; }).length;
+    var failCnt = m.merge_queue_gate_failed != null ? Number(m.merge_queue_gate_failed) : mergeQueue.filter(function (q) { return q.status === "GATE_FAILED"; }).length;
+    var passRate = m.merge_pass_rate_pct != null ? Number(m.merge_pass_rate_pct).toFixed(1) : "100.0";
+    var openMb = m.mailbox_open != null ? Number(m.mailbox_open) : mailbox.filter(function (x) { return x.status === "OPEN"; }).length;
+    var ansMb = m.mailbox_answered != null ? Number(m.mailbox_answered) : mailbox.filter(function (x) { return x.status === "ANSWERED"; }).length;
+    var peers = Array.isArray(lp && lp.peers) ? lp.peers : [];
+    var activePeers = m.peers_active != null ? Number(m.peers_active) : ((lp && Array.isArray(lp.active_top_level_cids)) ? lp.active_top_level_cids.length : 0);
+
+    if (byId("metric-leases-val")) byId("metric-leases-val").textContent = manCnt + " manifests";
+    if (byId("metric-leases-sub")) byId("metric-leases-sub").textContent = "Advisory watches: " + advCnt;
+    if (byId("metric-slots-val")) byId("metric-slots-val").textContent = livePidCnt + " live PID";
+    if (byId("metric-slots-sub")) byId("metric-slots-sub").textContent = "Held: " + heldCnt + " | Waiters: " + waitCnt + " | Tainted: " + taintCnt;
+    if (byId("metric-merge-val")) byId("metric-merge-val").textContent = passRate + "%";
+    if (byId("metric-merge-sub")) byId("metric-merge-sub").textContent = "Merged: " + mergedCnt + " | Conflicts: " + confCnt + " | Failed: " + failCnt;
+    if (byId("metric-peers-val")) byId("metric-peers-val").textContent = activePeers + " active";
+    if (byId("metric-peers-sub")) byId("metric-peers-sub").textContent = "Answered Q&A: " + ansMb + " | Open: " + openMb;
+
+    var opt = (m && typeof m.optimization === "object" && m.optimization) ? m.optimization : {};
+    var tk = opt.token_kv_cache || {};
+    var lq = opt.latency_and_queue || {};
+    var cm = opt.collisions_and_merges || {};
+    var hw = opt.hardware_resilience || {};
+    var ts = opt.trust_and_safety || {};
+    var kvPct = tk.prefix_preserved_turns_pct != null ? Number(tk.prefix_preserved_turns_pct).toFixed(1) : "100.0";
+    var estTok = tk.est_injected_tokens != null ? Number(tk.est_injected_tokens).toFixed(1) : "0.0";
+    var retPrev = Number(tk.conflict_retries_prevented || 0);
+    var occBlk = Number(cm.manifest_occ_blocks || 0);
+    var tntBlk = Number(hw.tainted_cascades_blocked || 0);
+    var pidReap = Number(hw.stale_pids_reaped || 0);
+    var latTxt = lq.hook_pretool_p50_ms != null ? (Number(lq.hook_pretool_p50_ms).toFixed(1) + " ms P50") : (cm.merge_elapsed_p50_ms != null ? (Number(cm.merge_elapsed_p50_ms).toFixed(0) + " ms merge") : "minimal");
+    var contPct = lq.contention_ratio_pct != null ? Number(lq.contention_ratio_pct).toFixed(1) : "0.0";
+    var symOvl = Number(cm.symbol_overlaps || 0);
+    var symDis = Number(cm.symbol_disjoints || 0);
+    var lpBlk = Number(ts.live_pid_blocks_total || 0);
+
+    if (byId("metric-kv-val")) byId("metric-kv-val").textContent = kvPct + "%";
+    if (byId("metric-kv-sub")) byId("metric-kv-sub").textContent = "Est. tokens: " + estTok + " | Retries prevented: " + retPrev;
+    if (byId("metric-occ-val")) byId("metric-occ-val").textContent = (occBlk + tntBlk) + " blocked";
+    if (byId("metric-occ-sub")) byId("metric-occ-sub").textContent = "OCC: " + occBlk + " | Taint: " + tntBlk + " | Stale PIDs: " + pidReap;
+    if (byId("metric-lat-val")) byId("metric-lat-val").textContent = latTxt;
+    if (byId("metric-lat-sub")) byId("metric-lat-sub").textContent = "Contention: " + contPct + "% | Profile: " + String(opt.profile || "minimal");
+    if (byId("metric-sym-val")) byId("metric-sym-val").textContent = symOvl + " overlaps";
+    if (byId("metric-sym-sub")) byId("metric-sym-sub").textContent = "Disjoint: " + symDis + " | Live-PID blocks: " + lpBlk;
+
+    var hotspots = Array.isArray(cm.top_hotspots) ? cm.top_hotspots : [];
+    if (byId("metrics-hotspots-count-badge")) byId("metrics-hotspots-count-badge").textContent = String(hotspots.length);
+    var hTbody = byId("metrics-hotspots-tbody");
+    if (hTbody) {
+      if (hotspots.length === 0) {
+        hTbody.innerHTML = '<tr><td colspan="5" class="muted">No file contention hotspots recorded yet.</td></tr>';
+      } else {
+        hTbody.innerHTML = hotspots.map(function (h) {
+          return '<tr><td class="mono">' + escapeHtml(String(h.resource_key || "")) + '</td>' +
+            '<td>' + escapeHtml(Number(h.occ_blocks || 0)) + '</td>' +
+            '<td>' + escapeHtml(Number(h.symbol_overlaps || 0)) + '</td>' +
+            '<td>' + escapeHtml(Number(h.collisions || 0)) + '</td>' +
+            '<td>' + escapeHtml(Number(h.total_events || 0)) + '</td></tr>';
+        }).join("");
+      }
+    }
+
+    var pBadge = byId("metrics-peers-count-badge");
+    if (pBadge) pBadge.textContent = String(peers.length);
+    var pTbody = byId("metrics-peers-tbody");
+    if (!pTbody) return;
+    if (peers.length === 0) {
+      pTbody.innerHTML = '<tr><td colspan="6" class="muted">No peer sessions recorded yet.</td></tr>';
+      return;
+    }
+    pTbody.innerHTML = peers.map(function (p) {
+      var lbl = String(p.title || p.label || "--");
+      var cls = String(p.peer_class || "PEER");
+      var bCls = cls === "ACTIVE_TOP_LEVEL" ? "badge-ok" : (cls === "CHILD_AGENT" ? "badge-info" : "badge-warn");
+      return '<tr><td>' + escapeHtml(String(p.cid || "").slice(0, 12)) + '</td>' +
+        '<td>' + escapeHtml(lbl) + '</td>' +
+        '<td><span class="badge ' + bCls + '">' + escapeHtml(cls) + '</span></td>' +
+        '<td>' + escapeHtml(Number(p.active_file_leases || 0)) + '</td>' +
+        '<td>' + escapeHtml(Number(p.active_compute_leases || 0)) + '</td>' +
+        '<td>' + escapeHtml(String(p.source || "--")) + '</td></tr>';
+    }).join("");
+  }
+
+  function renderNodeHealth(nh, cfg) {
+    var ln = nh.local_node || {};
+    var badge = byId("node-id-badge");
+    if (badge) badge.textContent = String(ln.node_id || "local");
+    var cardsHost = byId("multi-node-health-cards");
+    var nodesArr = Array.isArray(nh.nodes) ? nh.nodes.slice() : [];
+    if (ln.node_id && !nodesArr.some(function (n) { return n && n.node_id === ln.node_id; })) {
+      nodesArr.unshift({ node_id: ln.node_id, payload: ln });
+    }
+    if (cardsHost) {
+      cardsHost.innerHTML = nodesArr.map(function (entry) {
+        var nid = String(entry.node_id || "local");
+        var p = entry.payload || entry;
+        var ramTxt = p.ram_available_mb != null ? (String(p.ram_available_mb) + " MB") : "--";
+        return '<div class="kpi-card"><div class="item-head" style="margin-bottom:2px"><span class="kpi-label">' + escapeHtml(nid) + '</span><span class="badge badge-ok">ONLINE</span></div>' +
+          '<div class="kpi-sub">RAM: ' + escapeHtml(ramTxt) + '</div></div>';
+      }).join("");
+    }
+    var box = byId("node-health-box");
+    if (box) {
+      var rows = [
+        ["Slot Policy", String(cfg.slot_policy || "open") + " | transport=" + String(cfg.transport_backend || "sqlite")],
+        ["Base Branch", String(cfg.base_branch || "main") + " | trusted=" + Boolean(cfg.trusted)],
+        ["Hierarchies", JSON.stringify(cfg.hierarchies || {})]
+      ];
+      box.innerHTML = rows.map(function (kv) {
+        return '<div class="item-box"><span class="muted mono">' + escapeHtml(kv[0]) + ': </span><span class="mono">' + escapeHtml(kv[1]) + '</span></div>';
+      }).join("");
+    }
+  }
+
+  function renderFileLeases(manifests, advFiles) {
+    var tbody = byId("file-leases-tbody");
+    var badge = byId("leases-count-badge");
+    var combined = manifests.map(function (m) { return Object.assign({ _kind: "MANIFEST" }, m); })
+      .concat(advFiles.map(function (a) { return Object.assign({ _kind: "ADVISORY" }, a); }));
+    var filtered = combined.filter(function (l) {
+      return matchesFilter((l.worktree_id || "") + " " + (l.canonical_rel_path || "") + " " + (l.owner_cid || "") + " " + (l.intent_summary || ""));
+    });
+    if (badge) badge.textContent = String(filtered.length);
+    if (!tbody) return;
+    if (filtered.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="7" class="muted">No active manifest or advisory file leases.</td></tr>';
+      return;
+    }
+    var nowNs = Date.now() * 1e6;
+    tbody.innerHTML = filtered.map(function (l) {
+      var ttlRem = l.ttl_remaining_sec != null ? l.ttl_remaining_sec : Math.max(0, Math.round(((l.expires_ns || 0) - nowNs) / 1e9));
+      var kindCls = l._kind === "MANIFEST" ? "badge-warn" : "badge-info";
+      return '<tr><td><span class="badge ' + kindCls + '">' + escapeHtml(l._kind) + '</span></td>' +
+        '<td>' + escapeHtml(l.worktree_id || "main") + '</td>' +
+        '<td>' + escapeHtml(l.canonical_rel_path) + '</td>' +
+        '<td>' + escapeHtml(l.owner_cid) + '</td>' +
+        '<td>' + escapeHtml(l.intent_summary || "") + '</td>' +
+        '<td>' + escapeHtml(ttlRem) + '</td>' +
+        '<td><button class="btn" data-action="open-file" data-path="' + escapeHtml(l.canonical_rel_path) + '" type="button">Open</button> ' +
+        '<button class="btn btn-danger" data-action="release-manifest" data-path="' + escapeHtml(l.canonical_rel_path) + '" data-cid="' + escapeHtml(l.owner_cid) + '" type="button">Release</button></td></tr>';
+    }).join("");
+  }
+
+  function renderWorktreesAndMergeQueue(worktrees, mergeQueue, slots) {
+    var mqBadge = byId("merge-queue-lock-badge");
+    var mqSlot = slots.filter(function (s) { return s.slot_key === "local:merge_queue"; })[0];
+    if (mqBadge) {
+      var held = mqSlot && mqSlot.health_state === "HELD";
+      mqBadge.textContent = held ? ("local:merge_queue HELD (" + mqSlot.owner_cid + ")") : "local:merge_queue FREE";
+      mqBadge.className = "badge " + (held ? "badge-warn" : "badge-ok");
+    }
+    var wtHost = byId("worktrees-list");
+    if (wtHost) {
+      var filteredWt = worktrees.filter(function (w) {
+        var b = w.branch_name || w.branch || "";
+        var p = w.worktree_path || w.path || "";
+        return matchesFilter(b + " " + p);
+      });
+      if (filteredWt.length === 0) {
+        wtHost.innerHTML = '<div class="muted mono">No git worktrees reported.</div>';
+      } else {
+        wtHost.innerHTML = filteredWt.map(function (w, idx) {
+          var wtPath = w.worktree_path || w.path || "";
+          var wtBranch = w.branch_name || w.branch || "";
+          var isMain = Boolean(w.is_main !== undefined ? w.is_main : (idx === 0 && !w.is_bare && !w.is_detached));
+          var role = w.is_bare ? "BARE" : (w.is_detached ? "DETACHED" : (isMain ? "MAIN" : "WORKTREE"));
+          var cls = isMain ? "badge-ok" : (w.is_detached ? "badge-warn" : "badge-info");
+          var actionBtns = "";
+          if (role === "WORKTREE") {
+            actionBtns = '<div class="toolbar" style="margin-top:5px">' +
+              '<button class="btn btn-primary" data-action="merge-worktree" data-branch="' + escapeHtml(wtBranch) + '" data-path="' + escapeHtml(wtPath) + '" type="button">Enqueue Merge</button>' +
+              '<button class="btn btn-danger" data-action="cleanup-worktree" data-branch="' + escapeHtml(wtBranch) + '" data-path="' + escapeHtml(wtPath) + '" type="button">Cleanup</button>' +
+              '</div>';
+          }
+          return '<div class="item-box"><div class="item-head"><span class="mono">' + escapeHtml(wtBranch || w.head_sha || "detached") + '</span><span class="badge ' + cls + '">' + role + '</span></div>' +
+            '<div class="muted mono" style="font-size:10px">' + escapeHtml(wtPath) + '</div>' + actionBtns + '</div>';
+        }).join("");
+      }
+    }
+    var mqCount = byId("merge-queue-count-badge");
+    if (mqCount) mqCount.textContent = String(mergeQueue.length);
+    var mqTbody = byId("merge-queue-tbody");
+    if (mqTbody) {
+      if (mergeQueue.length === 0) {
+        mqTbody.innerHTML = '<tr><td colspan="5" class="muted">No merge queue runs recorded.</td></tr>';
+      } else {
+        mqTbody.innerHTML = mergeQueue.map(function (q) {
+          var stCls = q.status === "MERGED" ? "badge-ok" : ((q.status === "CONFLICT" || q.status === "GATE_FAILED") ? "badge-bad" : "badge-info");
+          return '<tr><td>' + escapeHtml(q.queue_id) + '</td><td>' + escapeHtml(q.branch_name) + '</td><td>' + escapeHtml(q.owner_cid) + '</td>' +
+            '<td><span class="badge ' + stCls + '">' + escapeHtml(q.status) + '</span></td>' +
+            '<td>' + escapeHtml(q.detail || "") + '</td></tr>';
+        }).join("");
+      }
+    }
+  }
+
+  function renderMailbox(mailbox) {
+    var host = byId("mailbox-list");
+    if (!host) return;
+    var filtered = mailbox.filter(function (m) {
+      return matchesFilter((m.from_cid || "") + " " + (m.to_cid || "") + " " + (m.subject || "") + " " + (m.body || ""));
+    });
+    if (filtered.length === 0) {
+      host.innerHTML = '<div class="muted mono">No mailbox messages.</div>';
+      return;
+    }
+    host.innerHTML = filtered.map(function (m) {
+      var stClass = m.status === "ANSWERED" ? "badge-ok" : "badge-warn";
+      var replyBox = m.status === "OPEN"
+        ? '<div class="form-row" style="margin-top:6px"><input class="input" data-reply-input="' + escapeHtml(m.msg_id) + '" type="text" placeholder="Reply text"><button class="btn btn-primary" data-action="answer-peer" data-msg-id="' + escapeHtml(m.msg_id) + '" type="button">Answer</button></div>'
+        : '<div class="mono" style="margin-top:4px;color:#34d399">Reply (' + escapeHtml(m.reply_cid) + '): ' + escapeHtml(m.reply_body) + '</div>';
+      return '<div class="item-box"><div class="item-head"><span class="mono">' + escapeHtml(m.from_cid) + ' -&gt; ' + escapeHtml(m.to_cid) + '</span><span class="badge ' + stClass + '">' + escapeHtml(m.status) + '</span></div>' +
+        '<div class="mono" style="font-weight:600">' + escapeHtml(m.subject || m.msg_type) + '</div><div>' + escapeHtml(m.body) + '</div>' + replyBox + '</div>';
+    }).join("");
+  }
+
+  function refreshSnapshot() {
+    setStatus("Refreshing snapshot...");
+    var args = { max_items: 25 };
+    if (state.selectedWorkspace) args.project_root = state.selectedWorkspace;
+    return callServerTool("mesh_app_snapshot", args)
+      .then(function (res) {
+        var payload = parseToolResultPayload(res);
+        if (payload) renderSnapshot(payload);
+        setStatus("Snapshot updated");
+      })
+      .catch(function (err) {
+        setStatus("Snapshot error: " + (err && err.message ? err.message : String(err)));
+      });
+  }
+
+  function pollEpochAndRefreshIfDirty() {
+    var args = { epoch_only: true };
+    if (state.selectedWorkspace) args.project_root = state.selectedWorkspace;
+    return callServerTool("mesh_app_snapshot", args)
+      .then(function (res) {
+        var payload = parseToolResultPayload(res);
+        if (!payload) return;
+        if (!state.lastChangeDigest || payload.change_digest !== state.lastChangeDigest) return refreshSnapshot();
+      })
+      .catch(function () {});
+  }
+
+  function setAutoRefreshInterval(ms) {
+    if (state.autoRefreshTimer) { clearInterval(state.autoRefreshTimer); state.autoRefreshTimer = null; }
+    state.autoRefreshMs = Number(ms || 0);
+    if (state.autoRefreshMs >= 1000) {
+      state.autoRefreshTimer = setInterval(pollEpochAndRefreshIfDirty, state.autoRefreshMs);
+      setStatus("Auto-refresh: " + (state.autoRefreshMs / 1000) + "s");
+    }
+  }
+
+  function runAppAction(action, params) {
+    setStatus("Executing " + action + "...");
+    var effParams = Object.assign({}, params || {});
+    if (state.selectedWorkspace && !effParams.project_root) effParams.project_root = state.selectedWorkspace;
+    return callServerTool("mesh_app_action", { action: action, params: effParams })
+      .then(function (res) {
+        var payload = parseToolResultPayload(res);
+        if (payload && payload.snapshot) renderSnapshot(payload.snapshot);
+        if (payload && payload.action_result && (action === "merge_worktree" || action === "create_worktree" || action === "cleanup_worktree")) {
+          var mbox = byId("merge-result-box");
+          if (mbox) mbox.textContent = JSON.stringify(payload.action_result, null, 2);
+        }
+        setStatus(action + (res && res.isError ? " returned denial/conflict" : " completed"));
+        return payload;
+      })
+      .catch(function (err) {
+        setStatus("Action error: " + (err && err.message ? err.message : String(err)));
+      });
+  }
+
+  function handleIncomingMessage(event) {
+    if (event && event.source != null && typeof window !== "undefined" && window.parent && event.source !== window.parent) return;
+    var msg = event && event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    if (msg.id !== undefined && msg.id !== null && !msg.method) {
+      var pend = state.pending.get(msg.id);
+      if (!pend) return;
+      state.pending.delete(msg.id);
+      if (msg.error) pend.reject(new Error(msg.error.message || "RPC error"));
+      else pend.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ping" && msg.id !== undefined && msg.id !== null) {
+      postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === "ui/notifications/host-context-changed") { applyHostContext(msg.params || {}); return; }
+    if (msg.method === "ui/notifications/tool-input") {
+      var args = (msg.params && msg.params.arguments) || {};
+      var argTab = resolveInitialTab(args.view || args.tab);
+      if (argTab) switchTab(argTab);
+      if (typeof args.project_root === "string" && args.project_root) state.selectedWorkspace = args.project_root;
+      if (typeof args.filter_text === "string" && byId("filter-input")) {
+        state.filterText = args.filter_text;
+        byId("filter-input").value = args.filter_text;
+      }
+      setStatus("Received tool input");
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-result") {
+      var data = parseToolResultPayload(msg.params || {});
+      if (data) { renderSnapshot(data); setStatus("Rendered tool result"); }
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-cancelled") { setStatus("Tool call cancelled by host"); }
+  }
+
+  function wireDomEvents() {
+    var tabBar = byId("tab-bar");
+    if (tabBar) {
+      tabBar.addEventListener("click", function (ev) {
+        var raw = ev && ev.target;
+        var t = (raw && raw.closest) ? raw.closest("[data-tab]") : raw;
+        if (t && t.dataset && t.dataset.tab) switchTab(t.dataset.tab);
+      });
+    }
+    var filterEl = byId("filter-input");
+    if (filterEl) {
+      filterEl.addEventListener("input", function (ev) {
+        state.filterText = ev.target.value || "";
+        if (state.snapshot) renderSnapshot(state.snapshot);
+      });
+    }
+    if (byId("workspace-select")) {
+      byId("workspace-select").addEventListener("change", function (ev) {
+        var nextWs = (ev.target.value || "").trim();
+        state.selectedWorkspace = nextWs;
+        if (nextWs) runAppAction("select_workspace", { project_root: nextWs });
+      });
+    }
+    if (byId("live-peer-select")) {
+      byId("live-peer-select").addEventListener("change", function (ev) {
+        state.selectedPeerCid = (ev.target.value || "").trim();
+      });
+    }
+    if (byId("auto-refresh-select")) {
+      byId("auto-refresh-select").addEventListener("change", function (ev) {
+        setAutoRefreshInterval(Number(ev.target.value || 0));
+      });
+    }
+    if (byId("ask-to-select")) {
+      byId("ask-to-select").addEventListener("change", function (ev) {
+        var inp = byId("ask-to");
+        if (inp) inp.value = ev.target.value || "*";
+      });
+    }
+    if (byId("btn-reap-expired")) byId("btn-reap-expired").addEventListener("click", function () { runAppAction("reap_expired", {}); });
+    if (byId("btn-refresh")) byId("btn-refresh").addEventListener("click", refreshSnapshot);
+    if (byId("btn-claim-slot")) {
+      byId("btn-claim-slot").addEventListener("click", function () {
+        var sn = (byId("claim-slot-input") && byId("claim-slot-input").value.trim()) || "";
+        if (!sn) { setStatus("Slot name required"); return; }
+        runAppAction("claim_slot", {
+          slot_name: sn,
+          owner_cid: getActivePeerCid(null),
+          intent_summary: (byId("claim-slot-intent") && byId("claim-slot-intent").value.trim()) || "UI slot claim"
+        });
+      });
+    }
+    if (byId("btn-claim-manifest")) {
+      byId("btn-claim-manifest").addEventListener("click", function () {
+        var mp = (byId("manifest-path-input") && byId("manifest-path-input").value.trim()) || "";
+        if (!mp) { setStatus("Manifest path required"); return; }
+        runAppAction("claim_manifest", {
+          manifest_path: mp,
+          owner_cid: getActivePeerCid("manifest-cid"),
+          intent_summary: (byId("manifest-intent-input") && byId("manifest-intent-input").value.trim()) || "UI manifest lock"
+        });
+      });
+    }
+    if (byId("btn-create-worktree")) {
+      byId("btn-create-worktree").addEventListener("click", function () {
+        var br = (byId("wt-create-branch") && byId("wt-create-branch").value.trim()) || "";
+        var runId = (byId("wt-create-run-id") && byId("wt-create-run-id").value.trim()) || "manual";
+        var baseRef = (byId("wt-create-base-ref") && byId("wt-create-base-ref").value.trim()) || "HEAD";
+        if (!br) { setStatus("Branch name required for new worktree"); return; }
+        runAppAction("create_worktree", {
+          run_id: runId,
+          branch_name: br,
+          base_ref: baseRef,
+          owner_cid: getActivePeerCid(null)
+        });
+      });
+    }
+    if (byId("btn-merge-worktree")) {
+      byId("btn-merge-worktree").addEventListener("click", function () {
+        var br = (byId("merge-branch-input") && byId("merge-branch-input").value.trim()) || "";
+        var base = (byId("merge-base-input") && byId("merge-base-input").value.trim()) || "main";
+        if (!br) { setStatus("Branch name required"); return; }
+        runAppAction("merge_worktree", { branch_name: br, base_branch: base, owner_cid: getActivePeerCid(null) });
+      });
+    }
+    if (byId("btn-ask-peer")) {
+      byId("btn-ask-peer").addEventListener("click", function () {
+        var q = (byId("ask-question") && byId("ask-question").value.trim()) || "";
+        if (!q) { setStatus("Question text required"); return; }
+        runAppAction("ask_peer", {
+          from_cid: getActivePeerCid("ask-from"),
+          to_cid: (byId("ask-to") && byId("ask-to").value.trim()) || "*",
+          question: q
+        });
+      });
+    }
+    if (byId("btn-send-msg")) {
+      byId("btn-send-msg").addEventListener("click", function () {
+        if (!state.hostCapabilities.message) return;
+        var s = state.snapshot || {};
+        var msg = "Conv Mesh: " + (s.slots || []).length + " slots, " + (s.worktrees || []).length + " worktrees, " + (s.mailbox || []).length + " mailbox items.";
+        sendRawRequest("ui/message", { role: "user", content: [{ type: "text", text: msg }] });
+      });
+    }
+    if (byId("btn-attach-ctx")) {
+      byId("btn-attach-ctx").addEventListener("click", function () {
+        if (!state.hostCapabilities.updateModelContext) return;
+        var s = state.snapshot || {};
+        var txt = "Conv Mesh context: slots=" + (s.slots || []).length + ", manifests=" + (s.manifests || []).length;
+        sendRawRequest("ui/update-model-context", { content: [{ type: "text", text: txt }] });
+      });
+    }
+
+    document.addEventListener("click", function (ev) {
+      var raw = ev && ev.target;
+      var target = (raw && raw.closest) ? raw.closest("[data-action]") : raw;
+      if (!target || !target.dataset) return;
+      var act = target.dataset.action;
+      if (act === "claim-slot") {
+        runAppAction("claim_slot", { slot_name: target.dataset.slot, owner_cid: getActivePeerCid(null), intent_summary: "UI slot claim" });
+      } else if (act === "release-slot") {
+        var isLivePid = target.dataset.pidAlive === "1";
+        var isRemotePid = target.dataset.pidRemote === "1";
+        var isProtectedPid = isLivePid || isRemotePid;
+        var pidKindLbl = isRemotePid ? "REMOTE PID " : "LIVE PID ";
+        var armLbl = isProtectedPid ? ("Confirm Force Release (" + pidKindLbl + (target.dataset.pid || "") + ")") : "Confirm Release";
+        if (!armOrConfirmAction(target, armLbl)) return;
+        var relParams = {
+          slot_name: target.dataset.slot,
+          owner_cid: target.dataset.cid || getActivePeerCid(null),
+          fencing_token: Number(target.dataset.fencingToken || 0)
+        };
+        if (isProtectedPid) relParams.force_live_pid = true;
+        runAppAction("release_slot", relParams);
+      } else if (act === "clear-taint") {
+        if (!armOrConfirmAction(target, "Confirm Clear Taint")) return;
+        runAppAction("clear_taint", { slot_name: target.dataset.slot, owner_cid: getActivePeerCid(null) });
+      } else if (act === "release-manifest") {
+        if (!armOrConfirmAction(target, "Confirm Release")) return;
+        runAppAction("release_manifest", { manifest_path: target.dataset.path, owner_cid: target.dataset.cid || getActivePeerCid(null) });
+      } else if (act === "answer-peer") {
+        var msgId = target.dataset.msgId;
+        var inp = null;
+        var replyInputs = document.querySelectorAll("[data-reply-input]");
+        for (var k = 0; k < replyInputs.length; k += 1) {
+          if (replyInputs[k].getAttribute("data-reply-input") === msgId) { inp = replyInputs[k]; break; }
+        }
+        var ans = inp ? inp.value.trim() : "";
+        if (!ans) { setStatus("Reply text required"); return; }
+        runAppAction("answer_peer", { msg_id: msgId, responder_cid: getActivePeerCid(null), answer: ans });
+      } else if (act === "merge-worktree") {
+        var wtBr = target.dataset.branch || "";
+        var baseBr = (byId("merge-base-input") && byId("merge-base-input").value.trim()) || "main";
+        if (!wtBr) { setStatus("Worktree branch required for merge"); return; }
+        runAppAction("merge_worktree", { branch_name: wtBr, base_branch: baseBr, owner_cid: getActivePeerCid(null) });
+      } else if (act === "cleanup-worktree") {
+        var wtP = target.dataset.path || "";
+        var wtB = target.dataset.branch || "";
+        if (!wtP) { setStatus("Worktree path required for cleanup"); return; }
+        if (!armOrConfirmAction(target, "Confirm Cleanup")) return;
+        runAppAction("cleanup_worktree", { worktree_path: wtP, branch_name: wtB, delete_branch: false, force: false, owner_cid: getActivePeerCid(null) });
+      } else if (act === "open-file") {
+        var rel = target.dataset.path || "";
+        var wsRoot = (state.snapshot && state.snapshot.workspace_root) ? state.snapshot.workspace_root : state.selectedWorkspace;
+        var fileUri = buildFileUri(rel, wsRoot);
+        sendRawRequest("com.google.antigravity/toggle-aux-pane", { tabType: "fileView", uri: fileUri })
+          .then(function (res) {
+            if (res && res.isError) {
+              setStatus("Open file unavailable on this view; path: " + rel);
+            }
+          })
+          .catch(function () {
+            setStatus("Host does not support aux pane; path: " + rel);
+          });
+      }
+    });
+  }
+
+  function bootstrap() {
+    window.addEventListener("message", handleIncomingMessage);
+    wireDomEvents();
+    setupResizeObserver();
+    updateInFlightBadge();
+    sendRawRequest("ui/initialize", {
+      protocolVersion: PROTOCOL_VERSION,
+      appInfo: { name: "Conv Mesh", version: "1.1.1" },
+      appCapabilities: {}
+    }).then(function (res) {
+      state.initialized = true;
+      if (res && res.hostCapabilities) state.hostCapabilities = res.hostCapabilities;
+      if (res && res.hostContext) applyHostContext(res.hostContext);
+      updateCapabilityButtons();
+      var conn = byId("badge-conn");
+      if (conn) { conn.textContent = "CONNECTED"; conn.className = "badge badge-ok"; }
+      postToHost({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+      setStatus("Handshake complete");
+      if (!state.snapshot) refreshSnapshot();
+    }).catch(function (err) {
+      var conn = byId("badge-conn");
+      if (conn) { conn.textContent = "ERROR"; conn.className = "badge badge-bad"; }
+      setStatus("Init failed: " + (err && err.message ? err.message : String(err)));
+    });
+  }
+
+  window.__CONV_MESH_APP__ = {
+    state: state,
+    buildFileUri: buildFileUri,
+    callServerTool: callServerTool,
+    refreshSnapshot: refreshSnapshot,
+    pollEpochAndRefreshIfDirty: pollEpochAndRefreshIfDirty,
+    setAutoRefreshInterval: setAutoRefreshInterval,
+    renderSnapshot: renderSnapshot,
+    renderMetrics: renderMetrics,
+    armOrConfirmAction: armOrConfirmAction,
+    switchTab: switchTab
+  };
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bootstrap);
+  else bootstrap();
+})();
+</script>
+</body>
+</html>

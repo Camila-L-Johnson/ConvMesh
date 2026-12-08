@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "conv-mesh": {
+      "command": "py",
+      "args": [
+        "-3",
+        "-O",
+        "${PLUGIN_ROOT}/mcp/run_server.py"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

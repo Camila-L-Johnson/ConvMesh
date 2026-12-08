@@ -1,0 +1,29 @@
+# Sample GitHub Actions workflow enforcing multi-agent workspace readiness.
+# Copy to `.github/workflows/conv-mesh-audit.yml` in your repository.
+
+name: Multi-Agent Workspace Readiness
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  workspace-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install conv-mesh (pure stdlib)
+        run: python -m pip install --no-deps conv-mesh
+
+      - name: Run read-only workspace readiness audit (min score 75)
+        run: |
+          conv-mesh-hook audit . --markdown
+          conv-mesh-hook audit . --min-score 75

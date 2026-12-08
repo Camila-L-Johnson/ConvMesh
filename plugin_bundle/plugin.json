@@ -1,0 +1,14 @@
+{
+  "name": "conv-mesh",
+  "displayName": "Conv Mesh",
+  "version": "1.1.1",
+  "description": "Zero-dependency cross-conversation coordination core, lifecycle hook harness, Git worktree merge queue, async peer mailbox, and 4-panel MCP App side pane.",
+  "author": {
+    "name": "Conv Mesh Contributors"
+  },
+  "suggestedPrompts": [
+    "Open the Conv Mesh panel with mesh_open_panel to inspect compute slots, worktrees, peer mailbox, and metrics",
+    "Claim a compute slot or hard-exclusive lockfile lease before modifying shared resources",
+    "Poll peer Q&A inbox and coordinate worktree merges via the serialized merge queue"
+  ]
+}
