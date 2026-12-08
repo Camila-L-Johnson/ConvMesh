@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import secrets
 import sys
 import tempfile
 import threading
@@ -34,9 +35,13 @@ from conv_mesh.health import (
     NeutralHealthProvider,
     capture_node_health_snapshot,
     create_default_health_provider,
+    detect_host_hardware_profile,
     get_local_node_id,
     is_pid_alive,
+    resolve_hardware_profile_path,
+    sync_node_hardware_to_mesh,
 )
+from conv_mesh.hooks.wire_adapter import SESSION_ENV_VARS
 from conv_mesh.mailbox import poll_inbox as _ro_poll_inbox
 from conv_mesh.paths import plugin_data_dir, resolve_db_path, resolve_git_common_dir, resolve_workspace_root, resolve_worktree_base
 from conv_mesh.peer_discovery import discover_live_peers, inspect_peer_target_liveness
@@ -75,6 +80,10 @@ APP_RESOURCE_META: Dict[str, Any] = {
 }
 
 _FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+_IDENTITY_HINT = (
+    "Using session-local fallback cid; pass owner_cid or set CONV_MESH_HOLDER_ID "
+    "for stable cross-process identity."
+)
 _EMOJI_RE = re.compile(
     "["
     "\U0001F300-\U0001F9FF"
@@ -288,6 +297,8 @@ class McpSession:
         self.declared_roots: List[Path] = []
         self.active_workspace: Optional[Path] = None
         self.workspace_lru: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self.session_cid: Optional[str] = None
+        self._fallback_cid: str = f"mcp_{os.getpid()}_{secrets.token_hex(4)}"
 
         self._next_req_id: int = 1
         self._pending: Dict[Any, Tuple[threading.Event, Dict[str, Any]]] = {}
@@ -296,6 +307,11 @@ class McpSession:
         self._roots_sync_event.set()
         self._roots_sync_inflight: int = 0
         self._awaiting_initialized_roots: bool = False
+
+    @property
+    def fallback_cid(self) -> str:
+        with self._lock:
+            return self.session_cid or self._fallback_cid
 
     def attach_output(self, out_stream: Any) -> None:
         with self._lock:
@@ -604,7 +620,11 @@ class McpSession:
 _DEFAULT_SESSION = McpSession()
 
 
-def _resolve_cid(args: Dict[str, Any], *keys: str) -> str:
+def _resolve_cid_with_meta(
+    args: Dict[str, Any],
+    *keys: str,
+    session: Optional[McpSession] = None,
+) -> Tuple[str, bool]:
     for k in keys:
         if k in args and args.get(k) is not None:
             v = args.get(k)
@@ -612,12 +632,20 @@ def _resolve_cid(args: Dict[str, Any], *keys: str) -> str:
                 raise ValueError(f"Expected string for '{k}', got {type(v).__name__}")
             cleaned = _strip_emojis(v).strip()
             if cleaned:
-                return cleaned
-    for env_key in ("CONV_MESH_HOLDER_ID", "ANTIGRAVITY_CONVERSATION_ID"):
+                return cleaned, False
+    for env_key in SESSION_ENV_VARS:
         val = os.environ.get(env_key, "").strip()
         if val:
-            return val
-    return f"pid_{os.getppid()}"
+            return val, False
+    if os.environ.get("CONV_MESH_LEGACY_PPID_CID", "").strip() == "1":
+        return f"pid_{os.getppid()}", False
+    eff_sess = session if session is not None else _DEFAULT_SESSION
+    return eff_sess.fallback_cid, True
+
+
+def _resolve_cid(args: Dict[str, Any], *keys: str, session: Optional[McpSession] = None) -> str:
+    cid, _used_fallback = _resolve_cid_with_meta(args, *keys, session=session)
+    return cid
 
 
 def _resolve_session_db_and_backend(
@@ -801,7 +829,7 @@ def _build_unselected_workspace_snapshot(
             "generated_ns": now_ns,
             "change_digest": "no-workspace",
         }
-    local_node = capture_node_health_snapshot(node_id=get_local_node_id(None), config=None, now_ns=now_ns)
+    local_node = capture_node_health_snapshot(node_id=get_local_node_id(None), config=None, now_ns=now_ns, include_hardware=True)
     return {
         "ok": True,
         "schema_version": 1,
@@ -864,6 +892,51 @@ def _build_unselected_workspace_snapshot(
     }
 
 
+_HW_SYNC_LOCK = threading.Lock()
+_HW_SYNC_LAST_TS: Dict[Tuple[str, str], float] = {}
+_HW_SYNC_INTERVAL_SEC = 60.0
+
+
+def _maybe_sync_local_hardware(
+    eff_root: Path,
+    cfg: ConvMeshConfig,
+    db_path: Path,
+    backend: MeshBackend,
+    now_ns: int,
+) -> None:
+    """Optional opt-in hardware sync when CONV_MESH_SYNC_HW_ON_READ=1; read-only by default."""
+    if str(os.environ.get("CONV_MESH_SYNC_HW_ON_READ", "0")).strip().lower() not in ("1", "true", "yes", "on"):
+        return
+    if str(os.environ.get("CONV_MESH_NO_HW_SYNC", "0")).strip().lower() in ("1", "true", "yes", "on"):
+        return
+    if not (db_path.is_file() or (eff_root / ".git").exists() or (eff_root / ".conv_mesh.toml").is_file()):
+        return
+    node_id = get_local_node_id(cfg)
+    cache_key = (str(db_path), node_id)
+    now_mono = time.monotonic()
+    with _HW_SYNC_LOCK:
+        last_ts = _HW_SYNC_LAST_TS.get(cache_key, 0.0)
+        if last_ts > 0.0 and (now_mono - last_ts) < _HW_SYNC_INTERVAL_SEC:
+            return
+        _HW_SYNC_LAST_TS[cache_key] = now_mono
+    try:
+        prof = detect_host_hardware_profile(node_id=node_id, config=cfg, now_ns=now_ns, use_cache=True)
+        need_file = not resolve_hardware_profile_path(db_path).is_file()
+        sync_node_hardware_to_mesh(
+            eff_root,
+            config=cfg,
+            db_path=db_path,
+            backend=backend,
+            profile=prof,
+            ttl_sec=300.0,
+            persist_file=need_file,
+            register_db=True,
+            now_ns=now_ns,
+        )
+    except Exception:
+        pass
+
+
 def _build_snapshot_payload(
     session: McpSession,
     *,
@@ -879,6 +952,7 @@ def _build_snapshot_payload(
         session, args, set_active_ws=set_active_ws, ensure_exclude=False
     )
     now_ns = time.time_ns()
+    _maybe_sync_local_hardware(eff_root, cfg, db_path, backend, now_ns)
     mesh_snap = backend.status_snapshot(now_ns=now_ns)
 
     if type(backend).__name__ == "NatsJetStreamBackend":
@@ -896,7 +970,7 @@ def _build_snapshot_payload(
         )
         mailbox_items = mb_res.get("messages", []) if isinstance(mb_res, dict) else []
 
-    local_node = capture_node_health_snapshot(node_id=get_local_node_id(cfg), config=cfg, now_ns=now_ns)
+    local_node = capture_node_health_snapshot(node_id=get_local_node_id(cfg), config=cfg, now_ns=now_ns, include_hardware=True)
     wt_list, wt_err = _list_worktrees_safe(eff_root, health_provider=_hp) if include_worktrees else ([], None)
     eff_prefix = str(getattr(cfg, "table_prefix", "mesh_") or "mesh_").strip() or "mesh_"
     live_peers = discover_live_peers(
@@ -986,7 +1060,7 @@ def _handle_claim_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
     raw_slot_arg = args.get("slot_name") if args.get("slot_name") is not None else args.get("slot_key")
     raw_slot = _parse_required_str(raw_slot_arg, "slot_name")
     slot_key = normalize_slot_key(raw_slot, default_node_id=backend.default_node_id, config=cfg)
-    owner_cid = _resolve_cid(args, "owner_cid", "cid")
+    owner_cid, used_fallback_cid = _resolve_cid_with_meta(args, "owner_cid", "cid", session=session)
     action = _parse_optional_str(args.get("action"), "action", "claim").lower()
     if action not in ("claim", "acquire", "refresh", "release", "clear_taint"):
         raise ValueError(f"Invalid 'action': {action!r}; must be claim|refresh|release|clear_taint.")
@@ -1044,7 +1118,7 @@ def _handle_claim_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
                 force_taint_reason=force_taint,
             )
         ok = bool(rel.get("ok", False))
-        return {
+        out_rel: Dict[str, Any] = {
             "ok": ok,
             "action": "release",
             "slot_name": slot_key,
@@ -1052,12 +1126,15 @@ def _handle_claim_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
             "lease_result": rel,
             "workspace_root": str(eff_root).replace("\\", "/"),
             "db_path": str(db_path).replace("\\", "/"),
-        }, not ok
+        }
+        if used_fallback_cid:
+            out_rel["identity_hint"] = _IDENTITY_HINT
+        return out_rel, not ok
 
     if action == "refresh":
         hb = backend.heartbeat_slot(slot_key, owner_cid, fencing_token=fencing_token, pid=pid, ttl_sec=ttl_sec)
         ok = bool(hb.get("ok", False))
-        return {
+        out_ref: Dict[str, Any] = {
             "ok": ok,
             "action": "refresh",
             "slot_name": slot_key,
@@ -1065,12 +1142,15 @@ def _handle_claim_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
             "lease_result": hb,
             "workspace_root": str(eff_root).replace("\\", "/"),
             "db_path": str(db_path).replace("\\", "/"),
-        }, not ok
+        }
+        if used_fallback_cid:
+            out_ref["identity_hint"] = _IDENTITY_HINT
+        return out_ref, not ok
 
     if action == "clear_taint":
         clr = backend.clear_tainted_slot(slot_key, owner_cid)
         ok = bool(clr.get("ok", False))
-        return {
+        out_clr: Dict[str, Any] = {
             "ok": ok,
             "action": "clear_taint",
             "slot_name": slot_key,
@@ -1078,7 +1158,10 @@ def _handle_claim_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
             "lease_result": clr,
             "workspace_root": str(eff_root).replace("\\", "/"),
             "db_path": str(db_path).replace("\\", "/"),
-        }, not ok
+        }
+        if used_fallback_cid:
+            out_clr["identity_hint"] = _IDENTITY_HINT
+        return out_clr, not ok
 
     raw_del = args.get("delegated_to_cid")
     delegated = _parse_optional_str(raw_del, "delegated_to_cid") if raw_del is not None else None
@@ -1097,7 +1180,7 @@ def _handle_claim_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
         claim_kwargs["delegated_to_cid"] = delegated
     dec = backend.try_claim_slot(slot_key, owner_cid, **claim_kwargs)
     lease_dict = dec.to_dict()
-    return {
+    out_claim: Dict[str, Any] = {
         "ok": bool(dec.allowed),
         "allowed": bool(dec.allowed),
         "fencing_token": int(lease_dict.get("fencing_token", 0) or 0),
@@ -1108,7 +1191,10 @@ def _handle_claim_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
         "lease": lease_dict,
         "workspace_root": str(eff_root).replace("\\", "/"),
         "db_path": str(db_path).replace("\\", "/"),
-    }, not bool(dec.allowed)
+    }
+    if used_fallback_cid:
+        out_claim["identity_hint"] = _IDENTITY_HINT
+    return out_claim, not bool(dec.allowed)
 
 
 def _handle_wait_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
@@ -1116,7 +1202,7 @@ def _handle_wait_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[s
     raw_slot_arg = args.get("slot_name") if args.get("slot_name") is not None else args.get("slot_key")
     raw_slot = _parse_required_str(raw_slot_arg, "slot_name")
     slot_key = normalize_slot_key(raw_slot, default_node_id=backend.default_node_id, config=cfg)
-    owner_cid = _resolve_cid(args, "owner_cid", "cid")
+    owner_cid = _resolve_cid(args, "owner_cid", "cid", session=session)
     timeout_sec = _parse_float(args.get("timeout_sec"), 30.0, "timeout_sec", 0.0, 600.0)
     poll_interval_sec = _parse_float(args.get("poll_interval_sec"), 0.25, "poll_interval_sec", 0.01, 5.0)
     mode = _parse_optional_str(args.get("mode"), "mode", "EXCLUSIVE").upper()
@@ -1160,16 +1246,33 @@ def _handle_claim_manifest(session: McpSession, args: Dict[str, Any]) -> Tuple[D
     action = _parse_optional_str(args.get("action"), "action", "claim").lower()
     if action not in ("claim", "release"):
         raise ValueError(f"Invalid 'action' for mesh_claim_manifest: {action!r}; expected claim|release.")
-    owner_cid = _resolve_cid(args, "owner_cid", "cid")
+    owner_cid, used_fallback_cid = _resolve_cid_with_meta(args, "owner_cid", "cid", session=session)
 
     if action == "release":
-        res = backend.release_manifest(
-            manifest_path,
-            owner_cid,
-            new_sha256=_parse_optional_str(args.get("new_sha256"), "new_sha256"),
-        )
+        new_sha256 = _parse_optional_str(args.get("new_sha256"), "new_sha256")
+        worktree_id = _parse_optional_str(args.get("worktree_id"), "worktree_id")
+        fencing_token = _parse_int(args.get("fencing_token"), 0, "fencing_token", 0, (1 << 62))
+        rel_kwargs: Dict[str, Any] = {"new_sha256": new_sha256}
+        if worktree_id:
+            rel_kwargs["worktree_id"] = worktree_id
+        if fencing_token > 0:
+            rel_kwargs["fencing_token"] = fencing_token
+        try:
+            res = backend.release_manifest(manifest_path, owner_cid, **rel_kwargs)
+        except TypeError:
+            res = None
+            for drop_key in ("fencing_token", "worktree_id"):
+                if drop_key in rel_kwargs:
+                    reduced = {k: v for k, v in rel_kwargs.items() if k != drop_key}
+                    try:
+                        res = backend.release_manifest(manifest_path, owner_cid, **reduced)
+                        break
+                    except TypeError:
+                        continue
+            if res is None:
+                res = backend.release_manifest(manifest_path, owner_cid, new_sha256=new_sha256)
         ok = bool(res.get("ok", False))
-        return {
+        out_mrel: Dict[str, Any] = {
             "ok": ok,
             "action": "release",
             "manifest_path": manifest_path,
@@ -1177,7 +1280,12 @@ def _handle_claim_manifest(session: McpSession, args: Dict[str, Any]) -> Tuple[D
             "lease_result": res,
             "workspace_root": str(eff_root).replace("\\", "/"),
             "db_path": str(db_path).replace("\\", "/"),
-        }, not ok
+        }
+        if worktree_id:
+            out_mrel["worktree_id"] = worktree_id
+        if used_fallback_cid:
+            out_mrel["identity_hint"] = _IDENTITY_HINT
+        return out_mrel, not ok
 
     raw_del = args.get("delegated_to_cid")
     delegated = _parse_optional_str(raw_del, "delegated_to_cid") if raw_del is not None else None
@@ -1191,7 +1299,7 @@ def _handle_claim_manifest(session: McpSession, args: Dict[str, Any]) -> Tuple[D
     if delegated is not None:
         manifest_kwargs["delegated_to_cid"] = delegated
     dec = backend.claim_manifest(manifest_path, owner_cid, **manifest_kwargs)
-    return {
+    out_mclm: Dict[str, Any] = {
         "ok": bool(dec.allowed),
         "action": "claim",
         "manifest_path": dec.resource_key or manifest_path,
@@ -1199,12 +1307,15 @@ def _handle_claim_manifest(session: McpSession, args: Dict[str, Any]) -> Tuple[D
         "lease": dec.to_dict(),
         "workspace_root": str(eff_root).replace("\\", "/"),
         "db_path": str(db_path).replace("\\", "/"),
-    }, not bool(dec.allowed)
+    }
+    if used_fallback_cid:
+        out_mclm["identity_hint"] = _IDENTITY_HINT
+    return out_mclm, not bool(dec.allowed)
 
 
 def _handle_ask_peer(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     eff_root, _cfg, db_path, backend, _hp = _resolve_session_db_and_backend(session, args)
-    from_cid = _resolve_cid(args, "from_cid", "owner_cid", "cid")
+    from_cid = _resolve_cid(args, "from_cid", "owner_cid", "cid", session=session)
     to_cid = _parse_optional_str(args.get("to_cid"), "to_cid", "*")
     question = _parse_required_str(args.get("question"), "question")
     topic_files = _resolve_file_list_arg(args, "topic_files", "files", "target_files")
@@ -1249,7 +1360,7 @@ def _handle_ask_peer(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[st
 def _handle_answer_peer(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     eff_root, _cfg, db_path, backend, _hp = _resolve_session_db_and_backend(session, args)
     msg_id = _parse_required_str(args.get("msg_id"), "msg_id")
-    responder_cid = _resolve_cid(args, "responder_cid", "cid", "owner_cid")
+    responder_cid = _resolve_cid(args, "responder_cid", "cid", "owner_cid", session=session)
     answer = _parse_required_str(args.get("answer"), "answer")
     res = backend.answer_peer(msg_id, responder_cid, answer)
     res["workspace_root"] = str(eff_root).replace("\\", "/")
@@ -1259,7 +1370,7 @@ def _handle_answer_peer(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict
 
 def _handle_poll_inbox(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     eff_root, _cfg, db_path, backend, _hp = _resolve_session_db_and_backend(session, args)
-    cid = _resolve_cid(args, "cid", "reader_cid", "owner_cid")
+    cid = _resolve_cid(args, "cid", "reader_cid", "owner_cid", session=session)
     include_answered = _parse_bool(args.get("include_answered"), True, "include_answered")
     direction = _parse_optional_str(args.get("direction"), "direction", "incoming").lower()
     if direction not in ("incoming", "outgoing", "all"):
@@ -1320,7 +1431,9 @@ def _handle_status(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str,
     include_idle_peers = _parse_bool(args.get("include_idle_peers"), False, "include_idle_peers")
 
     reap_res = backend.reap_expired() if reap_expired else None
-    snap = backend.status_snapshot()
+    now_ns = time.time_ns()
+    _maybe_sync_local_hardware(eff_root, cfg, db_path, backend, now_ns)
+    snap = backend.status_snapshot(now_ns=now_ns)
     eff_prefix = str(getattr(cfg, "table_prefix", "mesh_") or "mesh_").strip() or "mesh_"
     live_peers = discover_live_peers(
         db_path=db_path,
@@ -1385,7 +1498,7 @@ def _handle_status(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str,
         live_peers["idle_peers_omitted_count"] = max(0, len(all_peers) - len(kept_peers))
         live_peers["include_idle_peers"] = False
 
-    local_node = capture_node_health_snapshot(node_id=get_local_node_id(cfg), config=cfg, now_ns=now_ns)
+    local_node = capture_node_health_snapshot(node_id=get_local_node_id(cfg), config=cfg, now_ns=now_ns, include_hardware=True)
     enriched_slots = _enrich_slots_with_liveness(
         snap.get("slots", []),
         local_node_id=str(getattr(backend, "default_node_id", "") or ""),
@@ -1585,7 +1698,7 @@ def _handle_mesh_worktree(session: McpSession, args: Dict[str, Any]) -> Tuple[Di
     if action == "enqueue_merge":
         branch_name = _parse_required_str(args.get("branch_name"), "branch_name")
         base_branch = _parse_optional_str(args.get("base_branch"), "base_branch", cfg.base_branch or "main")
-        owner_cid = _resolve_cid(args, "owner_cid", "cid")
+        owner_cid = _resolve_cid(args, "owner_cid", "cid", session=session)
         test_targets = _parse_str_list(args.get("test_targets"), "test_targets")
 
         verifier: Optional[MergeVerifier] = None
@@ -1752,6 +1865,9 @@ def _handle_app_action(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
     elif action in ("release_manifest", "release_file_lease"):
         if "manifest_path" not in params:
             params["manifest_path"] = params.get("canonical_rel_path") or params.get("file_path") or ""
+        for lease_k in ("worktree_id", "fencing_token"):
+            if lease_k not in params and args.get(lease_k) is not None:
+                params[lease_k] = args[lease_k]
         params["action"] = "release"
         res, is_err = _handle_claim_manifest(session, params)
     elif action == "ask_peer":
@@ -1836,6 +1952,9 @@ TOOLS: List[Dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["claim", "release"], "default": "claim"},
                 "owner_cid": {"type": "string"},
                 "file_sha256": {"type": "string"},
+                "new_sha256": {"type": "string"},
+                "worktree_id": {"type": "string"},
+                "fencing_token": {"type": "integer", "default": 0},
                 "intent_summary": {"type": "string"},
                 "ttl_sec": {"type": "number", "default": 120.0},
                 "delegated_to_cid": {"type": "string"},
@@ -2165,6 +2284,14 @@ def _process_single_message(
         raw_params = msg.get("params")
         negotiated_version = PROTOCOL_VERSION
         if isinstance(raw_params, dict):
+            raw_sid = raw_params.get("sessionId")
+            if not (isinstance(raw_sid, str) and raw_sid.strip()):
+                raw_sid = raw_params.get("session_id")
+            if isinstance(raw_sid, str):
+                clean_sid = _strip_emojis(raw_sid).strip()
+                if clean_sid:
+                    with sess._lock:
+                        sess.session_cid = clean_sid[:128]
             req_ver = raw_params.get("protocolVersion")
             if isinstance(req_ver, str) and req_ver.strip() in SUPPORTED_PROTOCOL_VERSIONS:
                 negotiated_version = req_ver.strip()

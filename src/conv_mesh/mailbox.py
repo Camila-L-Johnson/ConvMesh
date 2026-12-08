@@ -143,6 +143,38 @@ def _validate_ttl_ns(ttl_sec: Any) -> tuple[bool, int, str]:
     return True, max(1, int(val * 1_000_000_000)), ""
 
 
+def _exact_cid_equal(cid_a: str, cid_b: str) -> bool:
+    a = str(cid_a or "").strip()
+    b = str(cid_b or "").strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    al = a.lower()
+    bl = b.lower()
+    if al != bl:
+        return False
+    return bool(_UUID_FULL_RE.match(al) or (len(al) >= MIN_UUID_PREFIX_LEN and _UUID_PREFIX_RE.match(al)))
+
+
+def _canonical_cid_token(cid: str) -> str:
+    raw = str(cid or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if _UUID_FULL_RE.match(low) or (len(low) >= MIN_UUID_PREFIX_LEN and _UUID_PREFIX_RE.match(low)):
+        return low
+    return raw
+
+
+def _canonical_mailbox_recipient_key(to_cid: str, caller_cid: str) -> str:
+    raw_to = str(to_cid or "").strip()
+    raw_caller = str(caller_cid or "").strip()
+    if raw_to not in ("", "*"):
+        return _canonical_cid_token(raw_to)
+    return _canonical_cid_token(raw_caller)
+
+
 def cids_match(cid_a: str, cid_b: str) -> bool:
     a = str(cid_a or "").strip()
     b = str(cid_b or "").strip()
@@ -495,9 +527,9 @@ def answer_peer(
             ).fetchone()[0]
             or 0
         )
+        conn.execute("COMMIT")
         if rem_open == 0:
             _unlink_mailbox_sidecar(resolved_db, expected_mtime_ns=before_mtime_ns)
-        conn.execute("COMMIT")
         return {
             "ok": True,
             "enabled": True,
@@ -534,6 +566,7 @@ def poll_inbox(
     db_path: Optional[Path | str] = None,
     project_root: Optional[Path | str] = None,
     now_ns: Optional[int] = None,
+    unread_only: bool = False,
 ) -> Dict[str, Any]:
     eff_root = Path(project_root).resolve() if project_root is not None else resolve_workspace_root()
     resolved_db = resolve_db_path(eff_root, db_path=db_path)
@@ -594,6 +627,27 @@ def poll_inbox(
             """,
             (cur_ns,),
         ).fetchall()
+        delivery_rcps_by_mid: Dict[str, List[str]] = {}
+        if rows:
+            try:
+                has_deliv = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mesh_mailbox_deliveries'"
+                ).fetchone()
+                if has_deliv is not None:
+                    row_mids = [str(r["msg_id"]) for r in rows]
+                    for off in range(0, len(row_mids), 500):
+                        chunk = row_mids[off : off + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        for dr in conn.execute(
+                            f"SELECT msg_id, recipient_cid FROM mesh_mailbox_deliveries WHERE msg_id IN ({placeholders})",
+                            tuple(chunk),
+                        ).fetchall():
+                            d_mid = str(dr["msg_id"] or "").strip()
+                            d_rcp = str(dr["recipient_cid"] or "").strip()
+                            if d_mid and d_rcp:
+                                delivery_rcps_by_mid.setdefault(d_mid, []).append(d_rcp)
+            except sqlite3.Error:
+                delivery_rcps_by_mid = {}
     except sqlite3.Error as exc:
         return {
             "ok": False,
@@ -612,9 +666,20 @@ def poll_inbox(
             except Exception:
                 pass
 
+    delivered_ids: Set[str] = set()
+    for r in rows:
+        mid_chk = str(r["msg_id"])
+        to_chk = str(r["to_cid"])
+        expected_key = _canonical_mailbox_recipient_key(to_chk, clean_cid)
+        for d_rcp in delivery_rcps_by_mid.get(mid_chk, ()):
+            if (expected_key and _exact_cid_equal(d_rcp, expected_key)) or _exact_cid_equal(d_rcp, clean_cid):
+                delivered_ids.add(mid_chk)
+                break
+
     messages: List[Dict[str, Any]] = []
     open_count = 0
     for r in rows:
+        mid = str(r["msg_id"])
         from_c = str(r["from_cid"])
         to_c = str(r["to_cid"])
         status = str(r["status"])
@@ -640,6 +705,9 @@ def poll_inbox(
             if is_direct_or_bcast and not is_my_reply and not include_answered and status != "OPEN":
                 continue
 
+        if unread_only and mid in delivered_ids:
+            continue
+
         try:
             t_list = [str(f) for f in json.loads(str(r["topic_files_json"]))]
         except Exception:
@@ -653,7 +721,7 @@ def poll_inbox(
         if len(messages) < eff_limit:
             messages.append(
                 {
-                    "msg_id": str(r["msg_id"]),
+                    "msg_id": mid,
                     "from_cid": from_c,
                     "to_cid": to_c,
                     "msg_type": str(r["msg_type"]),
@@ -666,6 +734,7 @@ def poll_inbox(
                     "created_ns": int(r["created_ns"]),
                     "answered_ns": int(r["answered_ns"]),
                     "expires_ns": int(r["expires_ns"]),
+                    "delivered": mid in delivered_ids,
                 }
             )
 

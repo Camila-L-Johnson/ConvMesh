@@ -474,6 +474,7 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     callQueue: [],
     hostCapabilities: {},
     hostCapsProvided: false,
+    hostInfo: {},
     hostContext: {},
     snapshot: null,
     activeTab: "slots",
@@ -513,6 +514,20 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
       return Boolean(caps.serverTools);
     }
     return true;
+  }
+
+  function supportsAuxPaneOpenFile() {
+    var caps = state.hostCapabilities || {};
+    if (caps["com.google.antigravity/toggle-aux-pane"] === false || caps["com.google.antigravity/ui"] === false || caps.auxPane === false) {
+      return false;
+    }
+    if (caps["com.google.antigravity/toggle-aux-pane"] || caps["com.google.antigravity/ui"] || caps.auxPane) {
+      return true;
+    }
+    if (caps.extensions && typeof caps.extensions === "object" && (caps.extensions["com.google.antigravity/ui"] || caps.extensions["com.google.antigravity/toggle-aux-pane"])) {
+      return true;
+    }
+    return false;
   }
 
   function byId(id) { return document.getElementById(id); }
@@ -878,7 +893,9 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     if (byId("kpi-slots-sub")) byId("kpi-slots-sub").textContent = "Tainted: " + tainted.length + " | Waiters: " + waiters.length;
     if (byId("kpi-health")) byId("kpi-health").textContent = String(nh.decision || "ALLOW").toUpperCase();
     if (byId("kpi-health-sub")) {
-      byId("kpi-health-sub").textContent = "RAM " + (ln.ram_available_mb != null ? ln.ram_available_mb + "MB" : "--") + " | Node " + (ln.node_id || "local");
+      var lnHw = (ln && typeof ln.hardware === "object" && ln.hardware) ? ln.hardware : {};
+      var gpuBrief = lnHw.gpu_present && lnHw.gpu_name ? (" | " + String(lnHw.gpu_name).slice(0, 26)) : "";
+      byId("kpi-health-sub").textContent = "RAM " + (ln.ram_available_mb != null ? Math.round(Number(ln.ram_available_mb)) + "MB" : "--") + " | Node " + (ln.node_id || "local") + gpuBrief;
     }
     if (byId("kpi-wt")) byId("kpi-wt").textContent = worktrees.length + " worktrees";
     if (byId("kpi-mq")) byId("kpi-mq").textContent = "Merge queue: " + mergeQueue.length;
@@ -1084,14 +1101,32 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
       cardsHost.innerHTML = nodesArr.map(function (entry) {
         var nid = String(entry.node_id || "local");
         var p = entry.payload || entry;
-        var ramTxt = p.ram_available_mb != null ? (String(p.ram_available_mb) + " MB") : "--";
-        return '<div class="kpi-card"><div class="item-head" style="margin-bottom:2px"><span class="kpi-label">' + escapeHtml(nid) + '</span><span class="badge badge-ok">ONLINE</span></div>' +
+        var hw = (p && typeof p.hardware === "object" && p.hardware) ? p.hardware : {};
+        var ramAvail = p.ram_available_mb != null ? Math.round(Number(p.ram_available_mb)) : (hw.ram_available_mb != null ? Math.round(Number(hw.ram_available_mb)) : null);
+        var ramTot = p.ram_total_mb != null ? Math.round(Number(p.ram_total_mb)) : (hw.ram_total_mb != null ? Math.round(Number(hw.ram_total_mb)) : null);
+        var ramTxt = ramAvail != null ? (ramTot != null ? (ramAvail + " / " + ramTot + " MB") : (ramAvail + " MB")) : "--";
+        var osTag = hw.os_family ? (String(hw.os_family) + (hw.arch ? ("/" + String(hw.arch)) : "")) : "ONLINE";
+        var gpuTxt = "CPU-only";
+        if (hw.gpu_present && hw.gpu_name) {
+          var vramGb = hw.gpu_vram_total_mb != null ? (" (" + (Number(hw.gpu_vram_total_mb) / 1024).toFixed(1) + " GB)") : "";
+          gpuTxt = String(hw.gpu_name) + vramGb;
+        }
+        var probeTxt = hw.gpu_probe_tool ? (" | Probe: " + String(hw.gpu_probe_tool)) : "";
+        var cpuTxt = hw.cpu_name ? (String(hw.cpu_name) + (hw.cpu_cores ? (" (" + String(hw.cpu_cores) + "c)") : "")) : "";
+        return '<div class="kpi-card"><div class="item-head" style="margin-bottom:2px"><span class="kpi-label">' + escapeHtml(nid) + '</span><span class="badge badge-ok">' + escapeHtml(osTag) + '</span></div>' +
+          '<div class="kpi-sub">GPU: ' + escapeHtml(gpuTxt + probeTxt) + '</div>' +
+          (cpuTxt ? ('<div class="kpi-sub">CPU: ' + escapeHtml(cpuTxt) + '</div>') : '') +
           '<div class="kpi-sub">RAM: ' + escapeHtml(ramTxt) + '</div></div>';
       }).join("");
     }
     var box = byId("node-health-box");
     if (box) {
+      var lnHw = (ln && typeof ln.hardware === "object" && ln.hardware) ? ln.hardware : {};
+      var hwSyncLine = lnHw.gpu_present
+        ? (String(lnHw.gpu_name || "GPU") + " | source=" + String(lnHw.gpu_detection_source || "auto") + " | probe=" + String(lnHw.gpu_probe_tool || "none"))
+        : ("CPU-only (" + String(lnHw.cpu_cores || "--") + " cores) | source=" + String(lnHw.gpu_detection_source || "none"));
       var rows = [
+        ["Hardware Sync", hwSyncLine],
         ["Slot Policy", String(cfg.slot_policy || "open") + " | transport=" + String(cfg.transport_backend || "sqlite")],
         ["Base Branch", String(cfg.base_branch || "main") + " | trusted=" + Boolean(cfg.trusted)],
         ["Hierarchies", JSON.stringify(cfg.hierarchies || {})]
@@ -1127,7 +1162,7 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
         '<td>' + escapeHtml(l.intent_summary || "") + '</td>' +
         '<td>' + escapeHtml(ttlRem) + '</td>' +
         '<td><button class="btn" data-action="open-file" data-path="' + escapeHtml(l.canonical_rel_path) + '" type="button">Open</button> ' +
-        '<button class="btn btn-danger" data-action="release-manifest" data-path="' + escapeHtml(l.canonical_rel_path) + '" data-cid="' + escapeHtml(l.owner_cid) + '" type="button">Release</button></td></tr>';
+        '<button class="btn btn-danger" data-action="release-manifest" data-path="' + escapeHtml(l.canonical_rel_path) + '" data-cid="' + escapeHtml(l.owner_cid) + '" data-worktree-id="' + escapeHtml(l.worktree_id || "main") + '"' + (l.fencing_token ? (' data-fencing-token="' + escapeHtml(l.fencing_token) + '"') : '') + ' type="button">Release</button></td></tr>';
     }).join("");
   }
 
@@ -1477,7 +1512,13 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
         runAppAction("clear_taint", { slot_name: target.dataset.slot, owner_cid: getActivePeerCid(null) });
       } else if (act === "release-manifest") {
         if (!armOrConfirmAction(target, "Confirm Release")) return;
-        runAppAction("release_manifest", { manifest_path: target.dataset.path, owner_cid: target.dataset.cid || getActivePeerCid(null) });
+        var relManParams = {
+          manifest_path: target.dataset.path,
+          owner_cid: target.dataset.cid || getActivePeerCid(null),
+          worktree_id: target.dataset.worktreeId || "main"
+        };
+        if (target.dataset.fencingToken) relManParams.fencing_token = Number(target.dataset.fencingToken || 0);
+        runAppAction("release_manifest", relManParams);
       } else if (act === "answer-peer") {
         var msgId = target.dataset.msgId;
         var inp = null;
@@ -1503,6 +1544,19 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
         var rel = target.dataset.path || "";
         var wsRoot = (state.snapshot && state.snapshot.workspace_root) ? state.snapshot.workspace_root : state.selectedWorkspace;
         var fileUri = buildFileUri(rel, wsRoot);
+        if (!supportsAuxPaneOpenFile()) {
+          var fullPath = (wsRoot && rel && !/^[A-Za-z]:[\\/]/.test(rel) && rel.charAt(0) !== "/")
+            ? (String(wsRoot).replace(/[\\/]+$/, "") + "/" + rel.replace(/^\/+/, ""))
+            : (rel || fileUri);
+          if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function" && fullPath) {
+            navigator.clipboard.writeText(fullPath)
+              .then(function () { setStatus("Copied file path to clipboard: " + rel); })
+              .catch(function () { setStatus("File path: " + (fullPath || rel)); });
+          } else {
+            setStatus("File path: " + (fullPath || rel));
+          }
+          return;
+        }
         sendRawRequest("com.google.antigravity/toggle-aux-pane", { tabType: "fileView", uri: fileUri })
           .then(function (res) {
             if (res && res.isError) {
@@ -1528,6 +1582,9 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     }).then(function (res) {
       if (state.teardown) return;
       state.initialized = true;
+      if (res && res.hostInfo && typeof res.hostInfo === "object") {
+        state.hostInfo = res.hostInfo;
+      }
       if (res && res.hostCapabilities && typeof res.hostCapabilities === "object") {
         state.hostCapabilities = res.hostCapabilities;
         state.hostCapsProvided = true;
@@ -1545,7 +1602,9 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
             refreshSnapshot();
           }
         }, STARTUP_REFRESH_DEBOUNCE_MS);
-        if (state.startupRefreshTimer && typeof state.startupRefreshTimer.unref === "function") state.startupRefreshTimer.unref();
+        if (state.startupRefreshTimer && typeof state.startupRefreshTimer.unref === "function") {
+          state.startupRefreshTimer.unref();
+        }
       }
     }).catch(function (err) {
       var conn = byId("badge-conn");
@@ -1566,6 +1625,7 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     armOrConfirmAction: armOrConfirmAction,
     switchTab: switchTab,
     canCallServerTools: canCallServerTools,
+    supportsAuxPaneOpenFile: supportsAuxPaneOpenFile,
     resolveAppVersion: resolveAppVersion
   };
 

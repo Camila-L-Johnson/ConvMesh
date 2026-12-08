@@ -2,6 +2,21 @@
 
 All notable changes to `conv-mesh` are documented in this file.
 
+## 1.2.0
+
+### Added
+- **Shell-to-Lockfile OCC Interlocking & Monorepo Lockfiles**: `PreToolUse` now infers targeted lockfiles from package-manager shell commands (`cargo add/remove`, `npm`/`pnpm`/`yarn`, `uv`/`poetry`, `go`, `bundle`, `composer`) and acquires/rolls back hard-exclusive SHA-256 leases atomically across nested monorepo paths and case-insensitive macOS filesystems.
+- **Terminal Operator CLI (6 Commands)**: Added `conv-mesh-hook status`, `slots`, `clear-taint`, `release`, `worktree`, and `mailbox` subcommands alongside `--resolve-paths`, `--hook-entrypoint`, `--mcp-entrypoint`, and `--claude-shared` in `conv-mesh-hook init`.
+- **Worktree Bootstrap & Port Offsets**: Added declarative Tier-A `[worktree]` bootstrap copying (`.worktreeinclude` / `copy_files`, path-jailed inside the repository) plus deterministic `CONV_MESH_PORT_OFFSET` injection for parallel linked worktrees.
+- **Cross-OS GPU Probes & Safe Idle Recovery**: Added Linux DRM sysfs VRAM probing, graceful macOS unified-memory sampling, `CONV_MESH_PHYSICAL_HOST_NODE_ID` / Win+WSL shared-host warnings, and safe `clear-taint` recovery when idle VRAM is within the `<= 256 MB` / `<= 5%` ceiling (while keeping release paths strictly conservative).
+- **Release Checksums & Publication-Grade Benchmarks**: Added `--write-checksums` / `SHA256SUMS.txt` verification in `build_plugin_zips.py` and release asset attachment in CI, plus replicated multi-process spawn benchmarks with median, IQR, bootstrap 95% CI, RO/RW hooks, and executed baseline controls.
+
+### Fixed
+- **MCP-to-Hook Session Identity Alignment**: Unified `SESSION_ENV_VARS` across hooks and MCP, replaced shared-PPID collisions with per-session fallback IDs (`mcp_<pid>_<nonce>` + `identity_hint`, legacy opt-in via `CONV_MESH_LEGACY_PPID_CID=1`), and forwarded `worktree_id` + `fencing_token` from the MCP side pane to `release_manifest`.
+- **Tier-B Health Provider & Hook Packaging Parity**: Wired trusted `config.health_provider` into `create_default_health_provider()` and `PostToolUse`, wired `enable_gpu_probe=True` into IDE installers, corrected regex hook matchers (`""`) in `hooks.{win,unix}.json`, fixed `wsl --shutdown` lifecycle matching, and resolved ancestor `.git` walks from subdirectories.
+- **Hardened Concurrency, NATS & Mailbox Guarantees**: Closed batch-eviction parent taint retention, multi-child taint-set clearing, drain-waiter admission fairness (`mesh_waiters.mode`), NATS pending-taint CAS reconciliation & strict partition handling, in-transaction OCC & fenced manifest releases, atomic single-transaction mailbox delivery claims, lock-order deadlock prevention in `worktree_queue.py`, and positional non-interference in `conv-mesh-diag/v1`.
+- **Workspace Auditor Accuracy**: Enforced active hook/MCP gating on lockfile OCC checks, added bounded depth-2 monorepo container scanning, aligned GPU readiness checks with `doctor`, and converged MCP-only IDE scores.
+
 ## 1.1.1
 
 ### Added

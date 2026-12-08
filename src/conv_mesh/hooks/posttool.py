@@ -272,7 +272,7 @@ def _fast_sqlite_refresh_or_release(
                     conn.execute(
                         """
                         UPDATE file_leases
-                           SET file_sha256 = ?, expires_ns = ?, last_edit_ns = ?
+                           SET file_sha256 = ?, expires_ns = MAX(expires_ns, ?), last_edit_ns = ?
                          WHERE worktree_id = ? AND canonical_rel_path = ? AND owner_cid = ?
                         """,
                         (new_sha, exp_ns, cur_ns, worktree_id, rel, owner_cid),
@@ -281,7 +281,7 @@ def _fast_sqlite_refresh_or_release(
                 conn.execute(
                     """
                     UPDATE file_leases
-                       SET expires_ns = ?, last_edit_ns = ?
+                       SET expires_ns = MAX(expires_ns, ?), last_edit_ns = ?
                      WHERE worktree_id = ? AND canonical_rel_path = ? AND owner_cid = ?
                     """,
                     (exp_ns, cur_ns, worktree_id, rel, owner_cid),
@@ -426,6 +426,14 @@ def handle_post_tool_use(
         if not matched_rules:
             return {}
         eff_cfg = _ensure_full_config(eff_root, eff_cfg)
+        eff_hp = health_provider
+        if eff_hp is None and eff_cfg.trusted and eff_cfg.health_provider:
+            from conv_mesh.health import create_default_health_provider
+
+            try:
+                eff_hp = create_default_health_provider(config=eff_cfg)
+            except Exception:
+                eff_hp = None
         eff_db = Path(db_path).resolve() if db_path is not None else _resolve_db_cached(eff_root, eff_cfg)
         if backend is not None:
             eff_backend = backend
@@ -436,7 +444,7 @@ def handle_post_tool_use(
                 db_path=eff_db,
                 project_root=eff_root,
                 config=eff_cfg,
-                health_provider=health_provider,
+                health_provider=eff_hp,
             )
         for rule in matched_rules:
             _release_hook_slot_safe(
@@ -444,7 +452,7 @@ def handle_post_tool_use(
                 str(rule.slot),
                 cid,
                 has_error=has_error,
-                health_provider=health_provider,
+                health_provider=eff_hp,
                 config=eff_cfg,
             )
         return {}

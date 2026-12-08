@@ -489,7 +489,9 @@ def validate_slot_hierarchies(
     all_parents: set[str] = set()
 
     for raw_p in raw_hierarchies.keys():
-        p = str(raw_p or "").strip().lower()
+        if not isinstance(raw_p, str):
+            raise ValueError(f"CONFIG_HIERARCHY_INVALID: invalid parent slot name {raw_p!r}")
+        p = raw_p.strip().lower()
         if not p or not _SLOT_NAME_RE.match(p):
             raise ValueError(f"CONFIG_HIERARCHY_INVALID: invalid parent slot name {raw_p!r}")
         if p in all_parents:
@@ -497,20 +499,22 @@ def validate_slot_hierarchies(
         all_parents.add(p)
 
     for raw_p, raw_children in raw_hierarchies.items():
-        p = str(raw_p or "").strip().lower()
+        p = raw_p.strip().lower()
         if not isinstance(raw_children, (list, tuple)):
             raise ValueError(f"CONFIG_HIERARCHY_INVALID: children for {p!r} must be a list")
         clean_children: List[str] = []
         seen_local: set[str] = set()
         for raw_c in raw_children:
-            c = str(raw_c or "").strip().lower()
+            if not isinstance(raw_c, str):
+                raise ValueError(f"CONFIG_HIERARCHY_INVALID: invalid child slot name {raw_c!r} under {p!r}")
+            c = raw_c.strip().lower()
             if not c or not _SLOT_NAME_RE.match(c):
                 raise ValueError(f"CONFIG_HIERARCHY_INVALID: invalid child slot name {raw_c!r} under {p!r}")
             if c == p:
                 raise ValueError(f"CONFIG_HIERARCHY_INVALID: self-loop on slot {p!r}")
             if c in all_parents:
                 raise ValueError(f"CONFIG_HIERARCHY_INVALID: depth >= 2 or cycle via parent/child {c!r}")
-            if c in child_to_parent:
+            if c in child_to_parent and child_to_parent[c] != p:
                 raise ValueError(
                     f"CONFIG_HIERARCHY_INVALID: multi-parent overlap on child {c!r} "
                     f"({child_to_parent[c]!r} and {p!r})"
@@ -520,6 +524,11 @@ def validate_slot_hierarchies(
                 clean_children.append(c)
                 child_to_parent[c] = p
         parent_to_children[p] = tuple(clean_children)
+
+    overlap_parent_child = all_parents & set(child_to_parent.keys())
+    if overlap_parent_child:
+        first = sorted(overlap_parent_child)[0]
+        raise ValueError(f"CONFIG_HIERARCHY_INVALID: depth >= 2 or cycle via parent/child {first!r}")
 
     return parent_to_children, child_to_parent
 
@@ -633,8 +642,9 @@ def load_config(
         has_trust_file
         and trust_rec is not None
         and cfg_valid_file
-        and bool(cfg_sha)
-        and trust_rec.config_sha256 == cfg_sha
+        and len(cfg_sha) == 64
+        and len(trust_rec.config_sha256) == 64
+        and secrets.compare_digest(trust_rec.config_sha256, cfg_sha)
     )
 
     raw_sv = parsed.get("schema_version")
@@ -661,8 +671,11 @@ def load_config(
     default_ttl_sec = _safe_float(slots_sec.get("default_ttl_sec"), 20.0)
     hook_default_ttl_sec = _safe_float(slots_sec.get("hook_default_ttl_sec"), 180.0)
 
-    raw_hier = slots_sec.get("hierarchies") if isinstance(slots_sec.get("hierarchies"), dict) else {}
-    hierarchies, child_to_parent = validate_slot_hierarchies(raw_hier)
+    raw_hier = slots_sec.get("hierarchies")
+    if raw_hier is None:
+        hierarchies, child_to_parent = {}, {}
+    else:
+        hierarchies, child_to_parent = validate_slot_hierarchies(raw_hier)
 
     hg_sec = slots_sec.get("health_gated") if isinstance(slots_sec.get("health_gated"), dict) else {}
     health_gated_slots = frozenset(
@@ -767,6 +780,9 @@ def load_config(
         untrusted_ignored.append("transport")
     if "providers" in parsed and not is_trusted:
         untrusted_ignored.append("providers")
+    for top_tier_b in ("verify_commands", "health_provider", "policy_provider", "posttool_provider", "verifier_provider"):
+        if top_tier_b in parsed and not is_trusted:
+            untrusted_ignored.append(top_tier_b)
 
     # Tier B defaults (never populated from untrusted repo TOML)
     db_path = ""

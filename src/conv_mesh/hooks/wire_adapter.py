@@ -79,7 +79,18 @@ def _extract_patch_file_paths(raw_patch: str) -> List[str]:
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Any, Dict, List, Optional, Set
+    from typing import Any, Dict, List, Optional, Set, Tuple
+
+SESSION_ENV_VARS: Tuple[str, ...] = (
+    "CONV_MESH_HOLDER_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "CLAUDE_SESSION_ID",
+    "GEMINI_CLI_SESSION_ID",
+    "CURSOR_COMPOSER_ID",
+    "CODEX_SESSION_ID",
+    "GOOSE_SESSION_ID",
+    "VSCODE_AGENT_SESSION_ID",
+)
 
 _COMMAND_TOOL_NAMES = frozenset(
     {
@@ -325,16 +336,7 @@ def extract_conversation_id(payload: Optional[Dict[str, Any]] = None) -> str:
             cid = conv.get("id") or conv.get("conversationId")
             if isinstance(cid, str) and cid.strip():
                 return cid.strip()
-    for env_key in (
-        "CONV_MESH_HOLDER_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "CLAUDE_SESSION_ID",
-        "GEMINI_CLI_SESSION_ID",
-        "CURSOR_COMPOSER_ID",
-        "CODEX_SESSION_ID",
-        "GOOSE_SESSION_ID",
-        "VSCODE_AGENT_SESSION_ID",
-    ):
+    for env_key in SESSION_ENV_VARS:
         val = os.environ.get(env_key, "").strip()
         if val:
             return val

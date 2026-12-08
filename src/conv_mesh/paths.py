@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import sys
 from pathlib import Path
@@ -102,17 +103,51 @@ def _is_hard_exclusive_manifest(
     rel_path: str,
     manifests: AbstractSet[str] = DEFAULT_MANIFEST_NAMES,
 ) -> bool:
-    if not rel_path:
+    raw = str(rel_path or "").replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    norm = raw.lstrip("/")
+    if not norm:
         return False
-    if sys.platform == "win32":
-        low = rel_path.lower()
-        return any(m.lower() == low for m in manifests)
-    if rel_path in manifests:
-        return True
-    low = rel_path.lower()
+    base = norm.rsplit("/", 1)[-1]
+    norm_low = norm.lower()
+    base_low = base.lower()
+    case_insensitive = sys.platform in ("win32", "darwin")
     for m in manifests:
-        if m == m.lower() and m == low:
-            return True
+        m_raw = str(m or "").replace("\\", "/")
+        while m_raw.startswith("./"):
+            m_raw = m_raw[2:]
+        m_norm = m_raw.lstrip("/")
+        if not m_norm:
+            continue
+        m_low = m_norm.lower()
+        has_slash = "/" in m_norm
+        is_glob = ("*" in m_norm) or ("?" in m_norm)
+        if is_glob:
+            if case_insensitive:
+                if fnmatch.fnmatchcase(norm_low, m_low) or (not has_slash and fnmatch.fnmatchcase(base_low, m_low)):
+                    return True
+            else:
+                if fnmatch.fnmatchcase(norm, m_norm) or (not has_slash and fnmatch.fnmatchcase(base, m_norm)):
+                    return True
+                if m_norm == m_low and (
+                    fnmatch.fnmatchcase(norm_low, m_low)
+                    or (not has_slash and fnmatch.fnmatchcase(base_low, m_low))
+                ):
+                    return True
+            continue
+        if has_slash:
+            if case_insensitive:
+                if norm_low == m_low:
+                    return True
+            elif norm == m_norm or (m_norm == m_low and norm_low == m_low):
+                return True
+        else:
+            if case_insensitive:
+                if base_low == m_low:
+                    return True
+            elif norm == m_norm or base == m_norm or (m_norm == m_low and base_low == m_low):
+                return True
     return False
 
 
@@ -439,15 +474,73 @@ def resolve_git_common_dir(repo_root: Path) -> GitWorkspaceInfo:
         )
 
     if not dot_git.exists():
-        return GitWorkspaceInfo(
-            repo_root=root,
-            is_git_repo=False,
-            git_common_dir=None,
-            worktree_id="main",
-            repo_hash=fallback_hash,
-            default_db_path=fallback_db,
-            validation_error="NO_DOT_GIT",
-        )
+        found_root: Optional[Path] = None
+        cur = root
+        try:
+            if _is_reparse_point(cur):
+                return GitWorkspaceInfo(
+                    repo_root=root,
+                    is_git_repo=False,
+                    git_common_dir=None,
+                    worktree_id="main",
+                    repo_hash=fallback_hash,
+                    default_db_path=fallback_db,
+                    validation_error="SYMLINK_DOT_GIT_REJECTED",
+                )
+        except OSError:
+            return GitWorkspaceInfo(
+                repo_root=root,
+                is_git_repo=False,
+                git_common_dir=None,
+                worktree_id="main",
+                repo_hash=fallback_hash,
+                default_db_path=fallback_db,
+                validation_error="DOT_GIT_STAT_ERROR",
+            )
+        for _hop in range(32):
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+            cand_git = cur / ".git"
+            try:
+                if _is_reparse_point(cur) or _is_reparse_point(cand_git):
+                    return GitWorkspaceInfo(
+                        repo_root=root,
+                        is_git_repo=False,
+                        git_common_dir=None,
+                        worktree_id="main",
+                        repo_hash=fallback_hash,
+                        default_db_path=fallback_db,
+                        validation_error="SYMLINK_DOT_GIT_REJECTED",
+                    )
+                if cand_git.exists():
+                    found_root = cur
+                    break
+            except OSError:
+                return GitWorkspaceInfo(
+                    repo_root=root,
+                    is_git_repo=False,
+                    git_common_dir=None,
+                    worktree_id="main",
+                    repo_hash=fallback_hash,
+                    default_db_path=fallback_db,
+                    validation_error="DOT_GIT_STAT_ERROR",
+                )
+        if found_root is None:
+            return GitWorkspaceInfo(
+                repo_root=root,
+                is_git_repo=False,
+                git_common_dir=None,
+                worktree_id="main",
+                repo_hash=fallback_hash,
+                default_db_path=fallback_db,
+                validation_error="NO_DOT_GIT",
+            )
+        root = found_root
+        dot_git = root / ".git"
+        fallback_hash = hashlib.sha256(_norm_path_key(root).encode("utf-8")).hexdigest()
+        fallback_db = (plugin_data_dir() / "workspaces" / fallback_hash[:16] / "mesh.db").resolve()
 
     if dot_git.is_dir():
         if not _has_valid_git_objects_and_head(dot_git):

@@ -2,7 +2,7 @@
   "conv-mesh-pretool": {
     "PreToolUse": [
       {
-        "matcher": "*",
+        "matcher": "",
         "hooks": [
           {
             "type": "command",
@@ -16,7 +16,7 @@
   "conv-mesh-posttool": {
     "PostToolUse": [
       {
-        "matcher": "*",
+        "matcher": "",
         "hooks": [
           {
             "type": "command",

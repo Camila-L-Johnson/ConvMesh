@@ -44,7 +44,7 @@ jobs:
 
       - name: Verify Profile A ZIP build and benchmark quick smoke (Python 3.11+)
         run: |
-          python scripts/build_plugin_zips.py --out-dir dist_plugins --verify --json
+          python scripts/build_plugin_zips.py --out-dir dist_plugins --write-checksums --verify --json
           python benchmarks/run_benchmarks.py --quick --markdown
 
   wheel-clean-install:

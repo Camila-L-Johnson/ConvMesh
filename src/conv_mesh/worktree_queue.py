@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -19,7 +21,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from conv_mesh.backend import DEFAULT_HEARTBEAT_SEC, DEFAULT_SLOT_TTL_SEC, MeshBackend, create_mesh_backend
 from conv_mesh.config import DEFAULT_MANIFESTS, ConvMeshConfig, load_config
 from conv_mesh.health import NeutralHealthProvider, evaluate_health_predicate
-from conv_mesh.paths import resolve_git_common_dir, resolve_worktree_base, resolve_workspace_root
+from conv_mesh.paths import (
+    _is_reparse_point,
+    resolve_git_common_dir,
+    resolve_worktree_base,
+    resolve_workspace_root,
+)
 from conv_mesh.protocols import HealthProvider, MergeVerifier
 from conv_mesh.sqlite_backend import (
     SlotLeaseGuard,
@@ -32,7 +39,7 @@ MIN_GIT_VERSION: Tuple[int, int] = (2, 38)
 DEFAULT_MERGE_QUEUE_TIMEOUT_SEC = 120.0
 DEFAULT_GATE_TIMEOUT_SEC = 300.0
 _FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
-_NO_WINDOW_FLAGS: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
+_NO_WINDOW_FLAGS: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 1 << 27)) if sys.platform == "win32" else 0
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _GIT_VER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 
@@ -180,6 +187,7 @@ class WorktreeSpec:
     is_detached: bool = False
     is_locked: bool = False
     prunable: bool = False
+    port_offset: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -207,6 +215,212 @@ class MergeResult:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def _validate_bootstrap_rel_path(raw: str) -> Optional[Path]:
+    clean = str(raw or "").strip().replace("\\", "/")
+    if not clean or any(ord(ch) < 0x20 for ch in clean):
+        return None
+    while clean.startswith("./"):
+        clean = clean[2:]
+    if not clean or clean.startswith("/"):
+        return None
+    cand = Path(clean)
+    if cand.is_absolute():
+        return None
+    parts = [p for p in clean.split("/") if p]
+    if not parts:
+        return None
+    if ":" in parts[0]:
+        return None
+    for part in parts:
+        if part in (".", "..") or part.lower() == ".git":
+            return None
+    return Path(*parts)
+
+
+def _read_worktree_bootstrap_spec(eff_root: Path) -> Tuple[List[str], List[str], int, int]:
+    copy_files: List[str] = []
+    symlink_paths: List[str] = []
+    port_base = 100
+    port_stride = 10
+
+    toml_path = eff_root / ".conv_mesh.toml"
+    try:
+        if toml_path.is_file() and not _is_reparse_point(toml_path):
+            raw_bytes = toml_path.read_bytes()
+            if len(raw_bytes) <= 262144:
+                doc = tomllib.loads(raw_bytes.decode("utf-8", errors="strict"))
+                wt_tbl = doc.get("worktree") if isinstance(doc, dict) else None
+                if isinstance(wt_tbl, dict):
+                    raw_cp = wt_tbl.get("copy_files")
+                    if isinstance(raw_cp, list):
+                        copy_files.extend(str(x).strip() for x in raw_cp if isinstance(x, str) and str(x).strip())
+                    raw_sym = wt_tbl.get("symlink_paths")
+                    if isinstance(raw_sym, list):
+                        symlink_paths.extend(str(x).strip() for x in raw_sym if isinstance(x, str) and str(x).strip())
+                    raw_base = wt_tbl.get("port_offset_base")
+                    if isinstance(raw_base, int) and not isinstance(raw_base, bool):
+                        port_base = max(0, min(50000, raw_base))
+                    raw_stride = wt_tbl.get("port_offset_stride")
+                    if isinstance(raw_stride, int) and not isinstance(raw_stride, bool):
+                        port_stride = max(1, min(1000, raw_stride))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+        pass
+
+    inc_path = eff_root / ".worktreeinclude"
+    try:
+        if inc_path.is_file() and not _is_reparse_point(inc_path):
+            raw_inc = inc_path.read_bytes()
+            if len(raw_inc) <= 65536:
+                for line in raw_inc.decode("utf-8", errors="replace").splitlines():
+                    s = line.strip()
+                    if s and not s.startswith("#"):
+                        copy_files.append(s)
+    except OSError:
+        pass
+
+    return copy_files, symlink_paths, port_base, port_stride
+
+
+def _compute_worktree_port_offset(
+    run_id: str,
+    branch_name: str,
+    wt_name: str,
+    *,
+    base: int = 100,
+    stride: int = 10,
+) -> int:
+    eff_stride = max(1, min(1000, int(stride)))
+    eff_base = max(0, min(50000, int(base)))
+    buckets = max(1, 4000 // eff_stride)
+    key = f"{run_id}:{branch_name}:{wt_name}".encode("utf-8")
+    digest = int.from_bytes(hashlib.sha256(key).digest()[:4], "big")
+    offset = eff_base + (digest % buckets) * eff_stride
+    return offset if offset > 0 else eff_stride
+
+
+def _source_stays_within_root(eff_root_res: Path, rel: Path) -> Optional[Path]:
+    cur = eff_root_res
+    try:
+        for part in rel.parts:
+            cur = cur / part
+            if _is_reparse_point(cur):
+                if not cur.resolve().is_relative_to(eff_root_res):
+                    return None
+        resolved = cur.resolve()
+        return resolved if resolved.is_relative_to(eff_root_res) else None
+    except OSError:
+        return None
+
+
+def _has_reparse_under(base_dir: Path, rel: Path) -> bool:
+    cur = base_dir
+    try:
+        for part in rel.parts:
+            if not part or part == ".":
+                continue
+            cur = cur / part
+            if _is_reparse_point(cur):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _apply_worktree_bootstrap(
+    eff_root: Path,
+    wt_path: Path,
+    *,
+    run_id: str,
+    branch_name: str,
+) -> int:
+    """Apply Tier-A path-jailed copy/symlink bootstrap and compute deterministic port_offset."""
+    eff_root_res = eff_root.resolve()
+    wt_res = wt_path.resolve()
+    copy_files, symlink_paths, port_base, port_stride = _read_worktree_bootstrap_spec(eff_root_res)
+    port_offset = _compute_worktree_port_offset(
+        run_id,
+        branch_name,
+        wt_res.name,
+        base=port_base,
+        stride=port_stride,
+    )
+
+    seen_copy: set[str] = set()
+    for raw_item in copy_files:
+        rel = _validate_bootstrap_rel_path(raw_item)
+        if rel is None:
+            continue
+        rel_key = rel.as_posix()
+        if rel_key in seen_copy:
+            continue
+        seen_copy.add(rel_key)
+        src = eff_root_res / rel
+        dst = wt_res / rel
+        if not src.exists() or dst.exists() or _is_reparse_point(dst):
+            continue
+        src_res = _source_stays_within_root(eff_root_res, rel)
+        if src_res is None or not src_res.is_file():
+            continue
+        if _has_reparse_under(wt_res, rel.parent):
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.parent.resolve().is_relative_to(wt_res):
+                continue
+            shutil.copy2(src_res, dst)
+        except OSError:
+            continue
+
+    seen_sym: set[str] = set()
+    for raw_item in symlink_paths:
+        rel = _validate_bootstrap_rel_path(raw_item)
+        if rel is None:
+            continue
+        rel_key = rel.as_posix()
+        if rel_key in seen_sym:
+            continue
+        seen_sym.add(rel_key)
+        src = eff_root_res / rel
+        dst = wt_res / rel
+        if not src.exists() or dst.exists() or _is_reparse_point(dst):
+            continue
+        src_res = _source_stays_within_root(eff_root_res, rel)
+        if src_res is None:
+            continue
+        if _has_reparse_under(wt_res, rel.parent):
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst_parent_res = dst.parent.resolve()
+            if not dst_parent_res.is_relative_to(wt_res):
+                continue
+            try:
+                link_target = os.path.relpath(str(src_res), str(dst_parent_res))
+            except ValueError:
+                link_target = str(src_res)
+            try:
+                os.symlink(link_target, dst, target_is_directory=src_res.is_dir())
+            except OSError:
+                if sys.platform == "win32" and src_res.is_dir() and not dst.exists() and not _is_reparse_point(dst):
+                    try:
+                        run_kw: Dict[str, Any] = {
+                            "stdin": subprocess.DEVNULL,
+                            "capture_output": True,
+                            "text": True,
+                            "timeout": 5.0,
+                            "check": False,
+                        }
+                        if _NO_WINDOW_FLAGS:
+                            run_kw["creationflags"] = _NO_WINDOW_FLAGS
+                        subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(src_res)], **run_kw)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+        except OSError:
+            continue
+
+    return port_offset
 
 
 def create_worktree(
@@ -247,6 +461,7 @@ def create_worktree(
         err = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"git worktree add failed (rc={proc.returncode}): {err}")
 
+    port_offset = _apply_worktree_bootstrap(eff_root, wt_path, run_id=clean_run, branch_name=clean_branch)
     head_proc = _run_git(wt_path, ["rev-parse", "HEAD"], timeout_sec=15.0, health_provider=health_provider)
     head_sha = (head_proc.stdout or "").strip() if head_proc.returncode == 0 else ""
     return WorktreeSpec(
@@ -254,6 +469,7 @@ def create_worktree(
         branch_name=clean_branch,
         head_sha=head_sha,
         run_id=clean_run,
+        port_offset=port_offset,
     )
 
 
@@ -649,12 +865,17 @@ def _run_verify_commands(
     *,
     timeout_sec: float,
     health_provider: Optional[HealthProvider] = None,
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> Tuple[bool, str]:
+    cmd_env: Optional[Dict[str, str]] = None
+    if extra_env:
+        cmd_env = dict(os.environ)
+        cmd_env.update(extra_env)
     for cmd in commands:
         argv = [str(a) for a in cmd if str(a).strip()]
         if not argv:
             continue
-        proc = _run_cmd(argv, cwd=verify_wt, timeout_sec=timeout_sec, health_provider=health_provider)
+        proc = _run_cmd(argv, cwd=verify_wt, env=cmd_env, timeout_sec=timeout_sec, health_provider=health_provider)
         if proc.returncode != 0:
             tail = (proc.stderr or proc.stdout or "")[-400:]
             return False, f"VERIFY_CMD_FAIL({argv[0]} rc={proc.returncode}): {tail}"
@@ -778,7 +999,7 @@ def enqueue_and_merge(
     )
 
     repo_lock = _get_repo_merge_lock(eff_root)
-    with repo_lock, guard:
+    with guard, repo_lock:
         if not guard.acquired:
             deny_reason = guard.decision.reason if guard.decision else "MERGE_QUEUE_LOCK_DENIED"
             return MergeResult(
@@ -1066,6 +1287,13 @@ def enqueue_and_merge(
         dual_ffi_ok: Optional[bool] = None
         gate_detail = "GATES_PASSED"
         try:
+            verify_port_offset = _apply_worktree_bootstrap(
+                eff_root,
+                verify_wt,
+                run_id=eff_qid,
+                branch_name=clean_branch,
+            )
+            verify_env = {"CONV_MESH_PORT_OFFSET": str(verify_port_offset)}
             diff_names_proc = _run_git(eff_root, ["diff", "--name-only", t_k, b_head], health_provider=eff_hp)
             changed_files = [
                 ln.strip().replace("\\", "/")
@@ -1164,6 +1392,7 @@ def enqueue_and_merge(
                         eff_cmds,
                         timeout_sec=eff_cfg.verify_timeout_sec,
                         health_provider=eff_hp,
+                        extra_env=verify_env,
                     )
                     if not pytest_ok:
                         _upsert_merge_queue_row(
@@ -1198,7 +1427,7 @@ def enqueue_and_merge(
                         )
 
                 if tgts and pytest_runner is not None:
-                    pytest_ok, gate_detail = pytest_runner(verify_wt, tgts, {})
+                    pytest_ok, gate_detail = pytest_runner(verify_wt, tgts, verify_env)
                     if not pytest_ok:
                         _upsert_merge_queue_row(
                             history_backend,

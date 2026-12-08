@@ -1,4 +1,4 @@
-"""Portable CLI entrypoint for conv-mesh-hook (pretool|posttool|trust|doctor|init)."""
+"""Portable CLI entrypoint for conv-mesh-hook and operator subcommands."""
 
 from __future__ import annotations
 
@@ -154,7 +154,7 @@ ttl_sec = 180.0
 mode = "EXCLUSIVE"
 command_names = ["cargo"]
 script_stems = []
-arg_globs = ["build", "build *", "check", "check *", "clippy", "clippy *", "doc", "doc *", "update", "update *", "run", "run *"]
+arg_globs = ["build", "build *", "check", "check *", "clippy", "clippy *", "doc", "doc *", "update", "update *", "run", "run *", "add", "add *", "remove", "remove *"]
 
 [[hooks.command_rules]]
 slot = "cargo_test"
@@ -324,12 +324,28 @@ script_stems = []
 arg_globs = ["*build*", "*check*", "*clippy*"]
 
 [[hooks.command_rules]]
+slot = "build"
+ttl_sec = 180.0
+mode = "EXCLUSIVE"
+command_names = ["cargo"]
+script_stems = []
+arg_globs = ["add", "add *", "remove", "remove *"]
+
+[[hooks.command_rules]]
 slot = "test_suite"
 ttl_sec = 180.0
 mode = "EXCLUSIVE"
 command_names = ["pytest", "playwright"]
-script_stems = []
+script_stems = ["pytest"]
 arg_globs = []
+
+[[hooks.command_rules]]
+slot = "test_suite"
+ttl_sec = 180.0
+mode = "EXCLUSIVE"
+command_names = ["python", "python3", "py"]
+script_stems = []
+arg_globs = ["*-m pytest*"]
 
 [[hooks.command_rules]]
 slot = "test_suite"
@@ -638,7 +654,13 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
     import argparse
     from pathlib import Path
     from conv_mesh.config import load_config
-    from conv_mesh.health import get_local_node_id
+    from conv_mesh.health import (
+        detect_host_hardware_profile,
+        get_local_node_id,
+        load_hardware_profile,
+        resolve_hardware_profile_path,
+        sync_node_hardware_to_mesh,
+    )
     from conv_mesh.paths import plugin_data_dir, resolve_db_path, resolve_git_common_dir
     from conv_mesh.worktree_queue import check_git_version
 
@@ -646,6 +668,7 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
     parser.add_argument("repo", nargs="?", default=".")
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--sync-hw", action="store_true", help="Opt-in hardware profile sync (doctor is read-only by default)")
+    parser.add_argument("--no-hw-sync", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     ns = parser.parse_args(list(argv))
 
@@ -737,39 +760,63 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
             except Exception:
                 db_read_ok = False
 
-    gpu_probe_tool = ""
-    for cand_tool in ("nvidia-smi", "amd-smi", "rocm-smi"):
-        if shutil.which(cand_tool):
-            gpu_probe_tool = cand_tool
-            break
+    hw_prof = detect_host_hardware_profile(
+        config=cfg if not config_error else None,
+        use_cache=False,
+    )
+    gpu_probe_tool = hw_prof.gpu_probe_tool
+    hw_profile_path = resolve_hardware_profile_path(db_path) if db_path is not None else None
+    hw_profile_synced = bool(hw_profile_path is not None and load_hardware_profile(hw_profile_path) is not None)
 
     gui_path_warning = ""
-    if sys.platform != "win32" and not shutil.which("conv-mesh-hook"):
+    if not shutil.which("conv-mesh-hook"):
         gui_path_warning = (
             "conv-mesh-hook not found on PATH; GUI hosts launched outside a login shell should use "
-            "Profile A plugin bundles or an absolute entrypoint path."
+            "Profile A plugin bundles or `init --resolve-paths`."
         )
 
-    hardware_synced = False
-    if ns.sync_hw and not config_error and db_path is not None and db_path.is_file() and db_dir_writable and db_read_ok:
-        try:
-            import conv_mesh.health as _health_mod
+    import conv_mesh.health as _health_mod
 
-            sync_fn = getattr(_health_mod, "sync_node_hardware_to_mesh", None)
-            if callable(sync_fn):
-                sync_res = sync_fn(
-                    repo_root,
-                    config=cfg,
-                    db_path=db_path,
-                    ttl_sec=3600.0,
-                    persist_file=True,
-                    register_db=True,
-                )
-                hardware_synced = bool(
-                    isinstance(sync_res, dict) and (sync_res.get("profile_written") or sync_res.get("db_registered"))
-                )
+    shared_physical_gpu_warning = ""
+    _shared_gpu_fn = getattr(_health_mod, "detect_shared_physical_host_warning", None)
+    if callable(_shared_gpu_fn):
+        try:
+            shared_physical_gpu_warning = str(
+                _shared_gpu_fn(repo_root, config=cfg if not config_error else None) or ""
+            )
+        except TypeError:
+            try:
+                shared_physical_gpu_warning = str(_shared_gpu_fn() or "")
+            except Exception:
+                shared_physical_gpu_warning = ""
         except Exception:
-            hardware_synced = False
+            shared_physical_gpu_warning = ""
+
+    hardware_synced = hw_profile_synced
+    if (
+        ns.sync_hw
+        and not ns.no_hw_sync
+        and not config_error
+        and db_path is not None
+        and db_path.is_file()
+        and db_dir_writable
+        and db_read_ok
+    ):
+        try:
+            sync_res = sync_node_hardware_to_mesh(
+                repo_root,
+                config=cfg,
+                db_path=db_path,
+                profile=hw_prof,
+                ttl_sec=3600.0,
+                persist_file=True,
+                register_db=True,
+            )
+            hardware_synced = bool(
+                isinstance(sync_res, dict) and (sync_res.get("profile_written") or sync_res.get("db_registered"))
+            )
+        except Exception:
+            pass
 
     from conv_mesh.hooks.ide_installers import SUPPORTED_IDES, detect_present_ides
 
@@ -782,7 +829,7 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
             and db_read_ok
             and not tainted_slots
         ),
-        "read_only": not bool(ns.sync_hw),
+        "read_only": not bool(ns.sync_hw and not ns.no_hw_sync),
         "python_version": ".".join(str(x) for x in sys.version_info[:3]),
         "python_ok": py_ok,
         "git_ok": git_ok,
@@ -799,6 +846,11 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
         },
         "config": cfg_dict,
         "config_error": config_error,
+        "hardware": {
+            **hw_prof.to_dict(),
+            "profile_path": str(hw_profile_path).replace("\\", "/") if hw_profile_path is not None else "",
+            "profile_synced": hardware_synced,
+        },
         "diagnostics": {
             "db_dir_writable": db_dir_writable,
             "db_read_ok": db_read_ok,
@@ -808,6 +860,7 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
             "gpu_probe_tool": gpu_probe_tool,
             "hardware_synced": hardware_synced,
             "gui_path_warning": gui_path_warning,
+            "shared_physical_gpu_warning": shared_physical_gpu_warning,
             "available_presets": sorted(INIT_PRESETS.keys()),
             "supported_ides": list(SUPPORTED_IDES),
             "detected_ides": detect_present_ides(repo_root),
@@ -823,7 +876,12 @@ def _cmd_init(argv: Sequence[str]) -> int:
 
     parser = argparse.ArgumentParser(prog="conv-mesh-hook init")
     parser.add_argument("repo", nargs="?", default=".")
-    parser.add_argument("--preset", default="default", choices=sorted(INIT_PRESETS.keys()))
+    parser.add_argument(
+        "--preset",
+        default="default",
+        choices=["auto"] + sorted(INIT_PRESETS.keys()),
+        help="Stack preset (auto detects repo stacks + ML/GPU manifests; default keeps minimal open preset)",
+    )
     parser.add_argument("--list-presets", action="store_true")
     parser.add_argument("--list-ides", action="store_true")
     parser.add_argument(
@@ -841,6 +899,23 @@ def _cmd_init(argv: Sequence[str]) -> int:
         default="",
         choices=["", "off", "minimal", "finops", "hardware", "full"],
         help="Optional [metrics] profile written to .conv_mesh.toml (minimal|finops|hardware|full|off)",
+    )
+    parser.add_argument(
+        "--no-hw-sync",
+        action="store_true",
+        help="Skip install-time hardware detection and untracked mesh_nodes sync",
+    )
+    parser.add_argument(
+        "--resolve-paths",
+        action="store_true",
+        help="Resolve conv-mesh-hook/conv-mesh-mcp via PATH or sys.executable -I -S -O fallback",
+    )
+    parser.add_argument("--hook-entrypoint", default="conv-mesh-hook", help="Override hook entrypoint command")
+    parser.add_argument("--mcp-entrypoint", default="conv-mesh-mcp", help="Override MCP server entrypoint command")
+    parser.add_argument(
+        "--claude-shared",
+        action="store_true",
+        help="Write committed .claude/settings.json instead of .claude/settings.local.json",
     )
     parser.add_argument("--dry-run", action="store_true", help="Preview IDE config changes without writing files")
     parser.add_argument("--force", action="store_true")
@@ -887,6 +962,24 @@ def _cmd_init(argv: Sequence[str]) -> int:
         ide_target = "auto"
     metrics_choice = str(ns.metrics or "").strip().lower()
 
+    hw_prof = None
+    if not ns.no_hw_sync:
+        try:
+            from conv_mesh.health import detect_host_hardware_profile
+
+            hw_prof = detect_host_hardware_profile(use_cache=False)
+        except Exception:
+            hw_prof = None
+
+    requested_preset = str(ns.preset or "default")
+    preset_name = requested_preset
+    if requested_preset == "auto":
+        from conv_mesh.workspace_audit import _repo_has_ml_gpu_manifest, detect_repo_stacks, recommend_preset
+
+        has_gpu = bool(_repo_has_ml_gpu_manifest(repo_root) and hw_prof is not None and hw_prof.gpu_present)
+        rec = recommend_preset(detect_repo_stacks(repo_root, has_gpu_cli=has_gpu))
+        preset_name = rec if rec in INIT_PRESETS else "multi-agent"
+
     toml_status = "created"
     if target.exists() and not ns.force:
         if not ide_target:
@@ -906,7 +999,6 @@ def _cmd_init(argv: Sequence[str]) -> int:
     else:
         if not ns.dry_run:
             repo_root.mkdir(parents=True, exist_ok=True)
-            preset_name = str(ns.preset or "default")
             toml_text = INIT_PRESETS[preset_name]
             if metrics_choice:
                 toml_text = (
@@ -920,24 +1012,71 @@ def _cmd_init(argv: Sequence[str]) -> int:
         else:
             toml_status = "dry_run"
 
-    preset_name = str(ns.preset or "default")
     out: Dict[str, Any] = {
         "ok": True,
         "preset": preset_name,
         "path": str(target).replace("\\", "/"),
         "config_status": toml_status,
     }
+    if requested_preset == "auto":
+        out["preset_mode"] = "auto"
     if metrics_choice:
         out["metrics_profile"] = metrics_choice
+
+    if ns.no_hw_sync:
+        out["hardware_sync"] = {"synced": False, "skipped": True, "reason": "NO_HW_SYNC_FLAG"}
+    elif hw_prof is not None:
+        if ns.dry_run:
+            out["hardware_sync"] = {
+                "synced": False,
+                "dry_run": True,
+                "gpu_probe_wired": False,
+                "hardware": hw_prof.to_dict(),
+            }
+        else:
+            try:
+                from conv_mesh.health import sync_node_hardware_to_mesh
+
+                sync_res = sync_node_hardware_to_mesh(
+                    repo_root,
+                    profile=hw_prof,
+                    ttl_sec=86400.0,
+                    persist_file=True,
+                    register_db=True,
+                )
+                out["hardware_sync"] = {
+                    "synced": bool(sync_res.get("profile_written") or sync_res.get("db_registered")),
+                    "profile_path": str(sync_res.get("profile_path") or ""),
+                    "profile_written": bool(sync_res.get("profile_written")),
+                    "db_registered": bool(sync_res.get("db_registered")),
+                    "gpu_probe_wired": False,
+                    "hardware": sync_res.get("hardware") or hw_prof.to_dict(),
+                }
+            except Exception as exc:
+                out["hardware_sync"] = {"synced": False, "error": f"{type(exc).__name__}: {exc}"}
+
     if ide_target:
+        import shutil
         from conv_mesh.hooks.ide_installers import apply_ide_configs
+
+        hook_ep = str(ns.hook_entrypoint or "conv-mesh-hook").strip() or "conv-mesh-hook"
+        mcp_ep = str(ns.mcp_entrypoint or "conv-mesh-mcp").strip() or "conv-mesh-mcp"
+        if ns.resolve_paths:
+            if hook_ep == "conv-mesh-hook":
+                hook_ep = shutil.which("conv-mesh-hook") or f'"{sys.executable}" -I -S -O -m conv_mesh.hooks.cli'
+            if mcp_ep == "conv-mesh-mcp":
+                mcp_ep = shutil.which("conv-mesh-mcp") or f'"{sys.executable}" -I -S -O -m conv_mesh.mcp.server'
 
         try:
             out["ide_setup"] = apply_ide_configs(
                 repo_root,
                 ide_target,
                 dry_run=bool(ns.dry_run),
+                hook_entrypoint=hook_ep,
+                mcp_entrypoint=mcp_ep,
                 with_skills=bool(ns.with_skills),
+                enable_gpu_probe=False,
+                claude_shared=bool(ns.claude_shared),
             )
         except ValueError as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2, allow_nan=False))
@@ -1091,10 +1230,316 @@ def _cmd_support_bundle(argv: Sequence[str]) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _resolve_cli_cid(explicit_cid: str = "") -> str:
+    import os
+
+    cid = str(explicit_cid or "").strip()
+    if cid:
+        return cid
+    for k in ("CONV_MESH_HOLDER_ID", "ANTIGRAVITY_CONVERSATION_ID"):
+        val = os.environ.get(k, "").strip()
+        if val:
+            return val
+    return f"cli_{os.getpid()}"
+
+
+def _resolve_repo_and_db(repo_arg: str, db_arg: str = "") -> Tuple[Path, Any, Path]:
+    from pathlib import Path
+    from conv_mesh.config import load_config
+    from conv_mesh.paths import resolve_db_path
+
+    repo_root = Path(repo_arg).expanduser().resolve()
+    cfg = load_config(repo_root)
+    eff_db = Path(db_arg).expanduser().resolve() if db_arg else resolve_db_path(repo_root, config=cfg, ensure_exclude=False)
+    return repo_root, cfg, eff_db
+
+
+def _read_status_snapshot(repo_root: Path, cfg: Any, db_path: Path) -> Dict[str, Any]:
+    from conv_mesh.sqlite_backend import SqliteLocalBackend
+
+    eff_prefix = str(getattr(cfg, "table_prefix", "mesh_") or "mesh_").strip() or "mesh_"
+    return SqliteLocalBackend(
+        db_path=db_path,
+        project_root=repo_root,
+        config=cfg,
+        table_prefix=eff_prefix,
+    ).status_snapshot()
+
+
+def _cmd_status(argv: Sequence[str]) -> int:
+    import argparse
+    from conv_mesh.worktree_queue import list_worktrees
+
+    parser = argparse.ArgumentParser(prog="conv-mesh-hook status")
+    parser.add_argument("repo", nargs="?", default=".")
+    parser.add_argument("--db-path", default="")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    ns = parser.parse_args(list(argv))
+
+    repo_root, cfg, eff_db = _resolve_repo_and_db(ns.repo, ns.db_path)
+    snap = _read_status_snapshot(repo_root, cfg, eff_db)
+    try:
+        worktrees = [w.to_dict() for w in list_worktrees(repo_root)]
+    except Exception:
+        worktrees = []
+
+    slots = list(snap.get("slots") or [])
+    active_slots = [s for s in slots if str(s.get("health_state") or "") == "HELD"]
+    tainted_slots = list(snap.get("tainted_slots") or [])
+    file_leases = list(snap.get("manifests") or []) + list(snap.get("advisory_files") or [])
+    open_mailbox = int(snap.get("mailbox_open_count") or 0)
+    out = {
+        "ok": bool(snap.get("ok", True)),
+        "status": str(snap.get("status") or "NOMINAL"),
+        "db_path": str(eff_db).replace("\\", "/"),
+        "active_slots": active_slots,
+        "tainted_slots": tainted_slots,
+        "file_leases": file_leases,
+        "worktrees": worktrees,
+        "mailbox_open_count": open_mailbox,
+    }
+    if ns.as_json:
+        print(json.dumps(out, indent=2, allow_nan=False))
+    else:
+        print(
+            f"status={out['status']} active_slots={len(active_slots)} "
+            f"tainted={len(tainted_slots)} file_leases={len(file_leases)} "
+            f"worktrees={len(worktrees)} mailbox_open={open_mailbox}"
+        )
+        for s in active_slots:
+            print(f"  slot {s.get('slot_key')} owner={s.get('owner_cid')} mode={s.get('mode')} tok={s.get('fencing_token')}")
+        for ts in tainted_slots:
+            print(f"  tainted {ts}")
+        for fl in file_leases:
+            print(f"  lease {fl.get('canonical_rel_path')} wt={fl.get('worktree_id', 'main')} owner={fl.get('owner_cid')}")
+    return 0 if out["ok"] else 1
+
+
+def _cmd_slots(argv: Sequence[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="conv-mesh-hook slots")
+    parser.add_argument("repo", nargs="?", default=".")
+    parser.add_argument("--db-path", default="")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    ns = parser.parse_args(list(argv))
+
+    repo_root, cfg, eff_db = _resolve_repo_and_db(ns.repo, ns.db_path)
+    snap = _read_status_snapshot(repo_root, cfg, eff_db)
+    out = {
+        "ok": bool(snap.get("ok", True)),
+        "slots": list(snap.get("slots") or []),
+        "slot_holders": list(snap.get("slot_holders") or []),
+        "waiters": list(snap.get("waiters") or []),
+        "tainted_slots": list(snap.get("tainted_slots") or []),
+    }
+    if ns.as_json:
+        print(json.dumps(out, indent=2, allow_nan=False))
+    else:
+        print(f"slots={len(out['slots'])} holders={len(out['slot_holders'])} waiters={len(out['waiters'])} tainted={len(out['tainted_slots'])}")
+        for s in out["slots"]:
+            print(f"  {s.get('slot_key')}: state={s.get('health_state')} mode={s.get('mode')} owner={s.get('owner_cid')} tok={s.get('fencing_token')}")
+    return 0 if out["ok"] else 1
+
+
+def _cmd_clear_taint(argv: Sequence[str]) -> int:
+    import argparse
+    from conv_mesh.backend import create_mesh_backend
+
+    parser = argparse.ArgumentParser(prog="conv-mesh-hook clear-taint")
+    parser.add_argument("slot")
+    parser.add_argument("repo", nargs="?", default=".")
+    parser.add_argument("--cid", default="")
+    parser.add_argument("--db-path", default="")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    ns = parser.parse_args(list(argv))
+
+    repo_root, cfg, eff_db = _resolve_repo_and_db(ns.repo, ns.db_path)
+    cid = _resolve_cli_cid(ns.cid)
+    backend = create_mesh_backend(project_root=repo_root, db_path=eff_db, config=cfg)
+    res = backend.clear_tainted_slot(ns.slot, cid)
+    if ns.as_json:
+        print(json.dumps(res, indent=2, allow_nan=False))
+    else:
+        print(f"clear-taint slot={ns.slot} ok={res.get('ok')} reason={res.get('reason', '')}")
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_release(argv: Sequence[str]) -> int:
+    import argparse
+    from conv_mesh.backend import create_mesh_backend
+
+    parser = argparse.ArgumentParser(prog="conv-mesh-hook release")
+    parser.add_argument("resource")
+    parser.add_argument("repo", nargs="?", default=".")
+    parser.add_argument("--kind", default="slot", choices=["slot", "manifest"])
+    parser.add_argument("--worktree-id", default="")
+    parser.add_argument("--fencing-token", type=int, default=0)
+    parser.add_argument("--cid", default="")
+    parser.add_argument("--force-live-pid", action="store_true")
+    parser.add_argument("--db-path", default="")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    ns = parser.parse_args(list(argv))
+
+    repo_root, cfg, eff_db = _resolve_repo_and_db(ns.repo, ns.db_path)
+    cid = _resolve_cli_cid(ns.cid)
+    backend = create_mesh_backend(project_root=repo_root, db_path=eff_db, config=cfg)
+    if ns.kind == "manifest":
+        kwargs: Dict[str, Any] = {}
+        if ns.worktree_id:
+            kwargs["worktree_id"] = ns.worktree_id
+        if ns.fencing_token:
+            kwargs["fencing_token"] = int(ns.fencing_token)
+        try:
+            res = backend.release_manifest(ns.resource, cid, **kwargs)
+        except TypeError:
+            try:
+                res = backend.release_manifest(ns.resource, cid, worktree_id=ns.worktree_id) if ns.worktree_id else backend.release_manifest(ns.resource, cid)
+            except TypeError:
+                res = backend.release_manifest(ns.resource, cid)
+    else:
+        res = backend.release_slot(
+            ns.resource,
+            cid,
+            fencing_token=int(ns.fencing_token),
+            force_live_pid=bool(ns.force_live_pid),
+        )
+    if ns.as_json:
+        print(json.dumps(res, indent=2, allow_nan=False))
+    else:
+        print(f"release kind={ns.kind} resource={ns.resource} ok={res.get('ok')} reason={res.get('reason', '')}")
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_worktree(argv: Sequence[str]) -> int:
+    import argparse
+    from pathlib import Path
+    from conv_mesh.worktree_queue import cleanup_worktree, create_worktree, enqueue_and_merge, list_worktrees
+
+    parser = argparse.ArgumentParser(prog="conv-mesh-hook worktree")
+    parser.add_argument("action", choices=["list", "create", "merge", "cleanup"])
+    parser.add_argument("repo", nargs="?", default=".")
+    parser.add_argument("--branch", default="")
+    parser.add_argument("--base", default="")
+    parser.add_argument("--run-id", default="manual")
+    parser.add_argument("--path", default="")
+    parser.add_argument("--cid", default="")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    ns = parser.parse_args(list(argv))
+
+    repo_root = Path(ns.repo).expanduser().resolve()
+    cid = _resolve_cli_cid(ns.cid)
+    if ns.action == "list":
+        wts = [w.to_dict() for w in list_worktrees(repo_root)]
+        out = {"ok": True, "count": len(wts), "worktrees": wts}
+        if ns.as_json:
+            print(json.dumps(out, indent=2, allow_nan=False))
+        else:
+            for w in wts:
+                print(f"{w.get('branch_name') or '(detached)'} -> {w.get('worktree_path')}")
+        return 0
+    if ns.action == "create":
+        if not ns.branch:
+            print(json.dumps({"ok": False, "error": "--branch is required for worktree create"}, allow_nan=False))
+            return 2
+        spec = create_worktree(
+            ns.run_id,
+            ns.branch,
+            base_ref=ns.base or "HEAD",
+            project_root=repo_root,
+            path=ns.path or None,
+        )
+        out = {"ok": True, "worktree": spec.to_dict()}
+        if ns.as_json:
+            print(json.dumps(out, indent=2, allow_nan=False))
+        else:
+            print(f"created {spec.branch_name} at {spec.worktree_path}")
+        return 0
+    if ns.action == "merge":
+        if not ns.branch:
+            print(json.dumps({"ok": False, "error": "--branch is required for worktree merge"}, allow_nan=False))
+            return 2
+        res = enqueue_and_merge(
+            ns.branch,
+            base_branch=ns.base or None,
+            owner_cid=cid,
+            project_root=repo_root,
+        )
+        out = {"ok": bool(res.ok), "merge": res.to_dict()}
+        if ns.as_json:
+            print(json.dumps(out, indent=2, allow_nan=False))
+        else:
+            print(f"merge ok={res.ok} status={res.status} branch={res.branch_name} base={res.base_branch}")
+        return 0 if res.ok else 1
+
+    target_path = ns.path
+    if not target_path and ns.branch:
+        for w in list_worktrees(repo_root):
+            if w.branch_name == ns.branch:
+                target_path = w.worktree_path
+                break
+    if not target_path:
+        print(json.dumps({"ok": False, "error": "--path (or matching --branch) is required for worktree cleanup"}, allow_nan=False))
+        return 2
+    removed = cleanup_worktree(target_path, branch_name=ns.branch or "", project_root=repo_root)
+    out = {"ok": bool(removed), "worktree_path": target_path, "removed": bool(removed)}
+    if ns.as_json:
+        print(json.dumps(out, indent=2, allow_nan=False))
+    else:
+        print(f"cleanup ok={removed} path={target_path}")
+    return 0 if removed else 1
+
+
+def _cmd_mailbox(argv: Sequence[str]) -> int:
+    import argparse
+    from conv_mesh.mailbox import answer_peer, ask_peer, poll_inbox
+
+    parser = argparse.ArgumentParser(prog="conv-mesh-hook mailbox")
+    parser.add_argument("action", choices=["poll", "ask", "answer"])
+    parser.add_argument("repo", nargs="?", default=".")
+    parser.add_argument("--cid", default="")
+    parser.add_argument("--to", default="*")
+    parser.add_argument("--question", default="")
+    parser.add_argument("--msg-id", default="")
+    parser.add_argument("--answer", default="")
+    parser.add_argument("--db-path", default="")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    ns = parser.parse_args(list(argv))
+
+    repo_root, _cfg, eff_db = _resolve_repo_and_db(ns.repo, ns.db_path)
+    cid = _resolve_cli_cid(ns.cid)
+    if ns.action == "poll":
+        res = poll_inbox(cid, db_path=eff_db, project_root=repo_root)
+    elif ns.action == "ask":
+        if not ns.question:
+            print(json.dumps({"ok": False, "error": "--question is required for mailbox ask"}, allow_nan=False))
+            return 2
+        res = ask_peer(cid, ns.to, ns.question, force=(ns.to == "*"), db_path=eff_db, project_root=repo_root)
+    else:
+        if not ns.msg_id or not ns.answer:
+            print(json.dumps({"ok": False, "error": "--msg-id and --answer are required for mailbox answer"}, allow_nan=False))
+            return 2
+        res = answer_peer(ns.msg_id, cid, ns.answer, db_path=eff_db, project_root=repo_root)
+
+    if ns.as_json:
+        print(json.dumps(res, indent=2, allow_nan=False))
+    else:
+        if ns.action == "poll":
+            print(f"mailbox ok={res.get('ok')} count={res.get('count', 0)} open={res.get('open_count', 0)}")
+            for m in res.get("messages") or []:
+                print(f"  [{m.get('status')}] {m.get('msg_id')} from={m.get('from_cid')} to={m.get('to_cid')}: {m.get('body')}")
+        else:
+            print(f"mailbox {ns.action} ok={res.get('ok')} msg_id={res.get('msg_id', '')} reason={res.get('reason', '')}")
+    return 0 if res.get("ok") else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
-        sys.stderr.write("Usage: conv-mesh-hook <pretool|posttool|trust|doctor|init|audit|metrics|support-bundle|a2a-card> [args]\n")
+        sys.stderr.write(
+            "Usage: conv-mesh-hook <pretool|posttool|trust|doctor|init|audit|metrics|"
+            "support-bundle|a2a-card|status|slots|clear-taint|release|worktree|mailbox> [args]\n"
+        )
         return 2
     subcmd = args[0].strip().lower()
     rest = args[1:]
@@ -1116,6 +1561,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_support_bundle(rest)
     if subcmd == "a2a-card":
         return _cmd_a2a_card(rest)
+    if subcmd == "status":
+        return _cmd_status(rest)
+    if subcmd == "slots":
+        return _cmd_slots(rest)
+    if subcmd == "clear-taint":
+        return _cmd_clear_taint(rest)
+    if subcmd == "release":
+        return _cmd_release(rest)
+    if subcmd == "worktree":
+        return _cmd_worktree(rest)
+    if subcmd == "mailbox":
+        return _cmd_mailbox(rest)
     sys.stderr.write(f"Unknown subcommand: {subcmd!r}\n")
     return 2
 

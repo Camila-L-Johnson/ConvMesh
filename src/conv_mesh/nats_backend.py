@@ -55,6 +55,7 @@ from conv_mesh.sqlite_backend import (
     _is_ephemeral_non_repo_path,
     _is_hard_exclusive_manifest,
     _normalize_canonical_rel_path,
+    _parse_fencing_token,
     _resolve_disk_target,
     _revalidate_health_check,
     _validate_ttl_ns,
@@ -789,6 +790,7 @@ class NatsJetStreamBackend:
         connect_timeout_sec: float = 2.0,
         request_timeout_sec: float = 3.0,
         allow_local_fallback: bool = False,
+        allow_unsafe_single_node_fallback: bool = False,
         strict_all: bool = False,
         config: Optional[ConvMeshConfig] = None,
         health_provider: Optional[HealthProvider] = None,
@@ -823,6 +825,7 @@ class NatsJetStreamBackend:
         self._is_pid_alive = pid_alive_fn or is_pid_alive
         self.nats_url = resolve_nats_url(nats_url, config=self.config)
         self.allow_local_fallback = bool(allow_local_fallback)
+        self.allow_unsafe_single_node_fallback = bool(allow_unsafe_single_node_fallback)
         self.strict_all = bool(strict_all)
         self.inherited_slots_env_key = str(inherited_slots_env_key or DEFAULT_INHERITED_SLOTS_ENV_KEY)
         self.health_gated_slots: AbstractSet[str] = (
@@ -860,6 +863,11 @@ class NatsJetStreamBackend:
         pn, ps = parent_slot.split(":", 1)
         cn, cs = child_slot.split(":", 1)
         return f"holder.{_sanitize_token(pn)}.{_sanitize_token(ps)}.{_sanitize_token(cn)}.{_sanitize_token(cs)}"
+
+    @staticmethod
+    def _pending_taint_kv_key(parent_slot: str) -> str:
+        pn, ps = parent_slot.split(":", 1)
+        return f"pending_taint.{_sanitize_token(pn)}.{_sanitize_token(ps)}"
 
     def _waiter_kv_key(self, norm_slot: str, waiter_id: str) -> str:
         node, slot = norm_slot.split(":", 1)
@@ -917,6 +925,12 @@ class NatsJetStreamBackend:
             return False, adm_ok
         node, _short = split_slot_key(norm_slot, default_node_id=self.default_node_id)
         if node != self.default_node_id:
+            return False, adm_ok
+        if not self.allow_unsafe_single_node_fallback and (
+            self._is_health_gated_slot(norm_slot)
+            or is_parent_slot(norm_slot, default_node_id=self.default_node_id, config=self.config)
+            or resolve_slot_parent(norm_slot, default_node_id=self.default_node_id, config=self.config) is not None
+        ):
             return False, adm_ok
         return True, adm_ok
 
@@ -1169,7 +1183,110 @@ class NatsJetStreamBackend:
             return not self._is_pid_alive(pid)
         return False
 
-    def _reset_shared_parent_if_empty(self, parent_slot: str, cur_ns: int) -> None:
+    def _reconcile_pending_parent_taint(self, parent_slot: str, cur_ns: int) -> bool:
+        pt_key = self._pending_taint_kv_key(parent_slot)
+        p_key = self._slot_kv_key(parent_slot)
+        p_node, p_short = parent_slot.split(":", 1)
+        for attempt in range(8):
+            pt_doc, pt_seq = self._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, pt_key)
+            if pt_doc is None:
+                return True
+            marker_child = str(pt_doc.get("child_slot") or "")
+            marker_reason = str(pt_doc.get("reason") or "")
+            if not marker_reason:
+                marker_reason = (
+                    f"CHILD_TAINTED:{marker_child}:PENDING_TAINT" if marker_child else "CHILD_TAINTED:UNKNOWN:PENDING_TAINT"
+                )
+            p_doc, p_seq = self._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, p_key)
+            if p_doc is not None and str(p_doc.get("health_state") or "") == "TAINTED_RECOVERY":
+                try:
+                    self._kv_delete(KV_LEASES_PREFIX, pt_key, expected_seq=pt_seq)
+                    return True
+                except _CasConflictError:
+                    if attempt < 7:
+                        time.sleep(0.001 + random.random() * 0.002)
+                    continue
+            holders = self._kv_list(
+                KV_LEASES_STREAM,
+                KV_LEASES_PREFIX,
+                f"holder.{_sanitize_token(p_node)}.{_sanitize_token(p_short)}.>",
+            )
+            active = [h for h in holders if int(h[1].get("expires_ns") or 0) > cur_ns]
+            if p_doc is not None:
+                upd = dict(p_doc)
+                if str(p_doc.get("mode") or "") == "SHARED_PARENT" and active:
+                    upd.update(
+                        {
+                            "health_state": "TAINTED_RECOVERY",
+                            "taint_reason": marker_reason,
+                            "heartbeat_ns": cur_ns,
+                            "version": int(p_doc.get("version") or 0) + 1,
+                        }
+                    )
+                else:
+                    upd.update(
+                        {
+                            "mode": "EXCLUSIVE",
+                            "owner_cid": "",
+                            "owner_node_id": "",
+                            "pid": 0,
+                            "parent_run_id": "",
+                            "intent_summary": "",
+                            "health_state": "TAINTED_RECOVERY",
+                            "taint_reason": marker_reason,
+                            "acquired_ns": 0,
+                            "heartbeat_ns": cur_ns,
+                            "expires_ns": 0,
+                            "delegated_to_cid": "",
+                            "version": int(p_doc.get("version") or 0) + 1,
+                        }
+                    )
+            else:
+                upd = {
+                    "slot_key": parent_slot,
+                    "parent_slot": "",
+                    "mode": "EXCLUSIVE",
+                    "owner_cid": "",
+                    "owner_node_id": "",
+                    "pid": 0,
+                    "parent_run_id": "",
+                    "intent_summary": "",
+                    "fencing_token": 0,
+                    "version": 1,
+                    "health_state": "TAINTED_RECOVERY",
+                    "taint_reason": marker_reason,
+                    "acquired_ns": 0,
+                    "heartbeat_ns": cur_ns,
+                    "expires_ns": 0,
+                    "delegated_to_cid": "",
+                }
+            try:
+                self._kv_put(KV_LEASES_PREFIX, p_key, upd, expected_seq=p_seq)
+            except _CasConflictError:
+                if attempt < 7:
+                    time.sleep(0.001 + random.random() * 0.002)
+                continue
+            self._emit_event(
+                f"mesh.events.slot.tainted.{_sanitize_token(parent_slot)}",
+                {
+                    "event": "slot.tainted",
+                    "slot_key": parent_slot,
+                    "reason": marker_reason,
+                    "ts_ns": cur_ns,
+                },
+            )
+            try:
+                self._kv_delete(KV_LEASES_PREFIX, pt_key, expected_seq=pt_seq)
+                return True
+            except _CasConflictError:
+                if attempt < 7:
+                    time.sleep(0.001 + random.random() * 0.002)
+                continue
+        return False
+
+    def _reset_shared_parent_if_empty(self, parent_slot: str, cur_ns: int) -> bool:
+        if not self._reconcile_pending_parent_taint(parent_slot, cur_ns):
+            return False
         p_key = self._slot_kv_key(parent_slot)
         p_doc, p_seq = self._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, p_key)
         if (
@@ -1177,7 +1294,7 @@ class NatsJetStreamBackend:
             or str(p_doc.get("mode")) != "SHARED_PARENT"
             or str(p_doc.get("health_state")) != "HELD"
         ):
-            return
+            return False
         p_node, p_short = parent_slot.split(":", 1)
         holders = self._kv_list(
             KV_LEASES_STREAM,
@@ -1186,7 +1303,16 @@ class NatsJetStreamBackend:
         )
         active = [h for h in holders if int(h[1].get("expires_ns") or 0) > cur_ns]
         if active:
-            return
+            return False
+        all_slots = self._kv_list(KV_LEASES_STREAM, KV_LEASES_PREFIX, "slot.>")
+        tainted_children = [
+            sr
+            for _, sr, _ in all_slots
+            if str(sr.get("parent_slot") or "") == parent_slot
+            and str(sr.get("health_state") or "") == "TAINTED_RECOVERY"
+        ]
+        if tainted_children:
+            return False
         updated = dict(p_doc)
         updated.update(
             {
@@ -1206,8 +1332,9 @@ class NatsJetStreamBackend:
         )
         try:
             self._kv_put(KV_LEASES_PREFIX, p_key, updated, expected_seq=p_seq)
+            return True
         except _CasConflictError:
-            pass
+            return False
 
     def _taint_shared_parent_cas(
         self,
@@ -1218,11 +1345,20 @@ class NatsJetStreamBackend:
     ) -> None:
         p_key = self._slot_kv_key(parent_slot)
         p_node, p_short = parent_slot.split(":", 1)
-        p_taint_reason = f"CHILD_TAINTED:{child_slot}:{t_reason}"
-        for _ in range(4):
+        p_taint_reason = (
+            t_reason if str(t_reason or "").startswith("CHILD_TAINTED:") else f"CHILD_TAINTED:{child_slot}:{t_reason}"
+        )
+        for attempt in range(16):
             p_doc, p_seq = self._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, p_key)
             if p_doc is None or str(p_doc.get("mode") or "") != "SHARED_PARENT":
                 return
+            existing_health = str(p_doc.get("health_state") or "")
+            existing_reason = str(p_doc.get("taint_reason") or "")
+            has_direct_taint = (
+                existing_health == "TAINTED_RECOVERY"
+                and not existing_reason.startswith("CHILD_TAINTED:")
+            )
+            eff_taint_reason = existing_reason if has_direct_taint else p_taint_reason
             holders = self._kv_list(
                 KV_LEASES_STREAM,
                 KV_LEASES_PREFIX,
@@ -1240,7 +1376,7 @@ class NatsJetStreamBackend:
                         "parent_run_id": "",
                         "intent_summary": "",
                         "health_state": "TAINTED_RECOVERY",
-                        "taint_reason": p_taint_reason,
+                        "taint_reason": eff_taint_reason,
                         "acquired_ns": 0,
                         "heartbeat_ns": cur_ns,
                         "expires_ns": 0,
@@ -1251,7 +1387,7 @@ class NatsJetStreamBackend:
                 upd.update(
                     {
                         "health_state": "TAINTED_RECOVERY",
-                        "taint_reason": p_taint_reason,
+                        "taint_reason": eff_taint_reason,
                         "heartbeat_ns": cur_ns,
                         "version": int(p_doc.get("version") or 0) + 1,
                     }
@@ -1263,13 +1399,29 @@ class NatsJetStreamBackend:
                     {
                         "event": "slot.tainted",
                         "slot_key": parent_slot,
-                        "reason": p_taint_reason,
+                        "reason": eff_taint_reason,
                         "ts_ns": cur_ns,
                     },
                 )
                 return
             except _CasConflictError:
+                if attempt < 15:
+                    time.sleep(0.002 + random.random() * 0.004)
                 continue
+        pt_key = self._pending_taint_kv_key(parent_slot)
+        try:
+            self._kv_put(
+                KV_LEASES_PREFIX,
+                pt_key,
+                {
+                    "parent_slot": parent_slot,
+                    "child_slot": child_slot,
+                    "reason": p_taint_reason,
+                    "ts_ns": cur_ns,
+                },
+            )
+        except Exception:
+            pass
 
     def _evict_expired_and_dead(
         self,
@@ -1335,6 +1487,11 @@ class NatsJetStreamBackend:
                     int(h_doc.get("fencing_token") or 0),
                 )
 
+        for _pt_key, pt_doc, _pt_seq in self._kv_list(KV_LEASES_STREAM, KV_LEASES_PREFIX, "pending_taint.>"):
+            pt_parent = str(pt_doc.get("parent_slot") or "").strip()
+            if pt_parent:
+                self._reconcile_pending_parent_taint(pt_parent, cur_ns)
+
         slot_entries = self._kv_list(KV_LEASES_STREAM, KV_LEASES_PREFIX, "slot.>")
         slot_entries.sort(key=lambda item: (0 if item[1].get("parent_slot") else 1, item[0]))
 
@@ -1374,18 +1531,19 @@ class NatsJetStreamBackend:
                 if hc.clean:
                     new_doc["health_state"] = "CLEAN_FREE"
                     new_doc["taint_reason"] = ""
-                    counts["slots_evicted"] += 1
+                    evict_counter = "slots_evicted"
                 else:
                     new_doc["health_state"] = "TAINTED_RECOVERY"
                     new_doc["taint_reason"] = hc.reason or "CRASH_EVICT_HEALTH_UNVERIFIED"
-                    counts["slots_tainted"] += 1
+                    evict_counter = "slots_tainted"
             else:
                 new_doc["health_state"] = "CLEAN_FREE"
                 new_doc["taint_reason"] = ""
-                counts["slots_evicted"] += 1
+                evict_counter = "slots_evicted"
 
             try:
                 self._kv_put(KV_LEASES_PREFIX, s_key_kv, new_doc, expected_seq=s_seq)
+                counts[evict_counter] += 1
                 if p_slot:
                     h_key = self._holder_kv_key(p_slot, s_key)
                     self._delete_holder_if_matches(
@@ -1410,7 +1568,8 @@ class NatsJetStreamBackend:
 
         for _s_key_kv, sr, _s_seq in slot_entries:
             if str(sr.get("health_state") or "") == "HELD" and str(sr.get("mode") or "") == "SHARED_PARENT":
-                self._reset_shared_parent_if_empty(str(sr.get("slot_key") or ""), cur_ns)
+                if self._reset_shared_parent_if_empty(str(sr.get("slot_key") or ""), cur_ns):
+                    counts["slots_evicted"] += 1
 
         return counts
 
@@ -1514,6 +1673,36 @@ class NatsJetStreamBackend:
     ) -> SlotDecision:
         self._evict_expired_and_dead(cur_ns, target_slot=norm_slot, health_probe=health_probe)
 
+        parent_slot = resolve_slot_parent(
+            norm_slot,
+            default_node_id=self.default_node_id,
+            config=self.config,
+        )
+        if is_parent_slot(norm_slot, default_node_id=self.default_node_id, config=self.config):
+            if not self._reconcile_pending_parent_taint(norm_slot, cur_ns):
+                return SlotDecision(
+                    allowed=False,
+                    decision="deny",
+                    resource_kind="compute",
+                    resource_key=norm_slot,
+                    mode=mode,
+                    owner_cid=clean_cid,
+                    health_state="TAINTED_RECOVERY",
+                    reason="PARENT_TAINT_RECONCILIATION_PENDING",
+                )
+        if parent_slot is not None:
+            if not self._reconcile_pending_parent_taint(parent_slot, cur_ns):
+                return SlotDecision(
+                    allowed=False,
+                    decision="deny",
+                    resource_kind="compute",
+                    resource_key=norm_slot,
+                    mode=mode,
+                    owner_cid=clean_cid,
+                    health_state="TAINTED_RECOVERY",
+                    reason="PARENT_TAINT_RECONCILIATION_PENDING",
+                )
+
         slot_kv = self._slot_kv_key(norm_slot)
         row, row_seq = self._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, slot_kv)
 
@@ -1576,11 +1765,28 @@ class NatsJetStreamBackend:
                 additional_context=f"[CONV_MESH_TAINTED] Slot '{norm_slot}' is in TAINTED_RECOVERY ({t_reason}).",
             )
 
-        parent_slot = resolve_slot_parent(
-            norm_slot,
-            default_node_id=self.default_node_id,
-            config=self.config,
+        node_id, slot_short = split_slot_key(norm_slot, default_node_id=self.default_node_id)
+        is_current_holder = (
+            row is not None
+            and str(row.get("health_state") or "") == "HELD"
+            and str(row.get("owner_cid") or "") == clean_cid
         )
+        row_delegated = str(row.get("delegated_to_cid") or "").strip() if row is not None else ""
+        row_pid_chk = int(row.get("pid") or 0) if row is not None else 0
+        row_owner_node_chk = str(row.get("owner_node_id") or "").strip().lower() if row is not None else ""
+        del_pid_is_local = (
+            (row_owner_node_chk == self.default_node_id) if row_owner_node_chk else (node_id == self.default_node_id)
+        )
+        is_delegated_transferee = (
+            bool(self._lineage_delegation_fn())
+            and row is not None
+            and str(row.get("health_state") or "") == "HELD"
+            and str(row.get("owner_cid") or "") != clean_cid
+            and bool(row_delegated)
+            and exact_cid_equal(row_delegated, clean_cid)
+            and (row_pid_chk == 0 or (del_pid_is_local and not self._is_pid_alive(row_pid_chk)))
+        )
+
         if parent_slot is not None:
             p_row, _p_seq = self._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, self._slot_kv_key(parent_slot))
             if p_row is not None:
@@ -1615,8 +1821,32 @@ class NatsJetStreamBackend:
                         health_state="HELD",
                         reason=f"{reason_code}: '{parent_slot}' is in {p_mode}",
                     )
+            if not is_current_holder and not is_delegated_transferee:
+                pw_prefix = self._waiter_prefix(parent_slot)
+                drain_waiters = [
+                    w_doc
+                    for _wk, w_doc, _ws in self._kv_list(KV_LEASES_STREAM, KV_LEASES_PREFIX, pw_prefix)
+                    if int(w_doc.get("expires_ns") or 0) > cur_ns
+                    and str(w_doc.get("mode") or "EXCLUSIVE").strip().upper() in ("EXCLUSIVE_DRAIN", "EXCLUSIVE")
+                ]
+                if drain_waiters:
+                    drain_waiters.sort(key=lambda w: (int(w.get("enqueued_ns") or 0), str(w.get("waiter_id") or "")))
+                    dw = drain_waiters[0]
+                    dw_cid = str(dw.get("owner_cid") or "")
+                    dw_pid = int(dw.get("pid") or 0)
+                    return SlotDecision(
+                        allowed=False,
+                        decision="deny",
+                        resource_kind="compute",
+                        resource_key=norm_slot,
+                        mode=mode,
+                        owner_cid=clean_cid,
+                        holder_cid=dw_cid,
+                        holder_pid=dw_pid,
+                        health_state=str(p_row.get("health_state") or "CLEAN_FREE") if p_row is not None else "CLEAN_FREE",
+                        reason=f"PARENT_DRAIN_WAITING: '{dw_cid}' queued for drain on '{parent_slot}'",
+                    )
 
-        node_id, slot_short = split_slot_key(norm_slot, default_node_id=self.default_node_id)
         if is_parent_slot(norm_slot, default_node_id=self.default_node_id, config=self.config) and mode in (
             "EXCLUSIVE_DRAIN",
             "EXCLUSIVE",
@@ -1652,27 +1882,6 @@ class NatsJetStreamBackend:
                     reason=f"PARENT_CHILDREN_ACTIVE: {', '.join(sorted(set(names)))}",
                     additional_context=f"Cannot acquire {mode} on '{norm_slot}' while child slots are active.",
                 )
-
-        is_current_holder = (
-            row is not None
-            and str(row.get("health_state") or "") == "HELD"
-            and str(row.get("owner_cid") or "") == clean_cid
-        )
-        row_delegated = str(row.get("delegated_to_cid") or "").strip() if row is not None else ""
-        row_pid_chk = int(row.get("pid") or 0) if row is not None else 0
-        row_owner_node_chk = str(row.get("owner_node_id") or "").strip().lower() if row is not None else ""
-        del_pid_is_local = (
-            (row_owner_node_chk == self.default_node_id) if row_owner_node_chk else (node_id == self.default_node_id)
-        )
-        is_delegated_transferee = (
-            bool(self._lineage_delegation_fn())
-            and row is not None
-            and str(row.get("health_state") or "") == "HELD"
-            and str(row.get("owner_cid") or "") != clean_cid
-            and bool(row_delegated)
-            and exact_cid_equal(row_delegated, clean_cid)
-            and (row_pid_chk == 0 or (del_pid_is_local and not self._is_pid_alive(row_pid_chk)))
-        )
 
         if not is_current_holder and not is_delegated_transferee:
             w_prefix = self._waiter_prefix(norm_slot)
@@ -1858,6 +2067,18 @@ class NatsJetStreamBackend:
             p_kv = self._slot_kv_key(parent_slot)
             parent_updated = False
             for _ in range(8):
+                if not self._reconcile_pending_parent_taint(parent_slot, cur_ns):
+                    self._rollback_child_claim(slot_kv, norm_slot, clean_cid, new_tok, row, h_key, cur_ns)
+                    return SlotDecision(
+                        allowed=False,
+                        decision="deny",
+                        resource_kind="compute",
+                        resource_key=norm_slot,
+                        mode=mode,
+                        owner_cid=clean_cid,
+                        health_state="TAINTED_RECOVERY",
+                        reason="PARENT_TAINT_RECONCILIATION_PENDING",
+                    )
                 p_doc, p_seq = self._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, p_kv)
                 if p_doc is not None:
                     p_health = str(p_doc.get("health_state") or "CLEAN_FREE")
@@ -2182,6 +2403,7 @@ class NatsJetStreamBackend:
         ttl_sec: float = DEFAULT_SLOT_TTL_SEC,
         health_probe: Optional[Callable[[], HealthCheckResult]] = None,
         now_ns: Optional[int] = None,
+        allow_zero_pid: bool = False,
     ) -> SlotDecision:
         clean_cid = str(owner_cid or "").strip()
         norm_slot = try_normalize_slot_key(slot_key, default_node_id=self.default_node_id, config=self.config)
@@ -2229,7 +2451,7 @@ class NatsJetStreamBackend:
             )
 
         eff_timeout = max(0.0, float(timeout_sec)) if math.isfinite(float(timeout_sec)) else 0.0
-        eff_pid = max(0, int(pid))
+        eff_pid = int(pid) if int(pid) > 0 else (0 if allow_zero_pid else os.getpid())
         slot_kv = self._slot_kv_key(norm_slot)
         parent_slot = resolve_slot_parent(norm_slot, default_node_id=self.default_node_id, config=self.config)
         child_slots = get_child_slots(norm_slot, default_node_id=self.default_node_id, config=self.config)
@@ -2287,6 +2509,7 @@ class NatsJetStreamBackend:
                     "owner_cid": clean_cid,
                     "owner_node_id": self.default_node_id,
                     "pid": eff_pid,
+                    "mode": eff_mode,
                     "enqueued_ns": enq_ns,
                     "expires_ns": waiter_exp_ns,
                 },
@@ -2371,10 +2594,12 @@ class NatsJetStreamBackend:
                     mode=eff_mode,
                     pid=eff_pid,
                     parent_run_id=parent_run_id,
+                    root_conversation_id=root_conversation_id,
                     intent_summary=intent_summary,
                     ttl_sec=ttl_sec,
                     health_probe=health_probe,
                     now_ns=now_ns,
+                    allow_zero_pid=allow_zero_pid,
                 )
             return SlotDecision(
                 allowed=False,
@@ -2969,6 +3194,7 @@ class NatsJetStreamBackend:
                         "intent_summary": "",
                         "health_state": "CLEAN_FREE",
                         "taint_reason": "",
+                        "acquired_ns": 0,
                         "heartbeat_ns": cur_ns,
                         "expires_ns": 0,
                         "delegated_to_cid": "",
@@ -2983,57 +3209,78 @@ class NatsJetStreamBackend:
                 p_slot = str(row.get("parent_slot") or "")
                 if p_slot:
                     p_kv = self._slot_kv_key(p_slot)
-                    p_node_c, p_short_c = p_slot.split(":", 1)
-                    for _p_try in range(4):
-                        p_doc, p_seq = self._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, p_kv)
+                    pp_node, pp_short = p_slot.split(":", 1)
+                    for _p_attempt in range(8):
+                        p_row, p_seq = self._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, p_kv)
                         if (
-                            p_doc is None
-                            or str(p_doc.get("health_state") or "") != "TAINTED_RECOVERY"
-                            or not str(p_doc.get("taint_reason") or "").startswith(f"CHILD_TAINTED:{norm_slot}:")
+                            p_row is None
+                            or str(p_row.get("health_state") or "") != "TAINTED_RECOVERY"
+                            or not str(p_row.get("taint_reason") or "").startswith("CHILD_TAINTED:")
                         ):
                             break
                         p_holders = self._kv_list(
                             KV_LEASES_STREAM,
                             KV_LEASES_PREFIX,
-                            f"holder.{_sanitize_token(p_node_c)}.{_sanitize_token(p_short_c)}.>",
+                            f"holder.{_sanitize_token(pp_node)}.{_sanitize_token(pp_short)}.>",
                         )
                         p_active = [h for h in p_holders if int(h[1].get("expires_ns") or 0) > cur_ns]
-                        if p_active:
-                            break
                         all_slots = self._kv_list(KV_LEASES_STREAM, KV_LEASES_PREFIX, "slot.>")
-                        other_tainted = [
-                            sd
-                            for _sk, sd, _ss in all_slots
-                            if str(sd.get("parent_slot") or "") == p_slot
-                            and str(sd.get("slot_key") or "") != norm_slot
-                            and str(sd.get("health_state") or "") == "TAINTED_RECOVERY"
-                        ]
-                        if other_tainted:
-                            break
-                        p_upd = dict(p_doc)
-                        p_upd.update(
-                            {
-                                "mode": "EXCLUSIVE",
-                                "owner_cid": "",
-                                "owner_node_id": "",
-                                "pid": 0,
-                                "parent_run_id": "",
-                                "intent_summary": "",
-                                "health_state": "CLEAN_FREE",
-                                "taint_reason": "",
-                                "acquired_ns": 0,
-                                "heartbeat_ns": cur_ns,
-                                "expires_ns": 0,
-                                "delegated_to_cid": "",
-                                "baseline_vram_mb": None,
-                                "version": int(p_doc.get("version") or 0) + 1,
-                            }
+                        other_tainted = sorted(
+                            (
+                                sr
+                                for _, sr, _ in all_slots
+                                if str(sr.get("parent_slot") or "") == p_slot
+                                and str(sr.get("slot_key") or "") != norm_slot
+                                and str(sr.get("health_state") or "") == "TAINTED_RECOVERY"
+                            ),
+                            key=lambda sr: str(sr.get("slot_key") or ""),
                         )
-                        try:
-                            self._kv_put(KV_LEASES_PREFIX, p_kv, p_upd, expected_seq=p_seq)
+                        if not p_active and not other_tainted:
+                            p_upd = dict(p_row)
+                            p_upd.update(
+                                {
+                                    "mode": "EXCLUSIVE",
+                                    "owner_cid": "",
+                                    "owner_node_id": "",
+                                    "pid": 0,
+                                    "parent_run_id": "",
+                                    "intent_summary": "",
+                                    "health_state": "CLEAN_FREE",
+                                    "taint_reason": "",
+                                    "acquired_ns": 0,
+                                    "heartbeat_ns": cur_ns,
+                                    "expires_ns": 0,
+                                    "delegated_to_cid": "",
+                                    "baseline_vram_mb": None,
+                                    "version": int(p_row.get("version") or 0) + 1,
+                                }
+                            )
+                            try:
+                                self._kv_put(KV_LEASES_PREFIX, p_kv, p_upd, expected_seq=p_seq)
+                                break
+                            except _CasConflictError:
+                                continue
+                        elif other_tainted:
+                            rem_slot = str(other_tainted[0].get("slot_key") or "")
+                            rem_reason = str(other_tainted[0].get("taint_reason") or "HEALTH_UNVERIFIED")
+                            new_p_reason = f"CHILD_TAINTED:{rem_slot}:{rem_reason}"
+                            if str(p_row.get("taint_reason") or "") == new_p_reason:
+                                break
+                            p_upd = dict(p_row)
+                            p_upd.update(
+                                {
+                                    "taint_reason": new_p_reason,
+                                    "heartbeat_ns": cur_ns,
+                                    "version": int(p_row.get("version") or 0) + 1,
+                                }
+                            )
+                            try:
+                                self._kv_put(KV_LEASES_PREFIX, p_kv, p_upd, expected_seq=p_seq)
+                                break
+                            except _CasConflictError:
+                                continue
+                        else:
                             break
-                        except _CasConflictError:
-                            continue
                 return {
                     "ok": True,
                     "action": "cleared",
@@ -3112,7 +3359,6 @@ class NatsJetStreamBackend:
             )
 
         disk_target = _resolve_disk_target(manifest_path, rel_path, self.project_root, enforce_root=True)
-        disk_sha = _compute_file_sha256(disk_target) if disk_target is not None else ""
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
         exp_ns = min(_INT64_MAX, cur_ns + eff_ttl_ns)
         f_kv = self._file_kv_key(rel_path)
@@ -3123,6 +3369,7 @@ class NatsJetStreamBackend:
                 row, row_seq = self._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, f_kv)
                 if row is not None and int(row.get("expires_ns") or 0) <= cur_ns:
                     row = None
+                disk_sha = _compute_file_sha256(disk_target) if disk_target is not None else ""
                 row_owner = str(row.get("owner_cid") or "") if row is not None else ""
                 row_sha = str(row.get("file_sha256") or "") if row is not None else ""
                 row_ver = int(row.get("version") or 0) if row is not None else 0
@@ -3557,14 +3804,27 @@ class NatsJetStreamBackend:
         owner_cid: str,
         *,
         new_sha256: str = "",
+        fencing_token: Optional[int] = None,
+        worktree_id: Optional[str] = None,
         now_ns: Optional[int] = None,
     ) -> Dict[str, Any]:
         rel_path = _normalize_canonical_rel_path(manifest_path, self.project_root)
         clean_cid = str(owner_cid or "").strip()
         if not clean_cid:
             return {"ok": False, "action": "invalid_owner_cid", "reason": "INVALID_OWNER_CID"}
+        tok_ok, req_tok = _parse_fencing_token(fencing_token)
+        eff_wt_raw = str(worktree_id or "").strip()
+        wt_id = eff_wt_raw if eff_wt_raw else self.worktree_id
+        if not tok_ok:
+            return {
+                "ok": False,
+                "action": "invalid_fencing_token",
+                "reason": "INVALID_FENCING_TOKEN",
+                "canonical_rel_path": rel_path,
+                "worktree_id": wt_id,
+            }
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
-        f_kv = self._file_kv_key(rel_path)
+        f_kv = self._file_kv_key(rel_path, worktree_id=(eff_wt_raw if eff_wt_raw else None))
 
         try:
             self._ensure_streams()
@@ -3575,7 +3835,7 @@ class NatsJetStreamBackend:
                         "ok": True,
                         "action": "already_free",
                         "canonical_rel_path": rel_path,
-                        "worktree_id": self.worktree_id,
+                        "worktree_id": wt_id,
                         "owner_cid": clean_cid,
                     }
                 if str(row.get("owner_cid") or "") != clean_cid:
@@ -3583,8 +3843,19 @@ class NatsJetStreamBackend:
                         "ok": False,
                         "action": "not_owner",
                         "canonical_rel_path": rel_path,
-                        "worktree_id": self.worktree_id,
+                        "worktree_id": wt_id,
                         "holder_cid": str(row.get("owner_cid") or ""),
+                    }
+                tok_r = int(row.get("fencing_token") or 0)
+                if fencing_token is not None and req_tok > 0 and tok_r != req_tok:
+                    return {
+                        "ok": False,
+                        "action": "fencing_mismatch",
+                        "reason": "FENCING_TOKEN_MISMATCH",
+                        "canonical_rel_path": rel_path,
+                        "worktree_id": wt_id,
+                        "expected_fencing_token": tok_r,
+                        "provided_fencing_token": req_tok,
                     }
                 try:
                     self._kv_delete(KV_LEASES_PREFIX, f_kv, expected_seq=row_seq)
@@ -3594,10 +3865,10 @@ class NatsJetStreamBackend:
                     "ok": True,
                     "action": "released",
                     "canonical_rel_path": rel_path,
-                    "worktree_id": self.worktree_id,
+                    "worktree_id": wt_id,
                     "owner_cid": clean_cid,
                     "new_sha256": new_sha256,
-                    "fencing_token": int(row.get("fencing_token") or 0),
+                    "fencing_token": tok_r,
                 }
         except _NatsTransportError as exc:
             return {

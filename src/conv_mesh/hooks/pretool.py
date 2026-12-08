@@ -305,6 +305,24 @@ def _exact_cid_equal_fast(cid_a: str, cid_b: str) -> bool:
     return _is_full_uuid_fast(al) or _is_uuid_prefix_fast(al)
 
 
+def _canonical_cid_token_fast(cid: str) -> str:
+    raw = str(cid or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if _is_full_uuid_fast(low) or _is_uuid_prefix_fast(low):
+        return low
+    return raw
+
+
+def _canonical_mailbox_recipient_key(to_cid: str, caller_cid: str) -> str:
+    raw_to = str(to_cid or "").strip()
+    raw_caller = str(caller_cid or "").strip()
+    if raw_to not in ("", "*"):
+        return _canonical_cid_token_fast(raw_to)
+    return _canonical_cid_token_fast(raw_caller)
+
+
 def _cids_match_fast(cid_a: str, cid_b: str) -> bool:
     a = str(cid_a or "").strip()
     b = str(cid_b or "").strip()
@@ -419,31 +437,38 @@ def _extract_unread_mailbox_from_conn(
     if not candidates:
         return [], False
 
+    canon_key_by_mid = {
+        c["msg_id"]: _canonical_mailbox_recipient_key(c["to_cid"], clean_cid)
+        for c in candidates
+    }
     delivered_ids: Set[str] = set()
     try:
         cand_ids = [c["msg_id"] for c in candidates]
-        placeholders = ",".join("?" for _ in cand_ids)
-        d_rows = conn.execute(
-            f"SELECT msg_id, recipient_cid FROM mesh_mailbox_deliveries WHERE msg_id IN ({placeholders})",
-            tuple(cand_ids),
-        ).fetchall()
-        for dr in d_rows:
-            d_mid = str(dr[0] or "").strip()
-            d_rcp = str(dr[1] or "").strip()
-            if d_mid and d_rcp and _exact_cid_equal_fast(d_rcp, clean_cid):
-                delivered_ids.add(d_mid)
+        for off in range(0, len(cand_ids), 500):
+            chunk = cand_ids[off : off + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            d_rows = conn.execute(
+                f"SELECT msg_id, recipient_cid FROM mesh_mailbox_deliveries WHERE msg_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for dr in d_rows:
+                d_mid = str(dr[0] or "").strip()
+                d_rcp = str(dr[1] or "").strip()
+                if not d_mid or not d_rcp:
+                    continue
+                expected_key = canon_key_by_mid.get(d_mid, "")
+                if (expected_key and _exact_cid_equal_fast(d_rcp, expected_key)) or _exact_cid_equal_fast(d_rcp, clean_cid):
+                    delivered_ids.add(d_mid)
     except Exception:
         delivered_ids = set()
 
     return [c for c in candidates if c["msg_id"] not in delivered_ids], False
 
 
-def _mark_mailbox_delivered_in_tx(conn: Any, msg_ids: Sequence[str], cid: str, cur_ns: int) -> None:
-    raw_rcp = str(cid or "").strip()
-    low_rcp = raw_rcp.lower()
-    clean_rcp = low_rcp if (_is_full_uuid_fast(low_rcp) or _is_uuid_prefix_fast(low_rcp)) else raw_rcp
-    if not clean_rcp or not msg_ids:
-        return
+def _mark_mailbox_delivered_in_tx(conn: Any, unread_rows: Sequence[Any], cid: str, cur_ns: int) -> List[str]:
+    clean_caller = _canonical_cid_token_fast(cid)
+    if not clean_caller or not unread_rows:
+        return []
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS mesh_mailbox_deliveries (
@@ -457,14 +482,26 @@ def _mark_mailbox_delivered_in_tx(conn: Any, msg_ids: Sequence[str], cid: str, c
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_mesh_mailbox_deliveries_rcp ON mesh_mailbox_deliveries(recipient_cid)"
     )
-    for mid in msg_ids:
-        conn.execute(
+    claimed_ids: List[str] = []
+    for item in unread_rows:
+        if isinstance(item, dict):
+            mid = str(item.get("msg_id") or "").strip()
+            rcp_key = _canonical_mailbox_recipient_key(str(item.get("to_cid") or ""), cid)
+        else:
+            mid = str(item or "").strip()
+            rcp_key = clean_caller
+        if not mid or not rcp_key:
+            continue
+        cur = conn.execute(
             """
             INSERT OR IGNORE INTO mesh_mailbox_deliveries (msg_id, recipient_cid, delivered_ns)
             VALUES (?, ?, ?)
             """,
-            (str(mid), clean_rcp, cur_ns),
+            (mid, rcp_key, cur_ns),
         )
+        if int(getattr(cur, "rowcount", 0) or 0) == 1:
+            claimed_ids.append(mid)
+    return claimed_ids
 
 
 def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, require_sidecar: bool = True) -> str:
@@ -505,6 +542,7 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
 
     if saw_zero_open and before_mtime_ns is not None:
         heal_conn: Optional[sqlite3.Connection] = None
+        should_unlink = False
         try:
             heal_conn = sqlite3.connect(str(db_path), timeout=1.0, isolation_level=None)
             heal_conn.execute("PRAGMA busy_timeout=1000;")
@@ -516,10 +554,10 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
                 ).fetchone()[0]
                 or 0
             )
-            if rem == 0:
-                _unlink_mailbox_sidecar_quiet(db_path, expected_mtime_ns=before_mtime_ns)
+            should_unlink = rem == 0
             heal_conn.execute("COMMIT")
         except Exception:
+            should_unlink = False
             if heal_conn is not None and heal_conn.in_transaction:
                 try:
                     heal_conn.execute("ROLLBACK")
@@ -531,22 +569,41 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
                     heal_conn.close()
                 except Exception:
                     pass
+        if should_unlink:
+            _unlink_mailbox_sidecar_quiet(db_path, expected_mtime_ns=before_mtime_ns)
         return ""
 
     if not unread:
         return ""
 
-    mark_ids = [m["msg_id"] for m in unread[:3]]
     rw_conn: Optional[sqlite3.Connection] = None
     delivered_ok = False
+    rw_saw_zero_open = False
+    claimed_ids: List[str] = []
+    claimed_rows: List[Dict[str, Any]] = []
     try:
         rw_conn = sqlite3.connect(str(db_path), timeout=2.0, isolation_level=None)
         rw_conn.execute("PRAGMA busy_timeout=2000;")
         rw_conn.execute("BEGIN IMMEDIATE")
-        _mark_mailbox_delivered_in_tx(rw_conn, mark_ids, clean_cid, cur_ns)
+        tx_ns = time.time_ns()
+        rw_unread, rw_saw_zero_open = _extract_unread_mailbox_from_conn(
+            rw_conn,
+            clean_cid,
+            tx_ns,
+            db_path=db_path,
+        )
+        batch_rows = rw_unread[:3]
+        if batch_rows:
+            claimed_ids = _mark_mailbox_delivered_in_tx(rw_conn, batch_rows, clean_cid, tx_ns)
+            claimed_set = set(claimed_ids)
+            claimed_rows = [m for m in batch_rows if m["msg_id"] in claimed_set]
         rw_conn.execute("COMMIT")
         delivered_ok = True
     except Exception:
+        delivered_ok = False
+        rw_saw_zero_open = False
+        claimed_ids = []
+        claimed_rows = []
         if rw_conn is not None and rw_conn.in_transaction:
             try:
                 rw_conn.execute("ROLLBACK")
@@ -558,7 +615,11 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
                 rw_conn.close()
             except Exception:
                 pass
-    if delivered_ok and os.environ.get("CONV_MESH_DIAG_CAPTURE", "0").strip().lower() in ("1", "true", "yes", "on"):
+    if delivered_ok and rw_saw_zero_open and before_mtime_ns is not None:
+        _unlink_mailbox_sidecar_quiet(db_path, expected_mtime_ns=before_mtime_ns)
+    if not delivered_ok or not claimed_ids:
+        return ""
+    if os.environ.get("CONV_MESH_DIAG_CAPTURE", "0").strip().lower() in ("1", "true", "yes", "on"):
         try:
             from conv_mesh.diag import record_diag_event
 
@@ -568,16 +629,16 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
                 {
                     "actor_id": clean_cid,
                     "resource_kind": "mailbox",
-                    "resource_id": str(mark_ids[0]) if mark_ids else "mailbox",
+                    "resource_id": str(claimed_ids[0]),
                     "op": "mailbox_wakeup",
-                    "batch_count": len(mark_ids),
+                    "batch_count": len(claimed_ids),
                     "decision": "allow",
                     "reason_code": "MAILBOX_WAKEUP_DELIVERED",
                 },
             )
         except Exception:
             pass
-    return _format_mailbox_wakeup_advisory(unread)
+    return _format_mailbox_wakeup_advisory(claimed_rows)
 
 
 def _finalize_allow_result(
@@ -849,11 +910,15 @@ def _fast_sqlite_advisory_touch(
             if saw_zero_open and sidecar_mtime_ns is not None:
                 should_unlink_sidecar = True
             elif unread:
+                batch_rows = unread[:3]
                 try:
-                    _mark_mailbox_delivered_in_tx(conn, [m["msg_id"] for m in unread[:3]], owner_cid, cur_ns)
+                    claimed_ids = _mark_mailbox_delivered_in_tx(conn, batch_rows, owner_cid, cur_ns)
                 except Exception:
-                    pass
-                mailbox_advisory = _format_mailbox_wakeup_advisory(unread)
+                    claimed_ids = []
+                if claimed_ids:
+                    claimed_set = set(claimed_ids)
+                    claimed_rows = [m for m in batch_rows if m["msg_id"] in claimed_set]
+                    mailbox_advisory = _format_mailbox_wakeup_advisory(claimed_rows) if claimed_rows else ""
         if row is not None and str(row[0]) != owner_cid:
             row_owner = str(row[0])
             row_intent = str(row[2] or "unspecified")
@@ -861,9 +926,9 @@ def _fast_sqlite_advisory_touch(
                 f"[CONV_MESH_COLLISION] Shared file '{rel_path}' is actively edited by "
                 f"'{row_owner}' (intent={row_intent})."
             )
+            conn.execute("COMMIT")
             if should_unlink_sidecar:
                 _unlink_mailbox_sidecar_quiet(db_path, expected_mtime_ns=sidecar_mtime_ns)
-            conn.execute("COMMIT")
             return {
                 "decision": "allow",
                 "additionalContext": notice,
@@ -917,9 +982,9 @@ def _fast_sqlite_advisory_touch(
                         "DELETE FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ? AND owner_cid = ?",
                         (worktree_id, prp, owner_cid),
                     )
+        conn.execute("COMMIT")
         if should_unlink_sidecar:
             _unlink_mailbox_sidecar_quiet(db_path, expected_mtime_ns=sidecar_mtime_ns)
-        conn.execute("COMMIT")
         return {
             "decision": "allow",
             "additionalContext": "",
@@ -1085,7 +1150,14 @@ def _rollback_files(
                     parent_snapshot=parent_snap,
                 )
             elif used_manifest:
-                backend.release_manifest(path_str, cid)
+                eff_tok = tok if tok > 0 else None
+                try:
+                    backend.release_manifest(path_str, cid, fencing_token=eff_tok)
+                except TypeError as exc:
+                    if "fencing_token" in str(exc):
+                        backend.release_manifest(path_str, cid)
+                    else:
+                        raise
             else:
                 backend.release_advisory_file(path_str, cid, release=True)
         except Exception as exc:
@@ -1277,7 +1349,7 @@ def evaluate_payload(
         return result
 
     if is_cmd:
-        if not eff_cfg.command_rules or not eff_lease_enabled:
+        if not eff_lease_enabled:
             res_cmd_skip = _finalize_allow_result(
                 pre_ctx_parts,
                 db_path=wakeup_db,
@@ -1286,10 +1358,11 @@ def evaluate_payload(
                 require_sidecar=True,
             )
             return _finish_pretool(res_cmd_skip, eff_db_p=wakeup_db)
-        from conv_mesh.hooks.shell_parser import match_command_rules
+        from conv_mesh.hooks.shell_parser import infer_command_manifests, match_command_rules
 
-        matched_rules = match_command_rules(command_line, eff_cfg.command_rules)
-        if not matched_rules:
+        matched_rules = match_command_rules(command_line, eff_cfg.command_rules) if eff_cfg.command_rules else []
+        inferred_manifests = infer_command_manifests(command_line, matched_rules, eff_root)
+        if not matched_rules and not inferred_manifests:
             res_cmd_nomatch = _finalize_allow_result(
                 pre_ctx_parts,
                 db_path=wakeup_db,
@@ -1309,7 +1382,8 @@ def evaluate_payload(
         intent_summary = extract_intent_summary(payload, tool_args, command_line or tool_name)
         hook_intent = intent_summary if intent_summary.startswith("[hook]") else f"[hook] {intent_summary or tool_name}"
         ctx_parts: List[str] = []
-        newly_acquired: List[str] = []
+        newly_acquired: List[Any] = []
+        newly_acquired_manifests: List[Any] = []
 
         for rule in matched_rules:
             slot_name = str(rule.slot).strip().lower()
@@ -1384,6 +1458,46 @@ def evaluate_payload(
                         },
                         eff_db_p=eff_db,
                         target_rel=norm_slot,
+                    )
+
+        for rel_m in inferred_manifests:
+            try:
+                m_dec = eff_backend.claim_manifest(
+                    rel_m,
+                    cid,
+                    file_sha256="",
+                    parent_run_id=parent_run_id,
+                    intent_summary=hook_intent,
+                    ttl_sec=eff_cfg.manifest_ttl_sec,
+                    strict=eff_cfg.hooks_strict,
+                )
+                if not m_dec.allowed:
+                    _rollback_files(eff_backend, newly_acquired_manifests, cid)
+                    _rollback_slots(eff_backend, newly_acquired, cid)
+                    return _finish_pretool(m_dec.to_hook_response(), eff_db_p=eff_db, target_rel=rel_m)
+                if str(m_dec.reason or "") in ("LEASE_ACQUIRED", "MANIFEST_LEASE_ACQUIRED", "LEASE_DELEGATED"):
+                    newly_acquired_manifests.append(
+                        (
+                            m_dec.resource_key or rel_m,
+                            True,
+                            int(getattr(m_dec, "fencing_token", 0) or 0),
+                            str(getattr(m_dec, "delegated_from_cid", "") or "").strip(),
+                            getattr(m_dec, "delegated_from_snapshot", None),
+                        )
+                    )
+                if m_dec.additional_context:
+                    ctx_parts.append(m_dec.additional_context)
+            except Exception as exc:
+                if eff_cfg.hooks_strict:
+                    _rollback_files(eff_backend, newly_acquired_manifests, cid)
+                    _rollback_slots(eff_backend, newly_acquired, cid)
+                    return _finish_pretool(
+                        {
+                            "decision": "deny",
+                            "reason": f"MANIFEST_LEASE_ERROR: strict-reject on command lockfile '{rel_m}': {exc}",
+                        },
+                        eff_db_p=eff_db,
+                        target_rel=rel_m,
                     )
 
         res_cmd_ok = _finalize_allow_result(

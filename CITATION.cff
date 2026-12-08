@@ -3,7 +3,7 @@ title: "conv-mesh: Zero-Dependency Cross-IDE, Model-Agnostic Concurrency Control
 message: "If you use conv-mesh, its benchmark suite, or its protocol specifications in research or engineering, please cite it using the metadata below."
 type: software
 license: Apache-2.0
-version: "1.1.1"
+version: "1.2.0"
 date-released: "2026-12-08"
 url: "https://github.com/Camila-L-Johnson/ConvMesh"
 repository-code: "https://github.com/Camila-L-Johnson/ConvMesh"

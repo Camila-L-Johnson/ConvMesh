@@ -650,7 +650,7 @@ def format_metrics_prometheus(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_metrics_otel_json(report: Mapping[str, Any], *, service_version: str = "1.1.1") -> Dict[str, Any]:
+def format_metrics_otel_json(report: Mapping[str, Any], *, service_version: str = "1.2.0") -> Dict[str, Any]:
     """Build an OpenTelemetry OTLP/JSON resourceMetrics envelope using pure stdlib."""
     now_ns_str = str(time.time_ns())
     tk = report.get("token_kv_cache", {})

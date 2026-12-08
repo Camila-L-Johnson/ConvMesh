@@ -28,7 +28,7 @@ SUPPORTED_IDES: Tuple[str, ...] = (
 
 IDE_DESCRIPTIONS: Dict[str, str] = {
     "antigravity": "Antigravity named hooks (.agents/hooks.json) and workspace plugin bundle (.agents/plugins/conv-mesh/{plugin.json,mcp_config.json})",
-    "claude-code": "Claude Code hooks (.claude/settings.local.json) and workspace MCP (.mcp.json)",
+    "claude-code": "Claude Code hooks (.claude/settings.local.json or .claude/settings.json) and workspace MCP (.mcp.json)",
     "gemini-cli": "Gemini CLI BeforeTool/AfterTool hooks and MCP server (.gemini/settings.json)",
     "cursor": "Cursor matcher-scoped lifecycle hooks (preToolUse, afterShellExecution, afterFileEdit) and MCP server (.cursor/mcp.json)",
     "codex": "Codex CLI config merge (.codex/config.toml) and workspace MCP config (.mcp.json)",
@@ -64,14 +64,17 @@ def _split_mcp_entrypoint(mcp_entrypoint: str) -> Tuple[str, List[str]]:
     return parts[0], parts[1:]
 
 
-def _mcp_server_entry(mcp_entrypoint: str = "conv-mesh-mcp") -> Dict[str, Any]:
+def _mcp_server_entry(mcp_entrypoint: str = "conv-mesh-mcp", *, enable_gpu_probe: bool = False) -> Dict[str, Any]:
     cmd, args = _split_mcp_entrypoint(mcp_entrypoint)
+    env: Dict[str, str] = {
+        "CONV_MESH_ENABLE_ACTIVE_WAKEUP": "1",
+    }
+    if enable_gpu_probe:
+        env["CONV_MESH_GPU_PROBE"] = "auto"
     return {
         "command": cmd,
         "args": args,
-        "env": {
-            "CONV_MESH_ENABLE_ACTIVE_WAKEUP": "1",
-        },
+        "env": env,
     }
 
 
@@ -267,14 +270,16 @@ def _upsert_codex_toml_mcp(existing_text: str, mcp_entry: Dict[str, Any]) -> str
     cmd = str(mcp_entry.get("command") or "conv-mesh-mcp")
     args = [str(a) for a in (mcp_entry.get("args") or ())]
     args_toml = "[" + ", ".join(f'"{_toml_escape_str(a)}"' for a in args) + "]"
+    env_map = dict(mcp_entry.get("env") or {"CONV_MESH_ENABLE_ACTIVE_WAKEUP": "1"})
     block_lines = [
         "[mcp_servers.conv_mesh]",
         f'command = "{_toml_escape_str(cmd)}"',
         f"args = {args_toml}",
         "",
         "[mcp_servers.conv_mesh.env]",
-        'CONV_MESH_ENABLE_ACTIVE_WAKEUP = "1"',
     ]
+    for k, v in env_map.items():
+        block_lines.append(f'{k} = "{_toml_escape_str(str(v))}"')
     block_text = "\n".join(block_lines) + "\n"
 
     clean_existing = existing_text.replace("\r\n", "\n")
@@ -313,12 +318,14 @@ def get_ide_guidance(
     ide_names: Sequence[str],
     *,
     mcp_entrypoint: str = "conv-mesh-mcp",
+    enable_gpu_probe: bool = False,
 ) -> List[Dict[str, str]]:
     guidance: List[Dict[str, str]] = []
     if "goose" in ide_names:
         cmd, args = _split_mcp_entrypoint(mcp_entrypoint)
         yaml_cmd = json.dumps(cmd, ensure_ascii=True, allow_nan=False)
         yaml_args = json.dumps(args, ensure_ascii=True, allow_nan=False)
+        gpu_env_line = '      CONV_MESH_GPU_PROBE: "auto"\n' if enable_gpu_probe else ""
         snippet = (
             "# Add under extensions in ~/.config/goose/config.yaml\n"
             "extensions:\n"
@@ -329,6 +336,7 @@ def get_ide_guidance(
             f"    args: {yaml_args}\n"
             "    envs:\n"
             '      CONV_MESH_ENABLE_ACTIVE_WAKEUP: "1"\n'
+            f"{gpu_env_line}"
             "    enabled: true\n"
         )
         guidance.append(
@@ -374,6 +382,8 @@ def build_ide_plan(
     hook_entrypoint: str = "conv-mesh-hook",
     mcp_entrypoint: str = "conv-mesh-mcp",
     with_skills: bool = False,
+    enable_gpu_probe: bool = False,
+    claude_shared: bool = False,
 ) -> List[Dict[str, Any]]:
     """Build deterministic merge plans for each requested IDE."""
     root = Path(repo_root).expanduser().resolve()
@@ -381,7 +391,7 @@ def build_ide_plan(
     clean_mcp_ep = _validate_entrypoint(mcp_entrypoint, "mcp_entrypoint")
     pre_cmd = _hook_cmd("pretool", hook_entrypoint=clean_hook_ep)
     post_cmd = _hook_cmd("posttool", hook_entrypoint=clean_hook_ep)
-    mcp_entry = _mcp_server_entry(clean_mcp_ep)
+    mcp_entry = _mcp_server_entry(clean_mcp_ep, enable_gpu_probe=bool(enable_gpu_probe))
     plans: List[Dict[str, Any]] = []
 
     for ide in ide_names:
@@ -423,7 +433,7 @@ def build_ide_plan(
             plans.append({"ide": ide, "path": mcp_p, "format": "json", "content": m_doc})
 
         elif ide == "claude-code":
-            cfg_p = root / ".claude" / "settings.local.json"
+            cfg_p = root / ".claude" / ("settings.json" if claude_shared else "settings.local.json")
             c_doc = _read_json_dict(cfg_p)
             c_hooks = dict(c_doc.get("hooks") or {}) if isinstance(c_doc.get("hooks"), dict) else {}
             c_hooks["PreToolUse"] = _merge_hook_entry(c_hooks.get("PreToolUse"), pre_cmd, matcher="")
@@ -599,6 +609,8 @@ def apply_ide_configs(
     hook_entrypoint: str = "conv-mesh-hook",
     mcp_entrypoint: str = "conv-mesh-mcp",
     with_skills: bool = False,
+    enable_gpu_probe: bool = False,
+    claude_shared: bool = False,
 ) -> Dict[str, Any]:
     root = Path(repo_root).expanduser().resolve()
     clean = str(ide_target or "auto").strip().lower()
@@ -621,6 +633,8 @@ def apply_ide_configs(
         hook_entrypoint=hook_entrypoint,
         mcp_entrypoint=mcp_entrypoint,
         with_skills=with_skills,
+        enable_gpu_probe=enable_gpu_probe,
+        claude_shared=claude_shared,
     )
     dedup_by_path: Dict[str, Dict[str, Any]] = {}
     for item in plans:
@@ -645,12 +659,14 @@ def apply_ide_configs(
             }
         )
 
-    guidance = get_ide_guidance(targets, mcp_entrypoint=mcp_entrypoint)
+    guidance = get_ide_guidance(targets, mcp_entrypoint=mcp_entrypoint, enable_gpu_probe=bool(enable_gpu_probe))
     return {
         "ok": True,
         "mode": clean,
         "resolved_ides": targets,
         "with_skills": bool(with_skills),
+        "enable_gpu_probe": bool(enable_gpu_probe),
+        "claude_shared": bool(claude_shared),
         "dry_run": bool(dry_run),
         "files": written,
         "guidance": guidance,

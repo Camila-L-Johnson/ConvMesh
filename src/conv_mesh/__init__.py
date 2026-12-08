@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -47,13 +47,23 @@ _LAZY_EXPORTS = {
     "PostToolPolicy": "conv_mesh.protocols",
     "PreToolPolicy": "conv_mesh.protocols",
     # conv_mesh.health
+    "AutoGpuHealthProvider": "conv_mesh.health",
+    "HostHardwareProfile": "conv_mesh.health",
     "NeutralHealthProvider": "conv_mesh.health",
     "NodeHealthSnapshot": "conv_mesh.health",
     "capture_node_health_snapshot": "conv_mesh.health",
+    "create_default_health_provider": "conv_mesh.health",
+    "detect_gpu_probe_tool": "conv_mesh.health",
+    "detect_host_hardware_profile": "conv_mesh.health",
     "evaluate_health_predicate": "conv_mesh.health",
     "evaluate_slot_release_health": "conv_mesh.health",
     "get_local_node_id": "conv_mesh.health",
     "is_pid_alive": "conv_mesh.health",
+    "load_hardware_profile": "conv_mesh.health",
+    "resolve_hardware_profile_path": "conv_mesh.health",
+    "sample_generic_gpu_vram_mb": "conv_mesh.health",
+    "save_hardware_profile": "conv_mesh.health",
+    "sync_node_hardware_to_mesh": "conv_mesh.health",
     # conv_mesh.backend
     "DEFAULT_ADVISORY_FILE_TTL_SEC": "conv_mesh.backend",
     "DEFAULT_HEARTBEAT_SEC": "conv_mesh.backend",

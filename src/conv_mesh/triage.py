@@ -508,7 +508,7 @@ def triage_bundle_dict(bundle: Any) -> Dict[str, Any]:
     classification = classify_bundle(bundle, replay)
 
     return {
-        "ok": bool(privacy_ok and replay["replay_passed"]),
+        "ok": bool(privacy_ok and replay["replay_passed"] and fp_match),
         "schema": schema,
         "redact_mode": redact_mode[:32],
         "privacy_self_audit_passed": privacy_ok,

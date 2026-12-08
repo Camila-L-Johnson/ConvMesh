@@ -34,6 +34,7 @@ from conv_mesh.backend import (
     SlotDecision,
     exact_cid_equal,
     format_inherited_slots_env,
+    get_child_slots,
     is_parent_slot,
     parse_inherited_slots_env,
     resolve_slot_parent,
@@ -262,6 +263,7 @@ def _build_schema_statements(table_prefix: str) -> Tuple[str, ...]:
             slot_key TEXT NOT NULL,
             owner_cid TEXT NOT NULL,
             pid INTEGER NOT NULL DEFAULT 0,
+            mode TEXT NOT NULL DEFAULT 'EXCLUSIVE',
             enqueued_ns INTEGER NOT NULL,
             expires_ns INTEGER NOT NULL
         )
@@ -623,6 +625,9 @@ class SqliteLocalBackend:
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN delegated_to_cid TEXT NOT NULL DEFAULT ''")
             if tbl == self._slots_tbl and cols and "baseline_vram_mb" not in cols:
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN baseline_vram_mb REAL")
+        w_cols = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info({self._waiters_tbl})").fetchall()}
+        if w_cols and "mode" not in w_cols:
+            conn.execute(f"ALTER TABLE {self._waiters_tbl} ADD COLUMN mode TEXT NOT NULL DEFAULT 'EXCLUSIVE'")
 
     def _sample_slot_baseline_safe(self, norm_slot: str) -> Optional[float]:
         sampler = getattr(self.health_provider, "sample_slot_vram_baseline", None)
@@ -950,7 +955,7 @@ class SqliteLocalBackend:
                 health_probe=health_probe,
                 evicted_slots_out=evicted_slots_out,
             )
-        prev_records_out = getattr(self, "_tx_evicted_records_out", None)
+        prev = getattr(self, "_tx_evicted_records_out", None)
         self._tx_evicted_records_out = evicted_records_out
         try:
             try:
@@ -973,7 +978,7 @@ class SqliteLocalBackend:
                     evicted_slots_out=evicted_slots_out,
                 )
         finally:
-            self._tx_evicted_records_out = prev_records_out
+            self._tx_evicted_records_out = prev
 
     def _evict_expired_and_dead_in_tx(
         self,
@@ -987,7 +992,11 @@ class SqliteLocalBackend:
     ) -> Dict[str, int]:
         counts = {"slots_evicted": 0, "slots_tainted": 0, "waiters_evicted": 0, "file_leases_evicted": 0}
         self._ensure_tables_in_tx(conn)
-        eff_records_out = evicted_records_out if evicted_records_out is not None else getattr(self, "_tx_evicted_records_out", None)
+        eff_records_out = (
+            evicted_records_out
+            if evicted_records_out is not None
+            else getattr(self, "_tx_evicted_records_out", None)
+        )
 
         if eff_records_out is not None:
             exp_fl_rows = conn.execute(
@@ -1046,8 +1055,12 @@ class SqliteLocalBackend:
                     f"SELECT COUNT(*) FROM {self._holders_tbl} WHERE parent_slot = ? AND expires_ns > ?",
                     (s_key, cur_ns),
                 ).fetchone()[0]
-                if int(rem or 0) == 0:
-                    conn.execute(
+                tainted_children = conn.execute(
+                    f"SELECT COUNT(*) FROM {self._slots_tbl} WHERE parent_slot = ? AND health_state = 'TAINTED_RECOVERY'",
+                    (s_key,),
+                ).fetchone()[0]
+                if int(rem or 0) == 0 and int(tainted_children or 0) == 0:
+                    upd_cur = conn.execute(
                         f"""
                         UPDATE {self._slots_tbl}
                            SET mode = 'EXCLUSIVE',
@@ -1061,15 +1074,16 @@ class SqliteLocalBackend:
                                heartbeat_ns = ?,
                                expires_ns = 0,
                                version = version + 1
-                         WHERE slot_key = ?
+                         WHERE slot_key = ? AND health_state = 'HELD' AND mode = 'SHARED_PARENT'
                         """,
                         (cur_ns, s_key),
                     )
-                    if self._legacy_sync_fn is not None:
-                        self._legacy_sync_fn(conn, s_key, None)
-                    counts["slots_evicted"] += 1
-                    if evicted_slots_out is not None:
-                        evicted_slots_out.append(s_key)
+                    if int(upd_cur.rowcount or 0) > 0:
+                        if self._legacy_sync_fn is not None:
+                            self._legacy_sync_fn(conn, s_key, None)
+                        counts["slots_evicted"] += 1
+                        if evicted_slots_out is not None:
+                            evicted_slots_out.append(s_key)
                 continue
 
             is_dead = (s_exp <= cur_ns) or (s_pid > 0 and not self._is_pid_alive(s_pid))
@@ -1166,11 +1180,17 @@ class SqliteLocalBackend:
                             (p_slot, cur_ns),
                         ).fetchone()[0]
                         p_ev_row = conn.execute(
-                            f"SELECT fencing_token FROM {self._slots_tbl} WHERE slot_key = ?",
+                            f"SELECT fencing_token, health_state, taint_reason FROM {self._slots_tbl} WHERE slot_key = ?",
                             (p_slot,),
                         ).fetchone()
                         p_ev_tok = int(p_ev_row["fencing_token"] or 0) if p_ev_row is not None else 0
-                        p_taint_ev = f"CHILD_TAINTED:{s_key}:{t_reason_ev}"
+                        p_ev_health = str(p_ev_row["health_state"] or "") if p_ev_row is not None else ""
+                        p_ev_reason = str(p_ev_row["taint_reason"] or "") if p_ev_row is not None else ""
+                        p_has_direct_taint = (
+                            p_ev_health == "TAINTED_RECOVERY"
+                            and not p_ev_reason.startswith("CHILD_TAINTED:")
+                        )
+                        p_taint_ev = p_ev_reason if p_has_direct_taint else f"CHILD_TAINTED:{s_key}:{t_reason_ev}"
                         if int(rem_ev or 0) == 0:
                             p_cur_ev = conn.execute(
                                 f"""
@@ -1269,8 +1289,12 @@ class SqliteLocalBackend:
                 f"SELECT COUNT(*) FROM {self._holders_tbl} WHERE parent_slot = ? AND expires_ns > ?",
                 (pkey, cur_ns),
             ).fetchone()[0]
-            if int(rem or 0) == 0:
-                conn.execute(
+            tainted_children = conn.execute(
+                f"SELECT COUNT(*) FROM {self._slots_tbl} WHERE parent_slot = ? AND health_state = 'TAINTED_RECOVERY'",
+                (pkey,),
+            ).fetchone()[0]
+            if int(rem or 0) == 0 and int(tainted_children or 0) == 0:
+                upd_cur = conn.execute(
                     f"""
                     UPDATE {self._slots_tbl}
                        SET mode = 'EXCLUSIVE',
@@ -1284,15 +1308,16 @@ class SqliteLocalBackend:
                            heartbeat_ns = ?,
                            expires_ns = 0,
                            version = version + 1
-                     WHERE slot_key = ?
+                     WHERE slot_key = ? AND health_state = 'HELD' AND mode = 'SHARED_PARENT'
                     """,
                     (cur_ns, pkey),
                 )
-                if self._legacy_sync_fn is not None:
-                    self._legacy_sync_fn(conn, pkey, None)
-                counts["slots_evicted"] += 1
-                if evicted_slots_out is not None:
-                    evicted_slots_out.append(pkey)
+                if int(upd_cur.rowcount or 0) > 0:
+                    if self._legacy_sync_fn is not None:
+                        self._legacy_sync_fn(conn, pkey, None)
+                    counts["slots_evicted"] += 1
+                    if evicted_slots_out is not None:
+                        evicted_slots_out.append(pkey)
 
         return counts
 
@@ -1390,6 +1415,26 @@ class SqliteLocalBackend:
                 additional_context=f"[CONV_MESH_TAINTED] Slot '{norm_slot}' is in TAINTED_RECOVERY ({t_reason}).",
             )
 
+        is_current_holder = (
+            row is not None
+            and str(row["health_state"]) == "HELD"
+            and str(row["owner_cid"] or "") == clean_cid
+        )
+        row_delegated = (
+            str(row["delegated_to_cid"] or "").strip()
+            if (row is not None and "delegated_to_cid" in row.keys())
+            else ""
+        )
+        is_delegated_transferee = (
+            bool(self._lineage_delegation_fn())
+            and row is not None
+            and str(row["health_state"]) == "HELD"
+            and str(row["owner_cid"] or "") != clean_cid
+            and bool(row_delegated)
+            and exact_cid_equal(row_delegated, clean_cid)
+            and (int(row["pid"] or 0) == 0 or not self._is_pid_alive(int(row["pid"] or 0)))
+        )
+
         parent_slot = resolve_slot_parent(
             norm_slot,
             default_node_id=self.default_node_id,
@@ -1429,6 +1474,32 @@ class SqliteLocalBackend:
                         health_state="HELD",
                         reason=f"{reason_code}: '{parent_slot}' is in {p_mode}",
                     )
+            if not is_current_holder and not is_delegated_transferee:
+                drain_w = conn.execute(
+                    f"""
+                    SELECT waiter_id, owner_cid, pid, mode
+                      FROM {self._waiters_tbl}
+                     WHERE slot_key = ? AND expires_ns > ? AND mode IN ('EXCLUSIVE_DRAIN', 'EXCLUSIVE')
+                     ORDER BY enqueued_ns ASC, waiter_id ASC
+                     LIMIT 1
+                    """,
+                    (parent_slot, cur_ns),
+                ).fetchone()
+                if drain_w is not None:
+                    dw_cid = str(drain_w["owner_cid"] or "")
+                    dw_pid = int(drain_w["pid"] or 0)
+                    return SlotDecision(
+                        allowed=False,
+                        decision="deny",
+                        resource_kind="compute",
+                        resource_key=norm_slot,
+                        mode=mode,
+                        owner_cid=clean_cid,
+                        holder_cid=dw_cid,
+                        holder_pid=dw_pid,
+                        health_state=str(p_row["health_state"]) if p_row is not None else "CLEAN_FREE",
+                        reason=f"PARENT_DRAIN_WAITING: '{dw_cid}' queued for drain on '{parent_slot}'",
+                    )
 
         if is_parent_slot(norm_slot, default_node_id=self.default_node_id, config=self.config) and mode in (
             "EXCLUSIVE_DRAIN",
@@ -1455,26 +1526,6 @@ class SqliteLocalBackend:
                     reason=f"PARENT_CHILDREN_ACTIVE: {', '.join(sorted(set(names)))}",
                     additional_context=f"Cannot acquire {mode} on '{norm_slot}' while child slots are active.",
                 )
-
-        is_current_holder = (
-            row is not None
-            and str(row["health_state"]) == "HELD"
-            and str(row["owner_cid"] or "") == clean_cid
-        )
-        row_delegated = (
-            str(row["delegated_to_cid"] or "").strip()
-            if (row is not None and "delegated_to_cid" in row.keys())
-            else ""
-        )
-        is_delegated_transferee = (
-            bool(self._lineage_delegation_fn())
-            and row is not None
-            and str(row["health_state"]) == "HELD"
-            and str(row["owner_cid"] or "") != clean_cid
-            and bool(row_delegated)
-            and exact_cid_equal(row_delegated, clean_cid)
-            and (int(row["pid"] or 0) == 0 or not self._is_pid_alive(int(row["pid"] or 0)))
-        )
 
         if not is_current_holder and not is_delegated_transferee:
             head_w = conn.execute(
@@ -1947,6 +1998,7 @@ class SqliteLocalBackend:
         ttl_sec: float = DEFAULT_SLOT_TTL_SEC,
         health_probe: Optional[Callable[[], HealthCheckResult]] = None,
         now_ns: Optional[int] = None,
+        allow_zero_pid: bool = False,
     ) -> SlotDecision:
         clean_cid = str(owner_cid or "").strip()
         norm_slot = try_normalize_slot_key(slot_key, default_node_id=self.default_node_id, config=self.config)
@@ -1995,7 +2047,7 @@ class SqliteLocalBackend:
 
         eff_timeout = max(0.0, float(timeout_sec)) if math.isfinite(float(timeout_sec)) else 0.0
         eff_poll = max(0.01, min(1.0, float(poll_interval_sec)))
-        eff_pid = max(0, int(pid))
+        eff_pid = int(pid) if int(pid) > 0 else (0 if allow_zero_pid else os.getpid())
 
         first_ns = int(now_ns if now_ns is not None else time.time_ns())
         first_exp = min(_SQLITE_INT64_MAX, first_ns + eff_ttl_ns)
@@ -2049,10 +2101,10 @@ class SqliteLocalBackend:
         self._run_with_retry(
             lambda conn: conn.execute(
                 f"""
-                INSERT INTO {self._waiters_tbl} (waiter_id, slot_key, owner_cid, pid, enqueued_ns, expires_ns)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO {self._waiters_tbl} (waiter_id, slot_key, owner_cid, pid, mode, enqueued_ns, expires_ns)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (waiter_id, norm_slot, clean_cid, eff_pid, enq_ns, waiter_exp_ns),
+                (waiter_id, norm_slot, clean_cid, eff_pid, eff_mode, enq_ns, waiter_exp_ns),
             )
         )
 
@@ -2171,6 +2223,15 @@ class SqliteLocalBackend:
                 self._run_with_retry(
                     lambda conn: conn.execute(f"DELETE FROM {self._waiters_tbl} WHERE waiter_id = ?", (waiter_id,))
                 )
+            except Exception:
+                pass
+            try:
+                wake_slots = [norm_slot]
+                if is_parent_slot(norm_slot, default_node_id=self.default_node_id, config=self.config):
+                    wake_slots.extend(
+                        get_child_slots(norm_slot, default_node_id=self.default_node_id, config=self.config)
+                    )
+                self._signal_win32_slot_events(wake_slots)
             except Exception:
                 pass
 
@@ -2644,12 +2705,20 @@ class SqliteLocalBackend:
                 ).fetchone()[0]
                 if not is_clean:
                     t_reason_child = (eff_hc.reason if eff_hc is not None else "") or "HEALTH_CHECK_FAILED"
-                    p_taint_reason = f"CHILD_TAINTED:{norm_slot}:{t_reason_child}"
                     p_row_t = conn.execute(
-                        f"SELECT fencing_token FROM {self._slots_tbl} WHERE slot_key = ?",
+                        f"SELECT fencing_token, health_state, taint_reason FROM {self._slots_tbl} WHERE slot_key = ?",
                         (p_slot,),
                     ).fetchone()
                     p_taint_tok = int(p_row_t["fencing_token"] or 0) if p_row_t is not None else 0
+                    p_rel_health = str(p_row_t["health_state"] or "") if p_row_t is not None else ""
+                    p_rel_reason = str(p_row_t["taint_reason"] or "") if p_row_t is not None else ""
+                    p_rel_direct_taint = (
+                        p_rel_health == "TAINTED_RECOVERY"
+                        and not p_rel_reason.startswith("CHILD_TAINTED:")
+                    )
+                    p_taint_reason = (
+                        p_rel_reason if p_rel_direct_taint else f"CHILD_TAINTED:{norm_slot}:{t_reason_child}"
+                    )
                     if int(rem or 0) == 0:
                         p_cur = conn.execute(
                             f"""
@@ -2689,28 +2758,33 @@ class SqliteLocalBackend:
                         rel_meta["parent_tainted_tok"] = p_taint_tok
                         rel_meta["parent_taint_reason"] = p_taint_reason
                 elif int(rem or 0) == 0:
-                    p_cur = conn.execute(
-                        f"""
-                        UPDATE {self._slots_tbl}
-                           SET mode = 'EXCLUSIVE',
-                               owner_cid = '',
-                               pid = 0,
-                               parent_run_id = '',
-                               intent_summary = '',
-                               health_state = 'CLEAN_FREE',
-                               taint_reason = '',
-                               acquired_ns = 0,
-                               heartbeat_ns = ?,
-                               expires_ns = 0,
-                               version = version + 1
-                         WHERE slot_key = ? AND mode = 'SHARED_PARENT' AND health_state != 'TAINTED_RECOVERY'
-                        """,
-                        (cur_ns, p_slot),
-                    )
-                    if self._legacy_sync_fn is not None:
-                        self._legacy_sync_fn(conn, p_slot, None)
-                    if int(p_cur.rowcount or 0) > 0:
-                        signaled.append(p_slot)
+                    tainted_children = conn.execute(
+                        f"SELECT COUNT(*) FROM {self._slots_tbl} WHERE parent_slot = ? AND slot_key != ? AND health_state = 'TAINTED_RECOVERY'",
+                        (p_slot, norm_slot),
+                    ).fetchone()[0]
+                    if int(tainted_children or 0) == 0:
+                        p_cur = conn.execute(
+                            f"""
+                            UPDATE {self._slots_tbl}
+                               SET mode = 'EXCLUSIVE',
+                                   owner_cid = '',
+                                   pid = 0,
+                                   parent_run_id = '',
+                                   intent_summary = '',
+                                   health_state = 'CLEAN_FREE',
+                                   taint_reason = '',
+                                   acquired_ns = 0,
+                                   heartbeat_ns = ?,
+                                   expires_ns = 0,
+                                   version = version + 1
+                             WHERE slot_key = ? AND mode = 'SHARED_PARENT' AND health_state = 'HELD'
+                            """,
+                            (cur_ns, p_slot),
+                        )
+                        if int(p_cur.rowcount or 0) > 0:
+                            if self._legacy_sync_fn is not None:
+                                self._legacy_sync_fn(conn, p_slot, None)
+                            signaled.append(p_slot)
 
             if self._legacy_sync_fn is not None:
                 self._legacy_sync_fn(conn, norm_slot, None)
@@ -3110,6 +3184,7 @@ class SqliteLocalBackend:
                        intent_summary = '',
                        health_state = 'CLEAN_FREE',
                        taint_reason = '',
+                       acquired_ns = 0,
                        heartbeat_ns = ?,
                        expires_ns = 0,
                        delegated_to_cid = '',
@@ -3122,26 +3197,23 @@ class SqliteLocalBackend:
             signaled.append(norm_slot)
             p_slot = str(row["parent_slot"] or "")
             if p_slot:
-                p_row = conn.execute(
-                    f"SELECT * FROM {self._slots_tbl} WHERE slot_key = ?",
-                    (p_slot,),
-                ).fetchone()
+                p_row = conn.execute(f"SELECT * FROM {self._slots_tbl} WHERE slot_key = ?", (p_slot,)).fetchone()
                 if (
                     p_row is not None
-                    and str(p_row["health_state"] or "") == "TAINTED_RECOVERY"
-                    and str(p_row["taint_reason"] or "").startswith(f"CHILD_TAINTED:{norm_slot}:")
+                    and str(p_row["health_state"]) == "TAINTED_RECOVERY"
+                    and str(p_row["taint_reason"] or "").startswith("CHILD_TAINTED:")
                 ):
-                    p_active_children = conn.execute(
+                    p_active = conn.execute(
                         f"SELECT COUNT(*) FROM {self._holders_tbl} WHERE parent_slot = ? AND expires_ns > ?",
                         (p_slot, cur_ns),
                     ).fetchone()[0]
-                    other_tainted_children = conn.execute(
-                        f"SELECT COUNT(*) FROM {self._slots_tbl} WHERE parent_slot = ? AND slot_key != ? AND health_state = 'TAINTED_RECOVERY'",
+                    rem_tainted_rows = conn.execute(
+                        f"SELECT slot_key, taint_reason FROM {self._slots_tbl} WHERE parent_slot = ? AND slot_key != ? AND health_state = 'TAINTED_RECOVERY' ORDER BY slot_key ASC",
                         (p_slot, norm_slot),
-                    ).fetchone()[0]
-                    if int(p_active_children or 0) == 0 and int(other_tainted_children or 0) == 0:
+                    ).fetchall()
+                    if int(p_active or 0) == 0 and not rem_tainted_rows:
+                        p_tok = int(p_row["fencing_token"] or 0)
                         p_new_ver = int(p_row["version"] or 0) + 1
-                        p_c_tok = int(p_row["fencing_token"] or 0)
                         conn.execute(
                             f"""
                             UPDATE {self._slots_tbl}
@@ -3165,8 +3237,24 @@ class SqliteLocalBackend:
                         if self._legacy_sync_fn is not None:
                             self._legacy_sync_fn(conn, p_slot, None)
                         signaled.append(p_slot)
-                        clear_meta["parent_cleared_slot"] = p_slot
-                        clear_meta["parent_cleared_tok"] = p_c_tok
+                        clear_meta["cleared_parent_slot"] = p_slot
+                        clear_meta["cleared_parent_token"] = p_tok
+                    elif rem_tainted_rows:
+                        rem_slot = str(rem_tainted_rows[0]["slot_key"] or "")
+                        rem_reason = str(rem_tainted_rows[0]["taint_reason"] or "HEALTH_UNVERIFIED")
+                        new_p_reason = f"CHILD_TAINTED:{rem_slot}:{rem_reason}"
+                        if str(p_row["taint_reason"] or "") != new_p_reason:
+                            p_new_ver = int(p_row["version"] or 0) + 1
+                            conn.execute(
+                                f"""
+                                UPDATE {self._slots_tbl}
+                                   SET taint_reason = ?,
+                                       heartbeat_ns = ?,
+                                       version = ?
+                                 WHERE slot_key = ? AND health_state = 'TAINTED_RECOVERY'
+                                """,
+                                (new_p_reason, cur_ns, p_new_ver, p_slot),
+                            )
             return {
                 "ok": True,
                 "action": "cleared",
@@ -3195,16 +3283,17 @@ class SqliteLocalBackend:
                     "reason_code": str(res.get("reason") or res.get("action") or "CLEARED").split(":", 1)[0][:48],
                 }
             )
-            if clear_meta.get("parent_cleared_slot"):
-                p_c_tok = int(clear_meta.get("parent_cleared_tok") or 0)
+            p_cleared = str(clear_meta.get("cleared_parent_slot") or "")
+            if res.get("ok") and p_cleared:
+                p_tok_c = int(clear_meta.get("cleared_parent_token") or 0)
                 self._record_diag_event_safe(
                     {
                         "actor_id": clean_cid,
                         "resource_kind": "compute",
-                        "resource_id": str(clear_meta["parent_cleared_slot"]),
+                        "resource_id": p_cleared,
                         "op": "clear_taint",
-                        "fencing_token_before": p_c_tok,
-                        "fencing_token_after": p_c_tok,
+                        "fencing_token_before": p_tok_c,
+                        "fencing_token_after": p_tok_c,
                         "decision": "allow",
                         "reason_code": "CLEARED",
                     }
@@ -3263,7 +3352,6 @@ class SqliteLocalBackend:
             )
 
         disk_target = _resolve_disk_target(manifest_path, rel_path, self.project_root, enforce_root=True)
-        disk_sha = _compute_file_sha256(disk_target) if disk_target is not None else ""
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
         exp_ns = min(_SQLITE_INT64_MAX, cur_ns + eff_ttl_ns)
         wt_id = self.worktree_id
@@ -3291,6 +3379,7 @@ class SqliteLocalBackend:
                     for r in exp_rows
                 ]
                 conn.execute("DELETE FROM file_leases WHERE expires_ns <= ?", (cur_ns,))
+            disk_sha = _compute_file_sha256(disk_target) if disk_target is not None else ""
             row = conn.execute(
                 "SELECT * FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",
                 (wt_id, rel_path),
@@ -3704,14 +3793,26 @@ class SqliteLocalBackend:
         owner_cid: str,
         *,
         new_sha256: str = "",
+        fencing_token: Optional[int] = None,
+        worktree_id: Optional[str] = None,
         now_ns: Optional[int] = None,
     ) -> Dict[str, Any]:
         rel_path = _normalize_canonical_rel_path(manifest_path, self.project_root)
         clean_cid = str(owner_cid or "").strip()
         if not clean_cid:
             return {"ok": False, "action": "invalid_owner_cid", "reason": "INVALID_OWNER_CID"}
+        tok_ok, req_tok = _parse_fencing_token(fencing_token)
+        eff_wt = str(worktree_id or "").strip()
+        wt_id = eff_wt if eff_wt else self.worktree_id
+        if not tok_ok:
+            return {
+                "ok": False,
+                "action": "invalid_fencing_token",
+                "reason": "INVALID_FENCING_TOKEN",
+                "canonical_rel_path": rel_path,
+                "worktree_id": wt_id,
+            }
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
-        wt_id = self.worktree_id
 
         rel_man_meta: Dict[str, Any] = {"fencing_token": 0, "evicted_leases": []}
 
@@ -3758,6 +3859,16 @@ class SqliteLocalBackend:
                     "worktree_id": wt_id,
                     "holder_cid": str(row["owner_cid"]),
                     "fencing_token": tok_r,
+                }
+            if fencing_token is not None and req_tok > 0 and tok_r != req_tok:
+                return {
+                    "ok": False,
+                    "action": "fencing_mismatch",
+                    "reason": "FENCING_TOKEN_MISMATCH",
+                    "canonical_rel_path": rel_path,
+                    "worktree_id": wt_id,
+                    "expected_fencing_token": tok_r,
+                    "provided_fencing_token": req_tok,
                 }
             conn.execute(
                 "DELETE FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",

@@ -1,0 +1,501 @@
+"""Standalone consumer, UX, CLI, health, worktree, UI, and multi-process regressions."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import multiprocessing
+import os
+import random
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+PKG_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = PKG_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 1 << 27) if sys.platform == "win32" else 0
+
+
+def _rmtree_force(path: Path) -> None:
+    if not path.exists():
+        return
+
+    def _onerror(func, p, _exc_info) -> None:
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_onerror)
+
+
+def _make_isolated_dir(prefix: str) -> Path:
+    repo_root = PKG_ROOT.parents[1] if len(PKG_ROOT.parents) >= 2 else PKG_ROOT
+    shm_root = repo_root / "scratch" / "shm"
+    if shm_root.is_dir():
+        d = Path(tempfile.mkdtemp(prefix=f"cm_unit_test_{prefix}_", dir=str(shm_root)))
+        return d
+    return Path(tempfile.mkdtemp(prefix=f"cm_test_{prefix}_"))
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    kw = {"cwd": str(cwd), "capture_output": True, "text": True, "check": False}
+    if _CREATE_NO_WINDOW:
+        kw["creationflags"] = _CREATE_NO_WINDOW
+    return subprocess.run(["git", *args], **kw)
+
+
+def _init_git_repo(repo: Path) -> Path:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "ci@localhost")
+    _git(repo, "config", "user.name", "Test User")
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (repo / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def _mp_merge_worker(repo_str: str, db_str: str, branch: str, cid: str, out_q) -> None:
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from conv_mesh.config import ConvMeshConfig
+    from conv_mesh.sqlite_backend import SqliteLocalBackend
+    from conv_mesh.worktree_queue import enqueue_and_merge
+
+    repo = Path(repo_str)
+    cfg = ConvMeshConfig(node_id="mp", base_branch="main")
+    backend = SqliteLocalBackend(db_path=Path(db_str), project_root=repo, config=cfg)
+    res = enqueue_and_merge(
+        branch,
+        base_branch="main",
+        owner_cid=cid,
+        project_root=repo,
+        backend=backend,
+        config=cfg,
+        run_referee=False,
+        timeout_sec=30.0,
+    )
+    out_q.put((branch, bool(res.ok), str(res.status), str(res.detail)))
+
+
+class TestNonMathConsumerRemediations(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_root = _make_isolated_dir("nonmath")
+        self.addCleanup(_rmtree_force, self.tmp_root)
+
+    def test_01_mcp_to_hook_cid_alignment_and_shared_mcp_isolation(self) -> None:
+        from conv_mesh.hooks.pretool import evaluate_payload
+        from conv_mesh.hooks.wire_adapter import SESSION_ENV_VARS, extract_conversation_id
+        from conv_mesh.mcp.server import McpSession, _handle_claim_manifest, _resolve_cid
+
+        for k in ("CLAUDE_SESSION_ID", "CURSOR_COMPOSER_ID", "GEMINI_CLI_SESSION_ID", "CODEX_SESSION_ID"):
+            self.assertIn(k, SESSION_ENV_VARS)
+
+        repo = _init_git_repo(self.tmp_root / "repo_q01")
+        db_path = repo / ".git" / "conv-mesh" / "mesh.db"
+        clean_env = {k: "" for k in SESSION_ENV_VARS}
+        clean_env["CLAUDE_SESSION_ID"] = "sess-claude-777"
+        with mock.patch.dict(os.environ, clean_env, clear=False):
+            sess = McpSession()
+            sess.declared_roots = [repo]
+            sess.active_workspace = repo
+            mcp_cid = _resolve_cid({}, "owner_cid", "cid", session=sess)
+            hook_cid = extract_conversation_id({"session_id": "sess-claude-777", "tool_name": "Edit"})
+            self.assertEqual(mcp_cid, "sess-claude-777")
+            self.assertEqual(hook_cid, "sess-claude-777")
+
+            claim_res, claim_err = _handle_claim_manifest(
+                sess,
+                {"manifest_path": "Cargo.lock", "project_root": str(repo), "db_path": str(db_path)},
+            )
+            self.assertFalse(claim_err, claim_res)
+            self.assertEqual(claim_res["owner_cid"], "sess-claude-777")
+
+            same_tab = evaluate_payload(
+                {
+                    "session_id": "sess-claude-777",
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": str(repo / "Cargo.lock")},
+                },
+                project_root=repo,
+                db_path=db_path,
+            )
+            self.assertEqual(same_tab.get("decision"), "allow")
+
+            other_tab = evaluate_payload(
+                {
+                    "session_id": "sess-claude-999",
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": str(repo / "Cargo.lock")},
+                },
+                project_root=repo,
+                db_path=db_path,
+            )
+            self.assertEqual(other_tab.get("decision"), "deny")
+
+        blank_env = {k: "" for k in SESSION_ENV_VARS}
+        blank_env["CONV_MESH_LEGACY_PPID_CID"] = "0"
+        with mock.patch.dict(os.environ, blank_env, clear=False):
+            s1, s2 = McpSession(), McpSession()
+            s1.declared_roots = [repo]
+            s1.active_workspace = repo
+            c1 = _resolve_cid({}, "owner_cid", session=s1)
+            c2 = _resolve_cid({}, "owner_cid", session=s2)
+            self.assertTrue(c1.startswith("mcp_"))
+            self.assertNotEqual(c1, c2)
+            res_fb, _ = _handle_claim_manifest(
+                s1,
+                {"manifest_path": "Cargo.lock", "project_root": str(repo), "db_path": str(repo / ".git" / "conv-mesh" / "q01_fb.db")},
+            )
+            self.assertTrue(bool(res_fb.get("identity_hint")))
+
+    def test_02_tier_b_health_provider_in_default_and_posttool(self) -> None:
+        from conv_mesh.config import CommandRule, ConvMeshConfig
+        from conv_mesh.health import AutoGpuHealthProvider, create_default_health_provider
+        from conv_mesh.hooks.posttool import handle_post_tool_use
+        from conv_mesh.sqlite_backend import SqliteLocalBackend
+
+        repo = _init_git_repo(self.tmp_root / "repo_q02")
+        db_path = self.tmp_root / "q02.db"
+        cfg_auto = ConvMeshConfig(
+            node_id="gpu0",
+            trusted=True,
+            health_provider="conv_mesh.health:AutoGpuHealthProvider",
+            health_gated_slots=frozenset({"gpu_train"}),
+            command_rules=(CommandRule(slot="gpu_train", command_names=("train_gpu",), ttl_sec=120.0),),
+        )
+        with mock.patch.dict(os.environ, {"CONV_MESH_GPU_PROBE": ""}, clear=False):
+            hp = create_default_health_provider(config=cfg_auto)
+            self.assertIsInstance(hp, AutoGpuHealthProvider)
+
+        # Verify handle_post_tool_use resolves Tier-B trusted health_provider and transitions leaking slot to TAINTED_RECOVERY
+        backend = SqliteLocalBackend(db_path=db_path, project_root=repo, config=cfg_auto)
+        with (
+            mock.patch.dict(os.environ, {"CONV_MESH_GPU_PROBE": ""}, clear=False),
+            mock.patch("conv_mesh.health.sample_generic_gpu_vram_mb", return_value={"backend": "mock", "used_mb": 1000.0, "total_mb": 16384.0}),
+        ):
+            dec = backend.try_claim_slot("gpu0:gpu_train", "cid-gpu-1", mode="EXCLUSIVE", pid=0, intent_summary="[hook] train_gpu", ttl_sec=60.0)
+            self.assertTrue(dec.allowed)
+
+        with (
+            mock.patch.dict(os.environ, {"CONV_MESH_GPU_PROBE": ""}, clear=False),
+            mock.patch("conv_mesh.health.sample_generic_gpu_vram_mb", return_value={"backend": "mock", "used_mb": 3400.0, "total_mb": 16384.0}),
+        ):
+            handle_post_tool_use(
+                {
+                    "conversationId": "cid-gpu-1",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "train_gpu --epochs 1"}},
+                },
+                project_root=repo,
+                db_path=db_path,
+                config=cfg_auto,
+            )
+        st = backend.get_slot_status("gpu0:gpu_train")
+        self.assertEqual(st["slot"]["health_state"], "TAINTED_RECOVERY")
+
+    def test_03_nested_lockfiles_darwin_fold_cargo_add_shell_occ_and_fuzz(self) -> None:
+        from conv_mesh.config import load_config
+        from conv_mesh.hooks.cli import INIT_PRESETS
+        from conv_mesh.hooks.pretool import evaluate_payload
+        from conv_mesh.hooks.shell_parser import infer_command_manifests, match_command_rules
+        from conv_mesh.paths import DEFAULT_MANIFEST_NAMES, _is_hard_exclusive_manifest
+
+        self.assertTrue(_is_hard_exclusive_manifest("packages/web/package-lock.json", DEFAULT_MANIFEST_NAMES))
+        self.assertTrue(_is_hard_exclusive_manifest("crates/core/Cargo.lock", DEFAULT_MANIFEST_NAMES))
+        self.assertTrue(_is_hard_exclusive_manifest("packages/app/custom.lock", frozenset({"packages/*/custom.lock"})))
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertTrue(_is_hard_exclusive_manifest("cargo.lock", DEFAULT_MANIFEST_NAMES))
+            self.assertTrue(_is_hard_exclusive_manifest("crates/a/cargo.lock", DEFAULT_MANIFEST_NAMES))
+
+        repo = _init_git_repo(self.tmp_root / "repo_q03")
+        (repo / ".conv_mesh.toml").write_text(INIT_PRESETS["rust-cargo"], encoding="utf-8")
+        cfg_rust = load_config(repo, data_dir=self.tmp_root / "data_q03")
+        matched = match_command_rules("cargo add serde", cfg_rust.command_rules)
+        self.assertTrue(len(matched) >= 1)
+        self.assertEqual(infer_command_manifests("cargo add serde", matched, repo), ["Cargo.lock"])
+
+        # Shell-vs-file manifest interlocking: Tab A edits Cargo.lock -> Tab B running `cargo add serde` is DENIED
+        db_path = self.tmp_root / "q03.db"
+        res_a = evaluate_payload(
+            {"conversationId": "tab-a", "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "Cargo.lock")}}},
+            project_root=repo,
+            db_path=db_path,
+            config=cfg_rust,
+        )
+        self.assertEqual(res_a.get("decision"), "allow")
+        res_b = evaluate_payload(
+            {"conversationId": "tab-b", "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo add serde"}}},
+            project_root=repo,
+            db_path=db_path,
+            config=cfg_rust,
+        )
+        self.assertEqual(res_b.get("decision"), "deny")
+
+        # Deterministic 200-input shell_parser grammar fuzz sweep (zero exceptions, jailed paths)
+        rng = random.Random(20261208)
+        frags = [
+            "cargo", "add", "serde", "npm", "install", "&&", "||", ";", "|",
+            "'quoted text'", '"escaped \\"quote\\""', "$(echo hi)", "<<EOF\ncargo add foo\nEOF",
+            "--manifest-path=../outside/Cargo.toml", "-C", "sub", "python", "-m", "pytest", "`ls`",
+        ]
+        for _ in range(200):
+            cmd = " ".join(rng.choices(frags, k=rng.randint(1, 10)))
+            _ = match_command_rules(cmd, cfg_rust.command_rules)
+            mans = infer_command_manifests(cmd, (), repo)
+            for m in mans:
+                self.assertFalse(m.startswith(".."))
+                self.assertFalse(Path(m).is_absolute())
+
+        # WSL lifecycle vs info flag parity: wsl --shutdown must trigger EXCLUSIVE_DRAIN, wsl -d Ubuntu -- cargo test hits cargo
+        from conv_mesh.config import CommandRule
+        wsl_rules = (
+            CommandRule(slot="vm_host", command_names=("wsl",), arg_globs=("*--shutdown*", "*--terminate*", "*-t*"), mode="EXCLUSIVE_DRAIN"),
+            CommandRule(slot="build_cargo", command_names=("cargo",), mode="EXCLUSIVE"),
+        )
+        m_shutdown = match_command_rules("wsl --shutdown", wsl_rules)
+        self.assertEqual([r.slot for r in m_shutdown], ["vm_host"])
+        m_list = match_command_rules("wsl --list --verbose", wsl_rules)
+        self.assertEqual(m_list, [])
+        m_nested = match_command_rules("wsl -d Ubuntu -- cargo test", wsl_rules)
+        self.assertEqual([r.slot for r in m_nested], ["build_cargo"])
+
+    def test_04_onboarding_hooks_cli_init_audit_and_ancestor_git(self) -> None:
+        from conv_mesh.hooks.cli import main as cli_main
+        from conv_mesh.paths import resolve_git_common_dir
+        from conv_mesh.workspace_audit import audit_workspace, detect_repo_stacks
+
+        for fname in ("hooks.win.json", "hooks.unix.json"):
+            doc = json.loads((PKG_ROOT / "plugin_bundle" / fname).read_text(encoding="utf-8"))
+            for section in ("conv-mesh-pretool", "conv-mesh-posttool"):
+                for entries in doc[section].values():
+                    for item in entries:
+                        matcher = str(item.get("matcher", ""))
+                        self.assertEqual(matcher, "")
+                        re.compile(matcher)
+
+        repo = _init_git_repo(self.tmp_root / "repo_q10")
+        sub = repo / "packages" / "frontend"
+        sub.mkdir(parents=True)
+        (sub / "package.json").write_text('{"name":"web"}\n', encoding="utf-8")
+        (sub / "package-lock.json").write_text('{"lockfileVersion":3}\n', encoding="utf-8")
+        (repo / ".vscode").mkdir()
+
+        # Ancestor .git walk from monorepo subdirectory
+        gi = resolve_git_common_dir(sub)
+        self.assertTrue(gi.is_git_repo)
+        self.assertEqual(gi.validation_error, "")
+        self.assertEqual(gi.repo_root.resolve(), repo.resolve())
+
+        # Subdir stack detection
+        self.assertIn("node", detect_repo_stacks(repo))
+
+        # Unprotected repo must NOT get 15/15 PASS on lockfile_occ_coverage
+        rep_unprot = audit_workspace(repo, data_dir=self.tmp_root / "d_q10", gpu_probe_tool_override="")
+        c3 = [c for c in rep_unprot["checks"] if c["id"] == "lockfile_occ_coverage"][0]
+        self.assertLessEqual(c3["score"], 5)
+        self.assertEqual(c3["status"], "warn")
+
+        # Init with --resolve-paths + --with-skills on MCP-only VS Code repo converges cleanly (Check 5 & 8 PASS)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["init", str(repo), "--preset", "multi-agent", "--ide", "vscode", "--with-skills", "--resolve-paths", "--no-hw-sync"])
+        self.assertEqual(rc, 0)
+        vscode_mcp = json.loads((repo / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
+        cmd_val = str(vscode_mcp["servers"]["conv-mesh"]["command"])
+        self.assertTrue(Path(cmd_val).is_absolute() or cmd_val == sys.executable)
+
+        rep_vscode = audit_workspace(repo, data_dir=self.tmp_root / "d_q10", gpu_probe_tool_override="")
+        c5 = [c for c in rep_vscode["checks"] if c["id"] == "hook_startup_profile"][0]
+        c8 = [c for c in rep_vscode["checks"] if c["id"] == "ide_and_skill_readiness"][0]
+        self.assertEqual(c5["score"], 10)
+        self.assertEqual(c8["score"], 10)
+        self.assertGreaterEqual(rep_vscode["score"], 90)
+
+        # Claude shared settings.json CI mode
+        repo_cl = _init_git_repo(self.tmp_root / "repo_claude")
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cli_main(["init", str(repo_cl), "--ide", "claude-code", "--claude-shared", "--no-hw-sync"])
+        self.assertEqual(rc2, 0)
+        self.assertTrue((repo_cl / ".claude" / "settings.json").is_file())
+
+    def test_05_gpu_missing_baseline_recovery_drm_macos_and_win_wsl_warning(self) -> None:
+        from conv_mesh.health import (
+            AutoGpuHealthProvider,
+            detect_shared_physical_host_warning,
+            get_local_node_id,
+            sample_generic_gpu_vram_mb,
+        )
+
+        # Release (consume=True) stays strictly guarded on missing baseline; clear_taint (consume=False) recovers at <=256 MB
+        hp_idle = AutoGpuHealthProvider(vram_sampler=lambda: {"used_mb": 0.0, "total_mb": 16384.0}, ram_sampler=lambda: 16384.0)
+        rel_res = hp_idle.evaluate_slot_release_health("n0:gpu_train", baseline_vram_mb=None, consume=True)
+        self.assertFalse(rel_res.clean)
+        self.assertEqual(rel_res.state, "TAINTED_RECOVERY")
+        self.assertIn("GPU_VRAM_BASELINE_MISSING", rel_res.reason)
+
+        clr_res = hp_idle.evaluate_slot_release_health("n0:gpu_train", baseline_vram_mb=None, consume=False)
+        self.assertTrue(clr_res.clean)
+        self.assertEqual(clr_res.state, "CLEAN_FREE")
+        self.assertEqual(clr_res.reason, "CLEAN_IDLE_RECOVERY_NO_BASELINE")
+
+        hp_hot = AutoGpuHealthProvider(vram_sampler=lambda: {"used_mb": 4096.0, "total_mb": 16384.0}, ram_sampler=lambda: 16384.0)
+        clr_hot = hp_hot.evaluate_slot_release_health("n0:gpu_train", baseline_vram_mb=None, consume=False)
+        self.assertFalse(clr_hot.clean)
+        self.assertEqual(clr_hot.state, "TAINTED_RECOVERY")
+
+        # macOS unified memory graceful non-tainting sample
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch("shutil.which", return_value=None):
+            mac_snap = sample_generic_gpu_vram_mb("auto")
+            self.assertIsNotNone(mac_snap)
+            self.assertTrue(mac_snap.get("unified_memory"))
+            self.assertEqual(mac_snap.get("used_mb"), 0.0)
+
+        # Physical host node ID override & Win/WSL warning
+        with mock.patch.dict(os.environ, {"CONV_MESH_PHYSICAL_HOST_NODE_ID": "shared-gpu-box"}, clear=False):
+            self.assertEqual(get_local_node_id(), "shared-gpu-box")
+        with mock.patch.dict(os.environ, {"CONV_MESH_PHYSICAL_HOST_NODE_ID": ""}, clear=False):
+            self.assertTrue(bool(detect_shared_physical_host_warning("wsl-devbox")))
+
+    def test_06_ui_worktree_release_operator_cli_and_worktree_bootstrap(self) -> None:
+        from conv_mesh.config import ConvMeshConfig
+        from conv_mesh.hooks.cli import main as cli_main
+        from conv_mesh.mcp.server import APP_HTML_PATH, McpSession, _handle_app_action
+        from conv_mesh.sqlite_backend import SqliteLocalBackend
+        from conv_mesh.worktree_queue import cleanup_worktree, create_worktree
+
+        html = APP_HTML_PATH.read_text(encoding="utf-8")
+        self.assertIn("data-worktree-id", html)
+        self.assertIn("supportsAuxPaneOpenFile", html)
+
+        repo = _init_git_repo(self.tmp_root / "repo_q12")
+        (repo / ".env").write_text("API_PORT=3000\n", encoding="utf-8")
+        (repo / ".worktreeinclude").write_text(".env\n../escape.txt\n", encoding="utf-8")
+        (repo / ".conv_mesh.toml").write_text(
+            'schema_version = 1\n[worktree]\nbase_branch = "main"\ncopy_files = [".env"]\nport_offset_base = 200\nport_offset_stride = 20\n',
+            encoding="utf-8",
+        )
+        wt_root = self.tmp_root / "wts_q12"
+        wt = create_worktree("r1", "feat/bootstrap-test", project_root=repo, worktree_root=wt_root)
+        wt_p = Path(wt.worktree_path)
+        self.assertTrue((wt_p / ".env").is_file())
+        self.assertEqual((wt_p / ".env").read_text(encoding="utf-8"), "API_PORT=3000\n")
+        self.assertGreater(wt.port_offset, 0)
+
+        # Linked worktree manifest lease released cleanly from main-checkout MCP UI via worktree_id
+        db_path = repo / ".git" / "conv-mesh" / "mesh.db"
+        cfg = ConvMeshConfig(node_id="n0")
+        b_wt = SqliteLocalBackend(db_path=db_path, project_root=wt_p, config=cfg)
+        self.assertNotEqual(b_wt.worktree_id, "main")
+        dec = b_wt.claim_manifest("Cargo.lock", "cid-wt", intent_summary="linked edit", ttl_sec=60.0)
+        self.assertTrue(dec.allowed)
+
+        sess = McpSession()
+        sess.declared_roots = [repo]
+        sess.active_workspace = repo
+        act_res, act_err = _handle_app_action(
+            sess,
+            {
+                "action": "release_manifest",
+                "project_root": str(repo),
+                "db_path": str(db_path),
+                "params": {
+                    "manifest_path": "Cargo.lock",
+                    "owner_cid": "cid-wt",
+                    "worktree_id": b_wt.worktree_id,
+                    "fencing_token": dec.fencing_token,
+                },
+            },
+        )
+        self.assertFalse(act_err, act_res)
+        self.assertEqual(act_res["action_result"]["lease_result"]["action"], "released")
+        self.assertEqual(act_res["snapshot"]["manifests"], [])
+
+        # Compact operator CLI subcommands
+        for subcmd in (
+            ["status", str(repo), "--db-path", str(db_path), "--json"],
+            ["slots", str(repo), "--db-path", str(db_path), "--json"],
+            ["worktree", "list", str(repo), "--json"],
+            ["mailbox", "poll", str(repo), "--db-path", str(db_path), "--cid", "cid-op", "--json"],
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(subcmd)
+            self.assertEqual(rc, 0, subcmd)
+            parsed = json.loads(buf.getvalue())
+            self.assertTrue(parsed.get("ok", True), parsed)
+
+        cleanup_worktree(wt_p, branch_name="feat/bootstrap-test", delete_branch=True, project_root=repo)
+
+    def test_07_multiprocessing_merge_queue_checksums_and_quick_bench(self) -> None:
+        from conv_mesh.worktree_queue import cleanup_worktree, create_worktree
+
+        repo = _init_git_repo(self.tmp_root / "repo_mp")
+        wt_root = self.tmp_root / "wts_mp"
+        db_path = self.tmp_root / "mp_merge.db"
+        branches = ["feat/mp-a", "feat/mp-b"]
+        wts = []
+        for idx, br in enumerate(branches):
+            spec = create_worktree(f"mp{idx}", br, project_root=repo, worktree_root=wt_root)
+            wp = Path(spec.worktree_path)
+            (wp / f"mod_{idx}.py").write_text(f"X = {idx}\n", encoding="utf-8")
+            _git(wp, "add", f"mod_{idx}.py")
+            _git(wp, "commit", "-m", f"add mod_{idx}")
+            wts.append((wp, br))
+
+        ctx = multiprocessing.get_context("spawn")
+        q = ctx.Queue()
+        procs = [
+            ctx.Process(target=_mp_merge_worker, args=(str(repo), str(db_path), br, f"mp-cid-{i}", q))
+            for i, br in enumerate(branches)
+        ]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=45)
+            self.assertEqual(p.exitcode, 0)
+        results = [q.get(timeout=5) for _ in branches]
+        for br, ok, status, detail in results:
+            self.assertTrue(ok, (br, status, detail))
+            self.assertEqual(status, "MERGED")
+        for wp, br in wts:
+            cleanup_worktree(wp, branch_name=br, delete_branch=True, project_root=repo)
+
+        # Verify build_plugin_zips.py --write-checksums --verify
+        zip_out = self.tmp_root / "zips"
+        proc_zip = subprocess.run(
+            [sys.executable, str(PKG_ROOT / "scripts" / "build_plugin_zips.py"), "--out-dir", str(zip_out), "--write-checksums", "--verify", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=_CREATE_NO_WINDOW if _CREATE_NO_WINDOW else 0,
+        )
+        self.assertEqual(proc_zip.returncode, 0, proc_zip.stderr)
+        zip_rep = json.loads(proc_zip.stdout)
+        self.assertTrue(zip_rep["ok"])
+        sums_p = zip_out / "SHA256SUMS.txt"
+        self.assertTrue(sums_p.is_file())
+        for ln in sums_p.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                exp_sha, fname = ln.split("  ", 1)
+                self.assertEqual(hashlib.sha256((zip_out / fname).read_bytes()).hexdigest(), exp_sha)
+
+
+if __name__ == "__main__":
+    unittest.main()

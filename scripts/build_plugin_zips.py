@@ -103,6 +103,17 @@ def write_deterministic_zip(out_zip: Path, file_map: Mapping[str, bytes], *, uni
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
 
+def write_sha256sums(out_dir: Path, files: Sequence[Path]) -> Path:
+    """Write deterministic sorted SHA256SUMS.txt for release artifacts."""
+    lines: List[str] = []
+    for fp in sorted((Path(f) for f in files), key=lambda p: p.name):
+        digest = hashlib.sha256(fp.read_bytes()).hexdigest()
+        lines.append(f"{digest}  {fp.name}")
+    checksum_path = out_dir / "SHA256SUMS.txt"
+    checksum_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return checksum_path
+
+
 def verify_profile_a_zip(zip_path: Path, *, expect_unix_exec: bool) -> List[str]:
     errors: List[str] = []
     if not zip_path.is_file():
@@ -143,7 +154,13 @@ def verify_profile_a_zip(zip_path: Path, *, expect_unix_exec: bool) -> List[str]
     return errors
 
 
-def build_plugin_zips(repo_root: Path, out_dir: Path, *, verify: bool = True) -> Dict[str, Any]:
+def build_plugin_zips(
+    repo_root: Path,
+    out_dir: Path,
+    *,
+    verify: bool = True,
+    write_checksums: bool = False,
+) -> Dict[str, Any]:
     win_zip = out_dir / "conv-mesh-plugin-win.zip"
     unix_zip = out_dir / "conv-mesh-plugin-unix.zip"
     win_sha, win_bytes = write_deterministic_zip(win_zip, collect_profile_a_map(repo_root, "win"), unix_exec_bits=False)
@@ -152,12 +169,28 @@ def build_plugin_zips(repo_root: Path, out_dir: Path, *, verify: bool = True) ->
     if verify:
         errors.extend(verify_profile_a_zip(win_zip, expect_unix_exec=False))
         errors.extend(verify_profile_a_zip(unix_zip, expect_unix_exec=True))
-    return {
+    checksums_path = ""
+    if write_checksums:
+        cs_p = write_sha256sums(out_dir, [win_zip, unix_zip])
+        checksums_path = str(cs_p)
+        if verify:
+            expected = {win_zip.name: win_sha, unix_zip.name: unix_sha}
+            parsed: Dict[str, str] = {}
+            for line in cs_p.read_text(encoding="utf-8").splitlines():
+                parts = line.split("  ", 1)
+                if len(parts) == 2:
+                    parsed[parts[1]] = parts[0]
+            if parsed != expected:
+                errors.append(f"CHECKSUM_MISMATCH:{cs_p}")
+    out: Dict[str, Any] = {
         "ok": len(errors) == 0,
         "win_zip": {"path": str(win_zip), "sha256": win_sha, "bytes": win_bytes},
         "unix_zip": {"path": str(unix_zip), "sha256": unix_sha, "bytes": unix_bytes},
         "errors": errors,
     }
+    if checksums_path:
+        out["checksums_path"] = checksums_path
+    return out
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -165,12 +198,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]), help="Repository root.")
     parser.add_argument("--out-dir", default="dist", help="Output directory for plugin ZIPs.")
     parser.add_argument("--verify", action="store_true", help="Verify built ZIP contents and metadata.")
+    parser.add_argument("--write-checksums", action="store_true", help="Write deterministic SHA256SUMS.txt.")
     parser.add_argument("--json", action="store_true", help="Print JSON summary.")
     ns = parser.parse_args(list(argv) if argv is not None else None)
 
     repo_root = Path(ns.repo_root).resolve()
     out_dir = Path(ns.out_dir).resolve()
-    res = build_plugin_zips(repo_root, out_dir, verify=bool(ns.verify))
+    res = build_plugin_zips(
+        repo_root,
+        out_dir,
+        verify=bool(ns.verify),
+        write_checksums=bool(ns.write_checksums),
+    )
     if ns.json:
         print(json.dumps(res, indent=2, ensure_ascii=True, allow_nan=False))
     else:

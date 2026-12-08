@@ -84,7 +84,28 @@ jobs:
           /tmp/cm_pypi_smoke/bin/python -c "from pathlib import Path; import conv_mesh.mcp.server as s; assert s.APP_HTML_PATH.is_file(); assert len(list((Path(s.__file__).resolve().parents[1] / 'community' / 'skills').glob('*/SKILL.md'))) == 6"
 
       - name: Build and verify Profile A plugin ZIPs
-        run: python scripts/build_plugin_zips.py --out-dir dist_plugins --verify --json
+        run: python scripts/build_plugin_zips.py --out-dir dist_plugins --write-checksums --verify --json
+
+      - name: Generate unified SHA256SUMS.txt across release assets
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          files = sorted(
+              list(Path("dist").glob("*.whl"))
+              + list(Path("dist").glob("*.tar.gz"))
+              + [
+                  Path("dist_plugins/conv-mesh-plugin-win.zip"),
+                  Path("dist_plugins/conv-mesh-plugin-unix.zip"),
+              ],
+              key=lambda p: p.name,
+          )
+          lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in files]
+          Path("dist_plugins/SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+          print("\n".join(lines))
+          PY
 
       - name: Run quick benchmark smoke check
         run: python benchmarks/run_benchmarks.py --quick --markdown
@@ -118,3 +139,27 @@ jobs:
 
       - name: Publish to PyPI via Trusted Publishing (OIDC)
         uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e # v1.13.0
+
+  attach-release-assets:
+    needs: [build-and-verify]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Profile A plugin bundles and checksums
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: profile-a-plugin-bundles
+          path: dist_plugins/
+
+      - name: Upload Profile A ZIPs and SHA256SUMS.txt to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            dist_plugins/conv-mesh-plugin-win.zip \
+            dist_plugins/conv-mesh-plugin-unix.zip \
+            dist_plugins/SHA256SUMS.txt \
+            --clobber

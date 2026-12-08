@@ -56,6 +56,9 @@ _MCP_CONFIG_CANDIDATES: Tuple[str, ...] = (
 )
 
 _GPU_PROBE_DISABLED_VALUES = frozenset({"off", "0", "false", "none", "no"})
+_SKIP_AUDIT_DIRS = frozenset({".git", "node_modules", "target", ".venv", "dist", "build", "__pycache__"})
+_HOOK_CAPABLE_IDES = frozenset({"antigravity", "claude-code", "gemini-cli", "cursor"})
+_MCP_ONLY_IDES = frozenset({"vscode", "codex", "goose"})
 _ML_GPU_TOKENS = (
     "torch",
     "pytorch",
@@ -87,18 +90,49 @@ _ML_GPU_MANIFEST_FILES: Tuple[str, ...] = (
 )
 
 
+_MONOREPO_CONTAINER_DIRS = frozenset({"packages", "crates", "apps", "services", "libs"})
+
+
+def _iter_bounded_scan_dirs(root: Path) -> List[Path]:
+    dirs = [root]
+    try:
+        children = sorted(root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return dirs
+    for child in children:
+        if child.is_symlink() or not child.is_dir():
+            continue
+        name = child.name
+        if name in _SKIP_AUDIT_DIRS or name.lower().startswith("venv"):
+            continue
+        dirs.append(child)
+        if name.lower() in _MONOREPO_CONTAINER_DIRS:
+            try:
+                grand = sorted(child.iterdir(), key=lambda p: p.name.lower())[:32]
+            except OSError:
+                grand = []
+            for g in grand:
+                if g.is_symlink() or not g.is_dir():
+                    continue
+                if g.name in _SKIP_AUDIT_DIRS or g.name.lower().startswith("venv"):
+                    continue
+                dirs.append(g)
+    return dirs
+
+
 def _repo_has_ml_gpu_manifest(repo_root: Path) -> bool:
     root = Path(repo_root).expanduser().resolve()
-    for rel in _ML_GPU_MANIFEST_FILES:
-        fp = root / rel
-        if not fp.is_file():
-            continue
-        try:
-            txt = fp.read_text(encoding="utf-8", errors="ignore").lower()
-        except OSError:
-            continue
-        if any(tok in txt for tok in _ML_GPU_TOKENS):
-            return True
+    for scan_dir in _iter_bounded_scan_dirs(root):
+        for rel in _ML_GPU_MANIFEST_FILES:
+            fp = scan_dir / rel
+            if not fp.is_file():
+                continue
+            try:
+                txt = fp.read_text(encoding="utf-8", errors="ignore").lower()
+            except OSError:
+                continue
+            if any(tok in txt for tok in _ML_GPU_TOKENS):
+                return True
     return False
 
 
@@ -110,19 +144,20 @@ def _is_gpu_probe_enabled_env() -> Optional[bool]:
 
 
 def detect_repo_stacks(repo_root: Path, *, has_gpu_cli: Optional[bool] = None) -> List[str]:
-    """Auto-detect programming and infrastructure stacks present in repo_root."""
+    """Auto-detect programming and infrastructure stacks across root and 1-level subdirs."""
     root = Path(repo_root).expanduser().resolve()
+    scan_dirs = _iter_bounded_scan_dirs(root)
     stacks: List[str] = []
 
-    if any((root / f).is_file() for f in ("Cargo.toml", "Cargo.lock")):
+    if any((d / f).is_file() for d in scan_dirs for f in ("Cargo.toml", "Cargo.lock")):
         stacks.append("rust")
-    if any((root / f).is_file() for f in ("pyproject.toml", "setup.py", "requirements.txt", "uv.lock", "poetry.lock")):
+    if any((d / f).is_file() for d in scan_dirs for f in ("pyproject.toml", "setup.py", "requirements.txt", "uv.lock", "poetry.lock")):
         stacks.append("python")
-    if any((root / f).is_file() for f in ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock")):
+    if any((d / f).is_file() for d in scan_dirs for f in ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock")):
         stacks.append("node")
-    if any((root / f).is_file() for f in ("go.mod", "go.sum")):
+    if any((d / f).is_file() for d in scan_dirs for f in ("go.mod", "go.sum")):
         stacks.append("go")
-    if any((root / f).is_file() for f in ("Dockerfile", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")):
+    if any((d / f).is_file() for d in scan_dirs for f in ("Dockerfile", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")):
         stacks.append("docker")
 
     gpu_flag = has_gpu_cli
@@ -187,6 +222,23 @@ def _inspect_hook_configs(root: Path) -> Tuple[bool, bool, List[str]]:
     return found_any, found_fast, sources
 
 
+def _inspect_mcp_configs(root: Path) -> Tuple[bool, List[str]]:
+    found = False
+    sources: List[str] = []
+    for rel in _MCP_CONFIG_CANDIDATES:
+        fp = root / rel
+        if not fp.is_file():
+            continue
+        try:
+            raw = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if any(tok in raw for tok in ("conv-mesh", "conv_mesh", "conv-mesh-mcp", "run_server.py")):
+            found = True
+            sources.append(rel)
+    return found, sources
+
+
 def _inspect_installed_skills_and_rules(root: Path) -> Tuple[bool, List[str]]:
     found: List[str] = []
     for rel in (
@@ -216,29 +268,32 @@ def audit_workspace(
 ) -> Dict[str, Any]:
     """Run all 8 read-only workspace readiness checks and return a 0-100 report."""
     from conv_mesh.config import load_config
+    from conv_mesh.health import detect_gpu_probe_tool
     from conv_mesh.hooks.ide_installers import detect_present_ides
-    from conv_mesh.paths import resolve_db_path, resolve_git_common_dir
+    from conv_mesh.paths import _is_hard_exclusive_manifest, resolve_db_path, resolve_git_common_dir
     from conv_mesh.worktree_queue import check_git_version
 
     root = Path(project_root).expanduser().resolve()
-    git_info = resolve_git_common_dir(root)
+    git_info = resolve_git_common_dir(repo_root=root) if False else resolve_git_common_dir(root)
     git_ok, git_ver, git_msg = check_git_version(root)
 
     repo_has_ml_gpu = _repo_has_ml_gpu_manifest(root)
-    gpu_tool = ""
     if gpu_probe_tool_override is not None:
         gpu_tool = str(gpu_probe_tool_override).strip()
-    elif repo_has_ml_gpu:
-        for cand in ("nvidia-smi", "amd-smi", "rocm-smi"):
-            if shutil.which(cand):
-                gpu_tool = cand
-                break
+    else:
+        gpu_tool = detect_gpu_probe_tool(include_os_native=True)
 
     cfg = load_config(root, data_dir=data_dir)
     db_path = resolve_db_path(root, config=cfg, ensure_exclude=False)
     detected_ides = detect_present_ides(root)
-    detected_stacks = detect_repo_stacks(root, has_gpu_cli=bool(gpu_tool))
+    detected_stacks = detect_repo_stacks(
+        root,
+        has_gpu_cli=(bool(gpu_tool) if gpu_probe_tool_override is not None else repo_has_ml_gpu),
+    )
     rec_preset = recommend_preset(detected_stacks)
+    has_hook, has_fast_hook, hook_sources = _inspect_hook_configs(root)
+    has_mcp, mcp_sources = _inspect_mcp_configs(root)
+    has_enforcement_wiring = has_hook or has_mcp
 
     checks: List[Dict[str, Any]] = []
     recommendations: List[str] = []
@@ -292,15 +347,31 @@ def audit_workspace(
     )
 
     # 3. Lockfile & manifest OCC coverage (15 pts)
-    eff_mans = {m.lower() for m in cfg.effective_manifests}
-    present_locks = [lf for lf in _COMMON_LOCKFILES if (root / lf).is_file()]
-    present_extra = [ex for ex in _EXTRA_SCHEMA_CANDIDATES if (root / ex).is_file()]
-    uncovered = [p for p in (present_locks + present_extra) if p.lower() not in eff_mans]
-    if not uncovered:
+    scan_dirs = _iter_bounded_scan_dirs(root)
+    present_manifests: List[str] = []
+    seen_manifests = set()
+    for scan_dir in scan_dirs:
+        for cand in _COMMON_LOCKFILES + _EXTRA_SCHEMA_CANDIDATES:
+            fp = scan_dir / cand
+            if fp.is_file():
+                rel = fp.relative_to(root).as_posix()
+                if rel not in seen_manifests:
+                    seen_manifests.add(rel)
+                    present_manifests.append(rel)
+    uncovered = [p for p in present_manifests if not _is_hard_exclusive_manifest(p, cfg.effective_manifests)]
+    if not has_enforcement_wiring:
+        c3_pts, c3_status = 5, "warn"
+        if uncovered:
+            c3_detail = f"No active hook or MCP wiring protects manifests; uncovered: {', '.join(uncovered)}."
+            recommendations.append(f"Add {uncovered} under `[manifests] extra_paths` in `.conv_mesh.toml`.")
+        else:
+            c3_detail = "Lockfile OCC policy exists, but zero active IDE hooks or MCP configs are wired."
+        recommendations.append("Wire IDE hooks or MCP via `conv-mesh-hook init . --ide auto --with-skills` to enforce OCC locks.")
+    elif not uncovered:
         c3_pts, c3_status = 15, "pass"
         c3_detail = (
-            f"All {len(present_locks) + len(present_extra)} detected lockfile/schema manifest(s) covered by SHA-256 OCC."
-            if (present_locks or present_extra)
+            f"All {len(present_manifests)} detected lockfile/schema manifest(s) covered by SHA-256 OCC."
+            if present_manifests
             else "Default lockfile OCC protection active (10 standard lockfile names)."
         )
     else:
@@ -360,13 +431,16 @@ def audit_workspace(
     )
 
     # 5. Hook startup profile (10 pts)
-    has_hook, has_fast_hook, hook_sources = _inspect_hook_configs(root)
+    mcp_only_ides = bool(detected_ides) and all(ide in _MCP_ONLY_IDES for ide in detected_ides)
     if has_fast_hook:
         c5_pts, c5_status = 10, "pass"
         c5_detail = f"Fast -S -O / direct hook invocation configured in {', '.join(hook_sources)}."
     elif has_hook:
         c5_pts, c5_status = 7, "pass"
         c5_detail = f"conv-mesh hooks configured in {', '.join(hook_sources)} (Profile B CLI entrypoint)."
+    elif mcp_only_ides and has_mcp:
+        c5_pts, c5_status = 10, "pass"
+        c5_detail = f"Lifecycle hooks N/A for MCP-only IDE(s) ({', '.join(detected_ides)}); cooperative MCP wired in {', '.join(mcp_sources)}."
     else:
         c5_pts, c5_status = 0, "warn"
         c5_detail = "No workspace IDE lifecycle hooks wired for conv-mesh yet."
@@ -451,13 +525,15 @@ def audit_workspace(
 
     # 8. IDE & universal skill readiness (10 pts)
     has_skills, skill_sources = _inspect_installed_skills_and_rules(root)
-    if has_skills and (has_hook or not detected_ides):
+    mcp_only_wired = mcp_only_ides and has_mcp
+    ide_wired = has_hook or mcp_only_wired or not detected_ides
+    if has_skills and ide_wired:
         c8_pts, c8_status = 10, "pass"
         c8_detail = f"Universal conv-mesh skills/rules installed ({', '.join(skill_sources[:3])})."
-    elif has_skills or has_hook:
+    elif has_skills or has_hook or mcp_only_wired:
         c8_pts, c8_status = 5, "warn"
         c8_detail = (
-            f"Partial IDE setup (hooks={has_hook}, skills={has_skills}, detected_ides={detected_ides or ['none']})."
+            f"Partial IDE setup (hooks={has_hook}, mcp={has_mcp}, skills={has_skills}, detected_ides={detected_ides or ['none']})."
         )
         recommendations.append("Run `conv-mesh-hook init . --ide auto --with-skills` to install both hooks and universal skills.")
     else:

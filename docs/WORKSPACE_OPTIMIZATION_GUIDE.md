@@ -23,9 +23,14 @@ hooks, MCP servers, and user instruction text):
 
 ```sh
 conv-mesh-hook init . --preset multi-agent --ide auto --with-skills --dry-run
-conv-mesh-hook init . --preset multi-agent --ide auto --with-skills
+conv-mesh-hook init . --preset multi-agent --ide auto --with-skills --resolve-paths
 conv-mesh-hook doctor .
 ```
+
+Pass `--resolve-paths` for desktop GUI IDEs lacking shell `PATH`, and add
+`--claude-shared` to write committed `.claude/settings.json` for CI. Repos using
+only MCP-only IDEs (`vscode`, `codex`, `goose`) pass audit hook checks once
+their MCP server config and skills are wired.
 
 Available stack presets (`--preset`): `default`, `python-gpu`, `rust-cargo`,
 `node-monorepo`, `docker-compose`, `go-service`, `polyglot-ml`, `multi-agent`.
@@ -46,10 +51,13 @@ Available stack presets (`--preset`): `default`, `python-gpu`, `rust-cargo`,
 ### B. Isolate Multi-File Parallel Work in Linked Git Worktrees
 - Keep single-file reads and quick fixes on `main`.
 - For concurrent features or refactors, spin up linked worktrees with
-  `mesh_worktree(action="create")` and merge sequentially via
-  `mesh_worktree(action="enqueue_merge")`, which serializes
-  `git merge-tree --write-tree` (`Git >= 2.38`) and runs trusted verification
-  checks before advancing the base branch.
+  `mesh_worktree(action="create")` (or `conv-mesh-hook worktree create . --branch ...`)
+  and merge sequentially via `mesh_worktree(action="enqueue_merge")`, which
+  serializes `git merge-tree --write-tree` (`Git >= 2.38`) and runs trusted
+  verification checks before advancing the base branch.
+- Configure `[worktree]` `.env` and `port_offset` bootstrap in `.conv_mesh.toml`
+  so each parallel worktree gets isolated dev server ports and environment
+  templates without colliding on localhost sockets.
 
 ### C. Guard Lockfiles and Generated Schemas With SHA-256 OCC
 - Ten standard dependency lockfiles (`Cargo.lock`, `package-lock.json`,

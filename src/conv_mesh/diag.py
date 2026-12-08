@@ -36,6 +36,56 @@ VALID_REDACT_MODES: Tuple[str, ...] = ("strict", "paths-only", "none")
 _TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _WIN_DRIVE_RE = re.compile(r"[A-Za-z]:(?:\\\\|\\|/)")
 _POSIX_HOME_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/")
+_UNC_PATH_RE = re.compile(r"\\\\[A-Za-z0-9_.-]+\\[^\\\s]+")
+_SAFE_EXC_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+_ALLOWED_EXC_MODULE_PREFIXES: Tuple[str, ...] = (
+    "builtins.",
+    "sqlite3.",
+    "conv_mesh.",
+    "json.",
+    "subprocess.",
+    "os.",
+    "io.",
+    "pathlib.",
+    "re.",
+    "tomllib.",
+)
+_ALLOWED_BARE_EXC_NAMES = frozenset(
+    {
+        "ValueError",
+        "TypeError",
+        "RuntimeError",
+        "OSError",
+        "TimeoutError",
+        "KeyError",
+        "IndexError",
+        "PermissionError",
+        "FileNotFoundError",
+        "Exception",
+    }
+)
+_SOURCE_SNIPPET_KEYS = frozenset(
+    {
+        "source",
+        "source_code",
+        "source_text",
+        "source_snippet",
+        "code_snippet",
+        "snippet",
+        "raw_source",
+        "raw_snippet",
+        "file_content",
+        "content",
+        "contents",
+        "diff",
+        "patch",
+        "code",
+        "old_string",
+        "new_string",
+        "targetcontent",
+        "replacementcontent",
+    }
+)
 
 _DIAG_SCHEMA_STATEMENTS: Tuple[str, ...] = (
     """
@@ -436,7 +486,128 @@ def build_ast_topology_trace(
     }
 
 
-def sanitize_exception_frames(exc: BaseException, *, error_category: str = "INTERNAL_ERROR") -> Dict[str, Any]:
+def _sanitize_exc_type(raw_exc_type: str, *, strict: bool = True) -> str:
+    clean = str(raw_exc_type or "").strip()[:80]
+    if not clean:
+        return "Exception"
+    if not strict:
+        return clean
+    if not _SAFE_EXC_TYPE_RE.match(clean):
+        return "ExternalException"
+    if clean in _ALLOWED_BARE_EXC_NAMES:
+        return clean
+    if any(clean.startswith(pref) for pref in _ALLOWED_EXC_MODULE_PREFIXES):
+        if all(part.isidentifier() for part in clean.split(".")):
+            return clean
+    return "ExternalException"
+
+
+def _positionalize_ast_topology(
+    raw_spans_in: Sequence[Any],
+    edit_res_in: Mapping[str, Any],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    spans_list = [sp for sp in list(raw_spans_in or ())[:64] if isinstance(sp, Mapping)]
+    total_spans = len(spans_list)
+    span_outline: List[Dict[str, Any]] = []
+    span_meta: List[Tuple[int, str, str, int, int]] = []
+    for raw_sp in spans_list:
+        idx = len(span_outline) + 1
+        sid = f"sym_{idx:02d}"
+        start_ln = int(raw_sp.get("start_line") or 0)
+        end_ln = int(raw_sp.get("end_line") or 0)
+        raw_sym = str(raw_sp.get("raw_sym") or "").strip()
+        prev_sid = str(raw_sp.get("sym_id") or "").strip()
+        raw_parent = str(raw_sp.get("raw_parent") or raw_sp.get("parent_id") or "").strip()
+
+        pid = ""
+        raw_parent_idx = raw_sp.get("parent_index")
+        if raw_parent_idx is not None:
+            try:
+                p_idx = int(raw_parent_idx)
+            except (TypeError, ValueError):
+                p_idx = 0
+            if 1 <= p_idx <= total_spans and p_idx != idx:
+                pid = f"sym_{p_idx:02d}"
+        if not pid and raw_parent:
+            for prev_idx, p_raw_sym, p_prev_sid, p_start, p_end in reversed(span_meta):
+                if p_start <= start_ln and p_end >= end_ln:
+                    if (p_raw_sym and p_raw_sym == raw_parent) or (p_prev_sid and p_prev_sid == raw_parent):
+                        pid = f"sym_{prev_idx:02d}"
+                        break
+
+        span_outline.append(
+            {
+                "sym_id": sid,
+                "parent_id": pid,
+                "node_kind": str(raw_sp.get("node_kind") or "Unknown")[:32],
+                "start_line": start_ln,
+                "end_line": end_ln,
+                "nesting_depth": int(raw_sp.get("nesting_depth") or 0),
+                "extractor_rule": str(raw_sp.get("extractor_rule") or "unknown")[:24],
+            }
+        )
+        span_meta.append((idx, raw_sym, prev_sid, start_ln, end_ln))
+
+    er = edit_res_in if isinstance(edit_res_in, Mapping) else {}
+    raw_ranges = list(er.get("edit_line_ranges") or ())[:16]
+    norm_ranges: List[Tuple[int, int]] = []
+    for rng in raw_ranges:
+        if isinstance(rng, (list, tuple)) and len(rng) >= 2:
+            try:
+                norm_ranges.append((int(rng[0]), int(rng[1])))
+            except (TypeError, ValueError):
+                pass
+
+    def _overlaps_edit(st: int, en: int) -> bool:
+        return any(r_s <= en and r_e >= st for r_s, r_e in norm_ranges)
+
+    def _map_sym_pos(sym_name: str, *, prefer_edit_range: bool) -> str:
+        clean = str(sym_name or "").strip()
+        if not clean:
+            return "sym_00"
+        matches: List[Tuple[int, int, int]] = []
+        for idx, p_raw_sym, p_prev_sid, p_start, p_end in span_meta:
+            if (p_raw_sym and p_raw_sym == clean) or (p_prev_sid and p_prev_sid == clean):
+                matches.append((idx, p_start, p_end))
+        if not matches:
+            return "sym_00"
+        if prefer_edit_range and norm_ranges:
+            for idx, p_start, p_end in matches:
+                if _overlaps_edit(p_start, p_end):
+                    return f"sym_{idx:02d}"
+        return f"sym_{matches[0][0]:02d}"
+
+    def _pick_syms(raw_key: str, id_key: str) -> List[Any]:
+        raw_val = er.get(raw_key)
+        if isinstance(raw_val, (list, tuple)):
+            return list(raw_val)[:12]
+        id_val = er.get(id_key)
+        if isinstance(id_val, (list, tuple)):
+            return list(id_val)[:12]
+        return []
+
+    own_in = _pick_syms("raw_own_syms", "own_sym_ids")
+    peer_in = _pick_syms("raw_peer_syms", "peer_sym_ids")
+    overlap_in = _pick_syms("raw_overlap_syms", "overlap_ids")
+    overlap_set = {str(s).strip() for s in overlap_in if str(s).strip()}
+
+    edit_res_out: Dict[str, Any] = {
+        "edit_line_ranges": raw_ranges,
+        "snippet_match_method": str(er.get("snippet_match_method") or "unresolved")[:32],
+        "own_sym_ids": [_map_sym_pos(str(s), prefer_edit_range=True) for s in own_in],
+        "peer_sym_ids": [_map_sym_pos(str(s), prefer_edit_range=(str(s).strip() in overlap_set)) for s in peer_in],
+        "overlap_ids": [_map_sym_pos(str(s), prefer_edit_range=True) for s in overlap_in],
+        "advisory_outcome": str(er.get("advisory_outcome") or "EMPTY_FALLBACK")[:24],
+    }
+    return span_outline, edit_res_out
+
+
+def sanitize_exception_frames(
+    exc: BaseException,
+    *,
+    error_category: str = "INTERNAL_ERROR",
+    strict: bool = True,
+) -> Dict[str, Any]:
     """Extract only conv_mesh package frames (module, func, line) with zero raw paths or secrets."""
     trace_frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ is not None else []
     frames_out: List[Dict[str, Any]] = []
@@ -453,8 +624,9 @@ def sanitize_exception_frames(exc: BaseException, *, error_category: str = "INTE
                 "line": int(fr.lineno or 0),
             }
         )
+    raw_exc_type = f"{type(exc).__module__}.{type(exc).__name__}"[:80]
     return {
-        "exc_type": f"{type(exc).__module__}.{type(exc).__name__}"[:80],
+        "exc_type": _sanitize_exc_type(raw_exc_type, strict=strict),
         "error_category": str(error_category or "INTERNAL_ERROR")[:48],
         "frames": frames_out[:12],
     }
@@ -474,8 +646,27 @@ def record_diag_event(
     cap = REPRO_RING_MAX if eff_full else DEFAULT_RING_MAX
     ts = int(now_ns if now_ns is not None else time.time_ns())
     clean_kind = str(event_kind or "protocol_event").strip()[:32]
+    payload_obj: Dict[str, Any] = dict(payload)
+    if (
+        clean_kind == "ast_topology"
+        and os.environ.get("CONV_MESH_DIAG_STORE_RAW", "0").strip().lower() not in _TRUE_ENV_VALUES
+    ):
+        has_raw_spans = "raw_spans" in payload_obj
+        spans_src = payload_obj.get("raw_spans") if has_raw_spans else payload_obj.get("span_outline")
+        er_in = payload_obj.get("edit_resolution") if isinstance(payload_obj.get("edit_resolution"), Mapping) else {}
+        scrubbed_spans, scrubbed_er = _positionalize_ast_topology(
+            spans_src if isinstance(spans_src, (list, tuple)) else (),
+            er_in,
+        )
+        if has_raw_spans or "span_outline" not in payload_obj:
+            payload_obj["raw_spans"] = scrubbed_spans
+            payload_obj.pop("span_outline", None)
+        else:
+            payload_obj["span_outline"] = scrubbed_spans
+        if "edit_resolution" in payload_obj or er_in:
+            payload_obj["edit_resolution"] = scrubbed_er
     try:
-        blob = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        blob = json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     except Exception:
         return False
     if len(blob.encode("utf-8")) > 16384:
@@ -585,6 +776,28 @@ _SCHEMA_ENUM_EXEMPTIONS: Tuple[Tuple[Tuple[str, ...], frozenset[str]], ...] = (
     ),
     (("environment", "config_profile", "slots_policy"), frozenset({"open", "declared"})),
     (("environment", "config_profile", "metrics_profile"), frozenset({"off", "minimal", "finops", "hardware", "full"})),
+    (("environment", "hardware", "os_family"), frozenset({"windows", "darwin", "linux", "wsl"})),
+    (("environment", "hardware", "arch"), frozenset({"amd64", "AMD64", "x86_64", "arm64", "ARM64", "aarch64", "unknown"})),
+    (("environment", "hardware", "gpu_vendor"), frozenset({"amd", "nvidia", "intel", "apple", "unknown", "none"})),
+    (("environment", "hardware", "gpu_probe_tool"), frozenset({"nvidia-smi", "amd-smi", "rocm-smi", "windows-pdh", "none"})),
+    (
+        ("environment", "hardware", "gpu_detection_source"),
+        frozenset(
+            {
+                "nvidia-smi",
+                "amd-smi",
+                "rocm-smi",
+                "winreg_display_class",
+                "linux_sysfs_drm",
+                "macos_system_profiler",
+                "sysfs_drm",
+                "sysctl",
+                "ioreg",
+                "wmi",
+                "none",
+            }
+        ),
+    ),
     (
         ("wire_skeletons", "*", "detected_host_schema"),
         frozenset({"antigravity", "claude_code", "claude-code", "gemini_cli", "gemini-cli", "cursor", "codex", "goose", "vscode", "generic"}),
@@ -719,6 +932,26 @@ def _collect_host_sensitive_tokens() -> List[Tuple[str, str]]:
     return tokens
 
 
+def _measure_source_bytes_copied(node: Any) -> int:
+    total = 0
+    for path, val in _collect_json_leaf_strings(node):
+        if not path or not val:
+            continue
+        if path[0] == "privacy_audit":
+            continue
+        if (
+            len(path) >= 4
+            and path[0] == "wire_skeletons"
+            and path[2] == "key_type_tree"
+            and val in _TYPE_SKELETON_LEAF_VALUES
+        ):
+            continue
+        key_name = path[-2] if (path[-1] == "*" and len(path) >= 2) else path[-1]
+        if key_name.lower() in _SOURCE_SNIPPET_KEYS:
+            total += len(val.encode("utf-8"))
+    return total
+
+
 def run_privacy_self_audit(
     payload_bytes: bytes,
     *,
@@ -735,21 +968,24 @@ def run_privacy_self_audit(
     if len(payload_bytes) > MAX_BUNDLE_BYTES:
         violations.append(f"BUNDLE_TOO_LARGE:{len(payload_bytes)}>{MAX_BUNDLE_BYTES}")
 
+    parsed_doc: Any = None
+    json_ok = False
+    try:
+        parsed_doc = json.loads(text)
+        json_ok = True
+    except Exception:
+        json_ok = False
+
+    measured_source_bytes = _measure_source_bytes_copied(parsed_doc) if json_ok else 0
+    eff_source_bytes = max(int(source_bytes_copied), measured_source_bytes)
+
     if redact_mode == "strict":
-        if source_bytes_copied > 0:
-            violations.append(f"SOURCE_BYTES_NONZERO:{source_bytes_copied}")
+        if eff_source_bytes > 0:
+            violations.append(f"SOURCE_BYTES_NONZERO:{eff_source_bytes}")
         if raw_paths_included > 0:
             violations.append(f"RAW_PATHS_NONZERO:{raw_paths_included}")
         if raw_identifiers_included > 0:
             violations.append(f"RAW_IDENTIFIERS_NONZERO:{raw_identifiers_included}")
-
-        parsed_doc: Any = None
-        json_ok = False
-        try:
-            parsed_doc = json.loads(text)
-            json_ok = True
-        except Exception:
-            json_ok = False
 
         if json_ok:
             leaf_entries = _collect_json_leaf_strings(parsed_doc)
@@ -763,6 +999,8 @@ def run_privacy_self_audit(
             violations.append("WINDOWS_DRIVE_PATH_DETECTED")
         if any(_POSIX_HOME_RE.search(v) for v in scan_values):
             violations.append("POSIX_HOME_PATH_DETECTED")
+        if any(_UNC_PATH_RE.search(v) for v in scan_values):
+            violations.append("UNC_PATH_DETECTED")
 
         for label, tok in _collect_host_sensitive_tokens():
             if label in ("home_dir", "home_dir_posix"):
@@ -776,7 +1014,7 @@ def run_privacy_self_audit(
                 violations.append(f"HOST_TOKEN_DETECTED:{label}")
 
     return {
-        "source_bytes_copied": int(source_bytes_copied),
+        "source_bytes_copied": int(eff_source_bytes),
         "raw_paths_included": int(raw_paths_included),
         "raw_identifiers_included": int(raw_identifiers_included),
         "usernames_or_hostnames_included": int(user_or_host_hits),
@@ -890,24 +1128,38 @@ def build_support_bundle(
             )
         elif kind == "ast_topology":
             fid = anon.map_file(str(obj.get("raw_file") or obj.get("file_id") or ""))
-            span_outline: List[Dict[str, Any]] = []
-            for sp in obj.get("raw_spans") or obj.get("span_outline") or ():
-                if not isinstance(sp, Mapping):
-                    continue
-                sid = anon.map_sym(str(sp.get("raw_sym") or sp.get("sym_id") or ""))
-                pid = anon.map_sym(str(sp.get("raw_parent") or sp.get("parent_id") or ""))
-                span_outline.append(
-                    {
-                        "sym_id": sid,
-                        "parent_id": pid,
-                        "node_kind": str(sp.get("node_kind") or "Unknown")[:32],
-                        "start_line": int(sp.get("start_line") or 0),
-                        "end_line": int(sp.get("end_line") or 0),
-                        "nesting_depth": int(sp.get("nesting_depth") or 0),
-                        "extractor_rule": str(sp.get("extractor_rule") or "unknown")[:24],
-                    }
-                )
             er = obj.get("edit_resolution") if isinstance(obj.get("edit_resolution"), Mapping) else {}
+            if mode == "strict":
+                span_outline, edit_res_out = _positionalize_ast_topology(
+                    obj.get("raw_spans") or obj.get("span_outline") or (),
+                    er,
+                )
+            else:
+                span_outline = []
+                for sp in obj.get("raw_spans") or obj.get("span_outline") or ():
+                    if not isinstance(sp, Mapping):
+                        continue
+                    sid = anon.map_sym(str(sp.get("raw_sym") or sp.get("sym_id") or ""))
+                    pid = anon.map_sym(str(sp.get("raw_parent") or sp.get("parent_id") or ""))
+                    span_outline.append(
+                        {
+                            "sym_id": sid,
+                            "parent_id": pid,
+                            "node_kind": str(sp.get("node_kind") or "Unknown")[:32],
+                            "start_line": int(sp.get("start_line") or 0),
+                            "end_line": int(sp.get("end_line") or 0),
+                            "nesting_depth": int(sp.get("nesting_depth") or 0),
+                            "extractor_rule": str(sp.get("extractor_rule") or "unknown")[:24],
+                        }
+                    )
+                edit_res_out = {
+                    "edit_line_ranges": list(er.get("edit_line_ranges") or ())[:16],
+                    "snippet_match_method": str(er.get("snippet_match_method") or "unresolved")[:32],
+                    "own_sym_ids": [anon.map_sym(str(s)) for s in (er.get("raw_own_syms") or er.get("own_sym_ids") or ())[:12]],
+                    "peer_sym_ids": [anon.map_sym(str(s)) for s in (er.get("raw_peer_syms") or er.get("peer_sym_ids") or ())[:12]],
+                    "overlap_ids": [anon.map_sym(str(s)) for s in (er.get("raw_overlap_syms") or er.get("overlap_ids") or ())[:12]],
+                    "advisory_outcome": str(er.get("advisory_outcome") or "EMPTY_FALLBACK")[:24],
+                }
             ast_traces.append(
                 {
                     "file_id": fid or "file_00",
@@ -917,20 +1169,14 @@ def build_support_bundle(
                     "line_ending_style": str(obj.get("line_ending_style") or "lf")[:16],
                     "file_loc_bucket": str(obj.get("file_loc_bucket") or "1-50")[:16],
                     "span_outline": span_outline[:64],
-                    "edit_resolution": {
-                        "edit_line_ranges": list(er.get("edit_line_ranges") or ())[:16],
-                        "snippet_match_method": str(er.get("snippet_match_method") or "unresolved")[:32],
-                        "own_sym_ids": [anon.map_sym(str(s)) for s in (er.get("raw_own_syms") or er.get("own_sym_ids") or ())[:12]],
-                        "peer_sym_ids": [anon.map_sym(str(s)) for s in (er.get("raw_peer_syms") or er.get("peer_sym_ids") or ())[:12]],
-                        "overlap_ids": [anon.map_sym(str(s)) for s in (er.get("raw_overlap_syms") or er.get("overlap_ids") or ())[:12]],
-                        "advisory_outcome": str(er.get("advisory_outcome") or "EMPTY_FALLBACK")[:24],
-                    },
+                    "edit_resolution": edit_res_out,
                 }
             )
         elif kind == "internal_exception":
+            raw_exc = str(obj.get("exc_type") or "Exception")[:80]
             internal_exceptions.append(
                 {
-                    "exc_type": str(obj.get("exc_type") or "Exception")[:80],
+                    "exc_type": _sanitize_exc_type(raw_exc, strict=(mode == "strict")),
                     "error_category": str(obj.get("error_category") or "INTERNAL_ERROR")[:48],
                     "frames": list(obj.get("frames") or ())[:12],
                 }
@@ -939,7 +1185,7 @@ def build_support_bundle(
             seq += 1
             res_raw = str(obj.get("resource_id") or obj.get("resource_key") or "")
             res_kind = str(obj.get("resource_kind") or "file")
-            res_mapped = anon.map_file(res_raw) if res_kind in ("file", "manifest") else anon.map_slot(res_raw)
+            res_mapped = anon.map_file(res_raw) if res_kind in ("file", "manifest", "advisory_file") else anon.map_slot(res_raw)
             ev_out: Dict[str, Any] = {
                 "seq": seq,
                 "rel_ms": round(max(0.0, (rec_ns - base_ns) / 1e6), 3),
@@ -957,7 +1203,7 @@ def build_support_bundle(
             parent_raw = str(obj.get("parent_resource_id") or "").strip()
             if parent_raw:
                 ev_out["parent_resource_id"] = (
-                    anon.map_file(parent_raw) if res_kind in ("file", "manifest") else anon.map_slot(parent_raw)
+                    anon.map_file(parent_raw) if res_kind in ("file", "manifest", "advisory_file") else anon.map_slot(parent_raw)
                 )
             if "batch_count" in obj and obj.get("batch_count") is not None:
                 try:
@@ -971,6 +1217,13 @@ def build_support_bundle(
     git_ver_str = f"{git_ver[0]}.{git_ver[1]}.x" if git_ver and len(git_ver) >= 2 else "unknown"
     sq_parts = sqlite3.sqlite_version.split(".")
     sq_ver_str = f"{sq_parts[0]}.{sq_parts[1]}.x" if len(sq_parts) >= 2 else sqlite3.sqlite_version
+    hw_summary: Dict[str, Any] = {}
+    try:
+        from conv_mesh.health import detect_host_hardware_profile
+
+        hw_summary = detect_host_hardware_profile(config=cfg, use_cache=True).to_redacted_summary(mode)
+    except Exception:
+        hw_summary = {}
 
     bundle: Dict[str, Any] = {
         "schema": DIAG_SCHEMA_VERSION,
@@ -985,6 +1238,7 @@ def build_support_bundle(
             "sqlite_version": sq_ver_str,
             "os_family": os_family,
             "detected_ides": list(detected_ides),
+            "hardware": hw_summary,
             "config_profile": {
                 "slots_policy": str(cfg.slot_policy),
                 "metrics_profile": str(getattr(cfg, "metrics_profile", "minimal")),
@@ -1033,8 +1287,9 @@ def build_support_bundle(
     )
 
     # Two-pass privacy self-audit so bundle_bytes reflects exact final byte count
+    measured_source_bytes = _measure_source_bytes_copied(bundle)
     bundle["privacy_audit"] = {
-        "source_bytes_copied": 0,
+        "source_bytes_copied": measured_source_bytes,
         "raw_paths_included": anon.raw_paths_included,
         "raw_identifiers_included": anon.raw_identifiers_included,
         "usernames_or_hostnames_included": 0,
@@ -1046,7 +1301,7 @@ def build_support_bundle(
     audit = run_privacy_self_audit(
         first_bytes,
         redact_mode=mode,
-        source_bytes_copied=0,
+        source_bytes_copied=measured_source_bytes,
         raw_paths_included=anon.raw_paths_included,
         raw_identifiers_included=anon.raw_identifiers_included,
     )

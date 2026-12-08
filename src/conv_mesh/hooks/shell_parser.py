@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
+from pathlib import Path
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -14,6 +15,7 @@ _ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 _GENERIC_WRAPPERS = frozenset({"env", "sudo", "nohup", "time", "nice", "command", "exec", "wsl", "timeout"})
 _WSL_VALUE_FLAGS = frozenset({"-d", "--distribution", "-u", "--user", "--cd", "--shell-type"})
+_WSL_LIFECYCLE_FLAGS = frozenset({"--shutdown", "-t", "--terminate"})
 _WSL_INFO_FLAGS = frozenset(
     {
         "-l",
@@ -21,9 +23,6 @@ _WSL_INFO_FLAGS = frozenset(
         "-v",
         "--verbose",
         "--status",
-        "--shutdown",
-        "-t",
-        "--terminate",
         "--unregister",
         "--export",
         "--import",
@@ -760,12 +759,24 @@ def _eval_segment_tokens(
                 if idx < n and not tokens[idx][1] and tokens[idx][0] == "--":
                     idx += 1
             elif stem == "wsl":
+                wsl_arg_start = idx
                 while idx < n and not tokens[idx][1] and tokens[idx][0].startswith("-"):
                     flag = tokens[idx][0]
                     if flag == "--":
                         idx += 1
                         break
                     flow = flag.lower()
+                    if flow in _WSL_LIFECYCLE_FLAGS:
+                        out.append(
+                            {
+                                "command_name": "wsl",
+                                "script_stem": "",
+                                "args": [tt for tt, _tq in tokens[wsl_arg_start:]],
+                                "env_vars": env_vars,
+                                "raw_segment": raw_seg,
+                            }
+                        )
+                        return
                     if flow in _WSL_INFO_FLAGS:
                         return
                     if flow in _WSL_VALUE_FLAGS and idx + 1 < n:
@@ -1095,3 +1106,233 @@ def match_command_rules(command_line: str, rules: Sequence[Any]) -> List[Any]:
 
 def detect_matched_rules(command_line: str, rules: Sequence[Any]) -> List[Any]:
     return match_command_rules(command_line, rules)
+
+
+_PM_MUTATING_SUBCMDS: Dict[str, Tuple[frozenset[str], Tuple[str, ...]]] = {
+    "cargo": (frozenset({"add", "remove", "update"}), ("Cargo.lock",)),
+    "npm": (frozenset({"install", "i", "add", "remove", "update", "ci"}), ("package-lock.json",)),
+    "pnpm": (frozenset({"install", "i", "add", "remove", "update", "ci"}), ("pnpm-lock.yaml",)),
+    "yarn": (frozenset({"install", "add", "remove", "update", "ci"}), ("yarn.lock",)),
+    "bun": (frozenset({"install", "i", "add", "remove", "update", "ci"}), ("bun.lockb", "bun.lock")),
+    "uv": (frozenset({"add", "remove", "lock", "sync"}), ("uv.lock",)),
+    "poetry": (frozenset({"add", "remove", "lock", "update"}), ("poetry.lock",)),
+    "bundle": (frozenset({"install", "update"}), ("Gemfile.lock",)),
+    "composer": (frozenset({"require", "remove", "update"}), ("composer.lock",)),
+}
+_PM_QUICK_TOKENS: Tuple[str, ...] = tuple(_PM_MUTATING_SUBCMDS.keys()) + ("go",)
+_PM_DIR_FLAGS = frozenset({"--prefix", "--cwd", "--directory", "--project", "--working-dir"})
+_PM_MANIFEST_FLAGS = frozenset({"--manifest-path"})
+_PM_OTHER_VALUE_FLAGS = frozenset({"-p", "--package", "--config", "--filter", "-f", "--file", "--profile", "--target", "--color"})
+_CD_CMDS = frozenset({"cd", "set-location", "sl", "push-location", "pushd"})
+
+
+def _safe_rel_under_root(raw_rel: str, root_res: Path, *, must_exist: bool) -> Optional[str]:
+    clean = str(raw_rel or "").strip().replace("\\", "/")
+    if not clean or any(ord(ch) < 0x20 for ch in clean):
+        return None
+    while clean.startswith("./"):
+        clean = clean[2:]
+    cand = Path(clean)
+    if cand.is_absolute() or ".." in cand.parts:
+        return None
+    target = root_res / cand
+    try:
+        cur = root_res
+        for part in cand.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        resolved = target.resolve()
+        if not resolved.is_relative_to(root_res):
+            return None
+        if must_exist and not resolved.is_file():
+            return None
+        rel = resolved.relative_to(root_res).as_posix()
+        return rel if rel and rel != "." else None
+    except OSError:
+        return None
+
+
+def _safe_dir_under_root(raw_path: str, root_res: Path, *, is_manifest_file: bool = False) -> Optional[Path]:
+    clean = str(raw_path or "").strip().replace("\\", "/")
+    if not clean or any(ord(ch) < 0x20 for ch in clean):
+        return None
+    p = Path(clean)
+    if ".." in p.parts:
+        return None
+    try:
+        if p.is_absolute():
+            cand = p.resolve()
+            if not cand.is_relative_to(root_res):
+                return None
+        else:
+            cur = root_res
+            for part in p.parts:
+                if part in ("", "."):
+                    continue
+                cur = cur / part
+                if cur.is_symlink():
+                    return None
+            cand = cur.resolve()
+            if not cand.is_relative_to(root_res):
+                return None
+        if is_manifest_file and not cand.is_dir():
+            cand = cand.parent
+        return cand if cand.is_dir() and cand.is_relative_to(root_res) else None
+    except OSError:
+        return None
+
+
+def _extract_pm_positionals_and_dirs(cmd_name: str, args: Sequence[str]) -> Tuple[List[str], List[Tuple[str, bool]]]:
+    positionals: List[str] = []
+    dir_specs: List[Tuple[str, bool]] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = str(args[i])
+        low = tok.lower()
+        if tok == "--":
+            break
+        if cmd_name == "cargo" and not positionals and tok.startswith("+") and len(tok) > 1:
+            i += 1
+            continue
+        if "=" in tok and tok.startswith("-"):
+            flag, val = tok.split("=", 1)
+            flow = flag.lower()
+            if flow in _PM_MANIFEST_FLAGS:
+                dir_specs.append((val, True))
+            elif flag == "-C" or flow in _PM_DIR_FLAGS or (cmd_name == "composer" and flow == "-d"):
+                dir_specs.append((val, False))
+            i += 1
+            continue
+        if low in _PM_MANIFEST_FLAGS and i + 1 < n:
+            dir_specs.append((str(args[i + 1]), True))
+            i += 2
+            continue
+        if (tok == "-C" or low in _PM_DIR_FLAGS or (cmd_name == "composer" and low == "-d")) and i + 1 < n:
+            dir_specs.append((str(args[i + 1]), False))
+            i += 2
+            continue
+        if low in _PM_OTHER_VALUE_FLAGS and i + 1 < n:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        positionals.append(low)
+        i += 1
+    return positionals, dir_specs
+
+
+def infer_command_manifests(
+    command_line: str,
+    matched_rules: Sequence[Any],
+    repo_root: Path,
+) -> List[str]:
+    """Map lockfile-mutating package-manager invocations and rule manifests to existing repo-relative paths."""
+    try:
+        root_res = Path(repo_root).expanduser().resolve()
+    except OSError:
+        return []
+
+    found: set[str] = set()
+    for rule in matched_rules or ():
+        for raw_m in getattr(rule, "manifests", ()) or ():
+            rel = _safe_rel_under_root(str(raw_m), root_res, must_exist=False)
+            if rel:
+                found.add(rel)
+
+    cmd_str = str(command_line or "").strip()
+    if not cmd_str:
+        return sorted(found)
+    cmd_low = cmd_str.lower()
+    if not any(tok in cmd_low for tok in _PM_QUICK_TOKENS):
+        return sorted(found)
+
+    invocations = extract_invoked_commands(cmd_str)
+    if not invocations:
+        return sorted(found)
+
+    one_level_dirs: Optional[List[Path]] = None
+
+    def _get_one_level_dirs() -> List[Path]:
+        nonlocal one_level_dirs
+        if one_level_dirs is not None:
+            return one_level_dirs
+        dirs: List[Path] = []
+        try:
+            for entry in sorted(root_res.iterdir(), key=lambda p: p.name):
+                if len(dirs) >= 64:
+                    break
+                if entry.name.startswith(".") or entry.is_symlink():
+                    continue
+                if entry.is_dir():
+                    dirs.append(entry)
+        except OSError:
+            pass
+        one_level_dirs = dirs
+        return dirs
+
+    def _collect_lockfiles(search_dirs: Sequence[Path], lockfiles: Tuple[str, ...]) -> bool:
+        hit = False
+        for d in search_dirs:
+            for lf in lockfiles:
+                cand = d / lf
+                try:
+                    if not cand.is_symlink() and cand.is_file():
+                        rel = cand.resolve().relative_to(root_res).as_posix()
+                        if rel and rel != ".":
+                            found.add(rel)
+                            hit = True
+                except (OSError, ValueError):
+                    continue
+        return hit
+
+    cd_dir: Optional[Path] = None
+    for inv in invocations:
+        cmd_name = str(inv.get("command_name") or "").lower()
+        args = [str(a) for a in (inv.get("args") or ())]
+        if cmd_name in _CD_CMDS:
+            for a in args:
+                if a and not a.startswith("-"):
+                    cd_dir = _safe_dir_under_root(a, root_res, is_manifest_file=False)
+                    break
+            continue
+
+        lockfiles: Optional[Tuple[str, ...]] = None
+        positionals, dir_specs = _extract_pm_positionals_and_dirs(cmd_name, args)
+        if cmd_name == "go":
+            if positionals and (
+                positionals[0] == "get"
+                or (positionals[0] == "mod" and len(positionals) >= 2 and positionals[1] == "tidy")
+            ):
+                lockfiles = ("go.sum",)
+        elif cmd_name in _PM_MUTATING_SUBCMDS:
+            mut_subcmds, lf_names = _PM_MUTATING_SUBCMDS[cmd_name]
+            if positionals and positionals[0] in mut_subcmds:
+                lockfiles = lf_names
+
+        if not lockfiles:
+            continue
+
+        if dir_specs:
+            valid_dirs: List[Path] = []
+            for raw_d, is_mf in dir_specs:
+                safe_d = _safe_dir_under_root(raw_d, root_res, is_manifest_file=is_mf)
+                if safe_d is not None and safe_d not in valid_dirs:
+                    valid_dirs.append(safe_d)
+            if valid_dirs:
+                matched_explicit = _collect_lockfiles(valid_dirs, lockfiles)
+                if not matched_explicit and cmd_name == "cargo":
+                    _collect_lockfiles([root_res], lockfiles)
+            continue
+
+        if cd_dir is not None:
+            matched_cd = _collect_lockfiles([cd_dir], lockfiles)
+            if not matched_cd and cmd_name == "cargo":
+                _collect_lockfiles([root_res], lockfiles)
+            continue
+
+        _collect_lockfiles([root_res] + _get_one_level_dirs(), lockfiles)
+
+    return sorted(found)

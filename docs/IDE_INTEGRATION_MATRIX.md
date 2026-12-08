@@ -9,7 +9,7 @@ sessions on the same workstation.
 | `--ide` Target | Hook Config Path | MCP Config Path | `--with-skills` Target | Wire Schema |
 | :--- | :--- | :--- | :--- | :--- |
 | `antigravity` | `.agents/hooks.json` (named `conv-mesh` entry) | `.agents/plugins/conv-mesh/mcp_config.json` (+ `plugin.json`) | `.agents/skills/*/SKILL.md` (6 skills) | Antigravity protojson |
-| `claude-code` | `.claude/settings.local.json` | `.mcp.json` | `.claude/skills/*/SKILL.md` (6 skills) | `hookSpecificOutput` |
+| `claude-code` | `.claude/settings.local.json` (or `.claude/settings.json` with `--claude-shared`) | `.mcp.json` | `.claude/skills/*/SKILL.md` (6 skills) | `hookSpecificOutput` |
 | `gemini-cli` | `.gemini/settings.json` | `.gemini/settings.json` | `.gemini/skills/*/SKILL.md` (6 skills) | `BeforeTool` / `AfterTool` |
 | `cursor` | `.cursor/hooks.json` (`preToolUse`, `afterShellExecution`, `afterFileEdit`) | `.cursor/mcp.json` | `.cursor/rules/conv-mesh.mdc` | `preToolUse` / `permission` |
 | `codex` | N/A (MCP + rules) | `.codex/config.toml` (+ `.mcp.json`) | `.agents/skills/*/SKILL.md` (6 skills) | `codex_session_id` |
@@ -20,6 +20,18 @@ sessions on the same workstation.
 All JSON and TOML mergers preserve existing user hooks and MCP servers. Text rule
 blocks use `<!-- conv-mesh:start -->` and `<!-- conv-mesh:end -->` markers so
 re-runs update cleanly without overwriting user instructions.
+
+## Init Flags & Audit Semantics
+
+- **`--resolve-paths`**: Resolves `conv-mesh-hook` / `conv-mesh-mcp` via `PATH`
+  (falling back to `"<python>" -I -S -O -m conv_mesh...`) for desktop GUI hosts
+  that do not inherit shell `PATH`. Override individually via `--hook-entrypoint`
+  and `--mcp-entrypoint`.
+- **`--claude-shared`**: Writes committed `.claude/settings.json` instead of
+  gitignored `.claude/settings.local.json` for team/CI readiness checks.
+- **MCP-Only IDEs**: When a repository only uses MCP-only hosts (`vscode`,
+  `codex`, `goose`) with MCP wired, `conv-mesh-hook audit` marks lifecycle hook
+  checks as N/A (`10/10` cooperative MCP) rather than penalizing missing hooks.
 
 ## Universal Bundled Skills (Installed via `--with-skills`)
 

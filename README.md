@@ -41,11 +41,21 @@ Download `conv-mesh-plugin-win.zip` (Windows) or `conv-mesh-plugin-unix.zip`
 build locally from source:
 
 ```sh
-python scripts/build_plugin_zips.py --out-dir dist_plugins --verify
+python scripts/build_plugin_zips.py --out-dir dist_plugins --write-checksums --verify
 ```
 
-Each Profile A ZIP vendors `conv_mesh`, `assets/logo.svg`, `SECURITY.md`,
-`CHANGELOG.md`, `SUPPORT.md`, and OS-specific `hooks.json` / `mcp_config.json`.
+Install into an IDE workspace plugin directory (`.agents/plugins/conv-mesh/`):
+
+```sh
+unzip conv-mesh-plugin-unix.zip -d .agents/plugins/conv-mesh   # PowerShell: Expand-Archive conv-mesh-plugin-win.zip .agents/plugins/conv-mesh
+python ./.agents/plugins/conv-mesh/hooks/run_hook.py doctor .  # Quick Start fallback if `py -3` is unavailable on Windows
+```
+
+Each ZIP follows the standalone plugin schema (`plugin.json`, `hooks.json`,
+`mcp_config.json`, `rules/AGENTS.md`, `skills/*/SKILL.md`, `assets/logo.svg`,
+and vendored `vendor/conv_mesh/`). On Windows, if the Python Launcher (`py -3`)
+is not installed, replace `py -3` in `hooks.json` / `mcp_config.json` with
+`python` or pass `python ./hooks/run_hook.py` directly.
 
 ### Profile B: Standard Python Package (`pip` / `pipx` / `uv`)
 
@@ -94,7 +104,7 @@ python -m pip install --no-deps .
 
 ## Comparison With Existing Approaches
 
-| Capability | Raw Git Worktrees | Advisory Prompt Hooks | `conv-mesh` v1.1 |
+| Capability | Raw Git Worktrees | Advisory Prompt Hooks | `conv-mesh` v1.2 |
 | :--- | :--- | :--- | :--- |
 | Worktree isolation & serialized `merge-tree` queue | Manual only | None | Built-in CAS queue |
 | Lockfile SHA-256 OCC (`Cargo.lock`, `package-lock.json`, ...) | None | Soft warnings | Hard-exclusive OCC |
@@ -108,17 +118,18 @@ python -m pip install --no-deps .
 
 ## Verified 4-Axis Benchmarks
 
-Measured with `python benchmarks/run_benchmarks.py --markdown` (`n=50`
-interleaved trials, `5` warmup trials discarded) on Windows AMD64 (12 CPUs,
-Python 3.13.13, pure-stdlib SQLite WAL, isolated temporary Git repositories):
+Measured with `python benchmarks/run_benchmarks.py --markdown` (`n=200`
+interleaved hook trials with `10` warmup discarded, `10` multi-process spawn
+waves per `N=2..32`, and `3` multi-process merge waves) on Windows AMD64 (12
+CPUs, Python 3.13.13, pure-stdlib SQLite WAL, isolated temporary Git repos):
 
 | Benchmark Axis | Metric | `conv-mesh` (Measured) | Baseline / Unguarded |
 | :--- | :--- | :--- | :--- |
-| 1. Hook Cold Start | PreToolUse P50 / P95 / P99 (`-I -S -O`, `n=50`) | 48.687 ms / 53.648 ms / 55.541 ms (in-proc 1.424 ms) | 54.643 ms P50 default Python (10.9% startup reduction) |
-| 2a. Lockfile OCC (`N=2..32`) | Split-brain / lost writes | 0 across `N=2..32` (1,031.665 ms wall @ `N=32`) | 57 lost updates across unguarded waves |
-| 2b. Drain & Worktrees (`wait+merge`) | Drain violations / Parallel merges | 0 violations; 4/4 merges (1,927.452 ms avg / 3,060.979 ms total); stale PID reaped in 17.001 ms | Uncoordinated shared tree / stale lockfile |
-| 3. KV-Cache Hygiene | Prefix-preserved turns (20 turns) | 95.0% preserved (32.0 est. tokens; 1 unread-once ask) | 0.0% preserved (1,465.0 est. tokens; 97.82% reduction) |
-| 4. Fault Containment | Cascading jobs blocked on VRAM leak | 8/8 blocked (100.0%; premature clear rejected; recovered after clean check) | 0/8 blocked (0.0% containment) |
+| 1. Hook Startup | PreToolUse RO / RW OCC median (`-I -S -O`, `n=200`) | RO 58.751 ms (IQR 5.021, 95% CI [58.030, 59.411]); RW 108.934 ms; in-proc 0.705 ms | 64.706 ms default Python (9.2% RO P50 reduction) |
+| 2a. Multiprocess OCC (`N=2..32`) | Split-brain / Prewarmed vs Cold (`10` waves/N) | 0 split-brain across 1,240 attempts; @ `N=32`: prewarmed 244.220 ms (IQR 205.318) / cold 290.104 ms | 570 lost updates across spawned unguarded waves |
+| 2b. Drain & Worktrees (`wait+merge`) | Drain violations / Parallel merges (`3x4` procs) | 0 violations; 12/12 merges (1,942.204 ms avg / 3,085.341 ms median wave); stale PID reaped in 16.228 ms | Uncoordinated shared tree / stale lockfile |
+| 3. KV-Cache Hygiene | Turn-level zero-mutation (`20` turns) | 95.0% preserved (128 B / 32.0 est. tokens; 1 unread-once ask) | 0.0% preserved (3,890 B / 972.5 est. tokens executed; 96.71% reduction) |
+| 4. Fault Containment | Deterministic fault-injection containment | 8/8 blocked (100.0%; premature clear rejected; clean recovery `True`) | 0/8 blocked (0.0% executed `NeutralHealthProvider` control) |
 
 Reproduce all four axes locally (creates and cleans up isolated temp dirs):
 
@@ -139,6 +150,17 @@ conv-mesh-hook init . --preset multi-agent --ide auto --with-skills
 conv-mesh-hook doctor .
 ```
 
+### Terminal Operator CLI (6 Commands)
+
+```sh
+conv-mesh-hook status . --json                 # Active slots, taints, leases, worktrees, open mailbox
+conv-mesh-hook slots .                          # Inspect slot holders, waiters, and health state
+conv-mesh-hook clear-taint gpu_train .          # Clear TAINTED_RECOVERY after health recovers
+conv-mesh-hook release Cargo.lock . --kind manifest
+conv-mesh-hook worktree create . --branch feat/x --base main
+conv-mesh-hook mailbox poll . --cid <id>        # Also: mailbox ask / mailbox answer
+```
+
 Inspect supported presets, IDE targets, or local optimization metrics:
 
 ```sh
@@ -148,8 +170,17 @@ conv-mesh-hook init . --ide all --with-skills --dry-run
 conv-mesh-hook metrics . --format markdown
 ```
 
-- **8 Stack Presets (`--preset`)**: `default`, `python-gpu`, `rust-cargo`,
-  `node-monorepo`, `docker-compose`, `go-service`, `polyglot-ml`, `multi-agent`.
+- **8 Stack Presets (`--preset`) + `auto`**: `auto` (detects repo stack files
+  and local GPU), `default`, `python-gpu`, `rust-cargo`, `node-monorepo`,
+  `docker-compose`, `go-service`, `polyglot-ml`, `multi-agent`.
+- **Automatic Install-Time Hardware Sync**: `conv-mesh-hook init` (and
+  `conv-mesh-mcp` startup when `CONV_MESH_SYNC_HW_ON_READ=1`) auto-detects CPU,
+  RAM, and GPU vendor/model/VRAM using pure stdlib probes (Windows Registry
+  Display class + PDH ctypes, `nvidia-smi`/`amd-smi`/`rocm-smi`, Linux sysfs,
+  macOS `sysctl`/`system_profiler`), writes an untracked machine-local profile
+  to `.git/conv-mesh/hardware_profile.json`, and registers the node into
+  `mesh_nodes` without polluting repo-tracked IDE configs (pass `--no-hw-sync`
+  to skip).
 - **8 IDE Targets (`--ide`)**: `antigravity`, `claude-code`, `gemini-cli`,
   `cursor`, `codex`, `goose`, `vscode`, `generic` (Windsurf, Zed, Cline,
   Roo Code, JetBrains, Neovim, Aider), plus `auto` and `all`.
@@ -188,9 +219,10 @@ conv-mesh-hook metrics . --format markdown
   pure-stdlib NATS JetStream, paired with an unread-once `.mailbox_open` wakeup
   sidecar so prompt prefix caches stay intact on idle turns.
 - **Opt-In GPU Health Checks**: Enable pure-stdlib VRAM baseline tracking with
-  `CONV_MESH_GPU_PROBE=auto|nvidia|amd|rocm` (or
-  `conv_mesh.health:AutoGpuHealthProvider`). Leaked VRAM transitions the slot
-  to `TAINTED_RECOVERY` and blocks subsequent peers until a clean health check
+  machine-local `CONV_MESH_GPU_PROBE=auto|nvidia|amd|rocm|pdh` (including
+  Windows PDH fallback for AMD/Intel GPUs without CLI tools, or
+  `conv_mesh.health:AutoGpuHealthProvider`). Leaked VRAM transitions the slot to
+  `TAINTED_RECOVERY` and blocks subsequent peers until a clean health check
   clears the fault.
 - **Two-Tier Trust-Bounded Config**: Passive repository `.conv_mesh.toml`
   settings work safely out of the box on untrusted clones, while executable
@@ -198,7 +230,7 @@ conv-mesh-hook metrics . --format markdown
   an explicit user SHA-256 pin in `$PLUGIN_DATA/trusted_repos.toml`
   (`conv-mesh-hook trust add .`).
 
-## Opt-In v1.1 Extensions (Off by Default, Zero Cold-Start Impact)
+## Opt-In Extensions (Off by Default, Zero Cold-Start Impact)
 
 ### Local Agent2Agent (A2A) Bridge
 
@@ -254,8 +286,8 @@ commands with working directory set to the plugin root without interpolating
 `${PLUGIN_ROOT}` inside shell strings, whereas `mcp_config.json` expands
 `${PLUGIN_ROOT}` in `args`. Skipping `site.py` (`-S`) and assertions (`-O`)
 avoids `console_scripts` wrapper hops and virtual-environment overhead, keeping
-cold hook startup at `48.687 ms` P50 (`53.648 ms` P95 / `55.541 ms` P99; `10.9%`
-faster than `54.643 ms` default Python) on Windows AMD64.
+cold RO hook startup at `58.751 ms` P50 (`66.543 ms` P95 / `71.017 ms` P99; `9.2%`
+faster than `64.706 ms` default Python) on Windows AMD64.
 
 ### Profile B: Standard Python Package (`pip` / `pipx` / `uv tool`)
 
@@ -272,10 +304,11 @@ Tradeoffs for Profile B in desktop IDE hosts:
 1. **Windows `console_scripts` latency**: Entrypoint `.exe` wrappers always
    initialize `site.py` and add a launcher process hop, typically measuring
    `~78-80 ms` P50 under `cmd /c` (slower than Profile A `-S -O`).
-2. **macOS / Linux GUI `PATH`**: Desktop applications launched outside a login
-   shell frequently omit `~/.local/bin` from `PATH`. Configure the absolute path
-   to `conv-mesh-mcp` / `conv-mesh-hook` when using Profile B in GUI hosts, or
-   prefer Profile A plugin bundles.
+2. **GUI `PATH` & Virtual Environments**: Desktop applications launched outside a
+   login shell frequently omit `~/.local/bin` or virtualenv `Scripts/` from
+   `PATH`. Pass `--resolve-paths` (`conv-mesh-hook init . --ide auto --resolve-paths`)
+   to resolve absolute `conv-mesh-hook` / `conv-mesh-mcp` paths (or `-I -S -O`
+   `sys.executable` module fallbacks), or prefer Profile A plugin bundles.
 
 ## Documentation & Governance
 

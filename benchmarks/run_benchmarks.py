@@ -3,15 +3,6 @@
 
 Pure Python 3.11+ stdlib. All temporary Git repos, worktrees, and SQLite DBs
 are created inside an isolated directory and removed on exit.
-
-Axes measured:
-  1. Hook startup latency: isolated `python -I -S -O` vs default `python` vs in-proc.
-  2. Concurrency scaling (N = 2..32): lockfile OCC integrity, hierarchical drain
-     exclusion, stale-PID fencing recovery, and serialized git worktree merges.
-  3. KV-cache preservation: zero-gossip + unread-once mailbox wakeup vs naive
-     per-turn hook context injection.
-  4. Hardware fault containment: post-job TAINTED_RECOVERY gating vs unguarded
-     subsequent job dispatch.
 """
 
 from __future__ import annotations
@@ -20,8 +11,11 @@ import argparse
 import gc
 import hashlib
 import json
+import math
+import multiprocessing
 import os
 import platform
+import random
 import shutil
 import stat
 import subprocess
@@ -66,12 +60,75 @@ def _cleanup_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def _interp_quantile(ordered: Sequence[float], q: float) -> float:
+    if not ordered:
+        return 0.0
+    if len(ordered) == 1:
+        return float(ordered[0])
+    pos = max(0.0, min(1.0, float(q))) * (len(ordered) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    frac = pos - lo
+    return float(ordered[lo]) * (1.0 - frac) + float(ordered[hi]) * frac
+
+
 def _percentile(values: Sequence[float], q: float) -> float:
     if not values:
         return 0.0
     ordered = sorted(float(v) for v in values)
-    idx = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * q))))
-    return round(ordered[idx], 3)
+    return round(_interp_quantile(ordered, q), 3)
+
+
+def _summarize_samples(samples: Sequence[float], *, seed: int = 20260401, resamples: int = 1000) -> Dict[str, Any]:
+    """Summarize samples with interpolated quantiles, IQR, and deterministic bootstrap 95% CI."""
+    if not samples:
+        return {
+            "n": 0,
+            "mean": 0.0,
+            "median": 0.0,
+            "iqr": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "ci95_low": 0.0,
+            "ci95_high": 0.0,
+        }
+    ordered = sorted(float(v) for v in samples)
+    n = len(ordered)
+    p25 = _interp_quantile(ordered, 0.25)
+    p50 = _interp_quantile(ordered, 0.50)
+    p75 = _interp_quantile(ordered, 0.75)
+    p95 = _interp_quantile(ordered, 0.95)
+    p99 = _interp_quantile(ordered, 0.99)
+    mean_v = sum(ordered) / n
+
+    if n == 1:
+        ci_low = ci_high = p50
+    else:
+        rng = random.Random(seed)
+        boot_medians: List[float] = []
+        for _ in range(resamples):
+            draw = sorted(rng.choices(ordered, k=n))
+            boot_medians.append(_interp_quantile(draw, 0.50))
+        boot_medians.sort()
+        ci_low = _interp_quantile(boot_medians, 0.025)
+        ci_high = _interp_quantile(boot_medians, 0.975)
+
+    return {
+        "n": n,
+        "mean": round(mean_v, 3),
+        "median": round(p50, 3),
+        "iqr": round(p75 - p25, 3),
+        "p25": round(p25, 3),
+        "p50": round(p50, 3),
+        "p75": round(p75, 3),
+        "p95": round(p95, 3),
+        "p99": round(p99, 3),
+        "ci95_low": round(ci_low, 3),
+        "ci95_high": round(ci_high, 3),
+    }
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -121,12 +178,127 @@ def _clean_bench_env(plugin_data: Path) -> Dict[str, str]:
     return env
 
 
+def _mp_occ_prewarmed_worker(
+    db_path_str: str,
+    repo_str: str,
+    lock_sha: str,
+    worker_id: int,
+    ready_q: Any,
+    go_ev: Any,
+    res_q: Any,
+) -> None:
+    from conv_mesh.config import ConvMeshConfig
+    from conv_mesh.sqlite_backend import SqliteLocalBackend
+
+    cfg = ConvMeshConfig(
+        node_id="bench",
+        hierarchies={"compute": ("gpu_worker",)},
+        child_to_parent={"gpu_worker": "compute"},
+    )
+    backend = SqliteLocalBackend(db_path=Path(db_path_str), project_root=Path(repo_str), config=cfg)
+    backend.ensure_schema()
+    ready_q.put(worker_id)
+    go_ev.wait(timeout=30.0)
+    dec = backend.claim_manifest(
+        "Cargo.lock",
+        f"worker_{worker_id:02d}",
+        file_sha256=lock_sha,
+        intent_summary=f"dep update {worker_id}",
+        ttl_sec=30.0,
+    )
+    res_q.put((bool(dec.allowed), str(dec.reason or "")))
+
+
+def _mp_occ_cold_worker(
+    db_path_str: str,
+    repo_str: str,
+    lock_sha: str,
+    worker_id: int,
+    ready_q: Any,
+    go_ev: Any,
+    res_q: Any,
+) -> None:
+    from conv_mesh.config import ConvMeshConfig
+    from conv_mesh.sqlite_backend import SqliteLocalBackend
+
+    ready_q.put(worker_id)
+    go_ev.wait(timeout=30.0)
+    cfg = ConvMeshConfig(
+        node_id="bench",
+        hierarchies={"compute": ("gpu_worker",)},
+        child_to_parent={"gpu_worker": "compute"},
+    )
+    backend = SqliteLocalBackend(db_path=Path(db_path_str), project_root=Path(repo_str), config=cfg)
+    dec = backend.claim_manifest(
+        "Cargo.lock",
+        f"cold_{worker_id:02d}",
+        file_sha256=lock_sha,
+        intent_summary=f"cold dep update {worker_id}",
+        ttl_sec=30.0,
+    )
+    res_q.put((bool(dec.allowed), str(dec.reason or "")))
+
+
+def _mp_unguarded_lock_worker(
+    target_file_str: str,
+    worker_id: int,
+    ready_q: Any,
+    go_ev: Any,
+) -> None:
+    target = Path(target_file_str)
+    ready_q.put(worker_id)
+    go_ev.wait(timeout=30.0)
+    try:
+        cur = target.read_text(encoding="utf-8")
+        time.sleep(0.002)
+        target.write_text(cur + f"dep_{worker_id}=1\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _mp_merge_worker(
+    repo_str: str,
+    wt_root_str: str,
+    db_path_str: str,
+    branch_name: str,
+    owner_cid: str,
+    ready_q: Any,
+    go_ev: Any,
+    res_q: Any,
+) -> None:
+    from conv_mesh.worktree_queue import enqueue_and_merge
+
+    ready_q.put(owner_cid)
+    go_ev.wait(timeout=30.0)
+    t0 = time.perf_counter_ns()
+    res = enqueue_and_merge(
+        branch_name,
+        base_branch="main",
+        owner_cid=owner_cid,
+        project_root=Path(repo_str),
+        worktree_root=Path(wt_root_str),
+        db_path=Path(db_path_str),
+    )
+    dt_ms = (time.perf_counter_ns() - t0) / 1e6
+    res_q.put((bool(res.ok), dt_ms, str(res.status or "")))
+
+
 def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, Any]:
-    """Axis 1: Measure isolated -I -S -O vs default python cold spawn and in-proc hook latency."""
+    """Axis 1: Measure isolated -I -S -O (RO no-op and RW OCC+command) vs default python."""
     from conv_mesh.hooks.pretool import evaluate_payload
     from conv_mesh.sqlite_backend import SqliteLocalBackend
 
     repo = _init_temp_git_repo(work_dir / "axis1_repo")
+    (repo / ".conv_mesh.toml").write_text(
+        'schema_version = 1\n\n'
+        '[slots]\npolicy = "declared"\ndeclared = ["cargo_build"]\n\n'
+        '[hooks]\nstrict = true\n\n'
+        '[[hooks.command_rules]]\nslot = "cargo_build"\nttl_sec = 60.0\nmode = "EXCLUSIVE"\n'
+        'command_names = ["cargo"]\nscript_stems = []\n'
+        'arg_globs = ["build", "build *", "add", "add *"]\n',
+        encoding="utf-8",
+        newline="\n",
+    )
     plugin_data = work_dir / "axis1_data"
     plugin_data.mkdir(parents=True, exist_ok=True)
     db_path = work_dir / "axis1_mesh.db"
@@ -134,23 +306,36 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
     env["CONV_MESH_DB_PATH"] = str(db_path)
 
     launcher = BUNDLE_DIR / "hooks" / "run_hook.py"
-    payload = {
-        "tool_name": "Write",
-        "tool_input": {"file_path": str(repo / "app.py")},
+    ro_payload = {
+        "tool_name": "read_file",
+        "tool_input": {"path": str(repo / "app.py")},
         "session_id": "bench-axis1-session",
         "cwd": str(repo),
     }
-    payload_json = json.dumps(payload, allow_nan=False)
+    rw_lock_payload = {
+        "tool_name": "Write",
+        "tool_input": {"file_path": str(repo / "Cargo.lock")},
+        "session_id": "bench-axis1-session",
+        "cwd": str(repo),
+    }
+    rw_cmd_payload = {
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo add serde"},
+        "session_id": "bench-axis1-session",
+        "cwd": str(repo),
+    }
+    ro_json = json.dumps(ro_payload, allow_nan=False)
+    rw_lock_json = json.dumps(rw_lock_payload, allow_nan=False)
+    rw_cmd_json = json.dumps(rw_cmd_payload, allow_nan=False)
 
-    # Warm DB schema once before timing steady-state hook invocations
     backend = SqliteLocalBackend(db_path=db_path, project_root=repo)
     backend.advisory_file_touch("app.py", "bench-axis1-session", intent_summary="warmup")
 
-    n_warmup = 2 if quick else 5
-    n_spawns = 5 if quick else 50
+    n_warmup = 3 if quick else 10
+    n_spawns = 20 if quick else 200
     n_inproc = 40 if quick else 200
 
-    def _run_spawn_once(isolated: bool) -> float:
+    def _run_spawn_once(isolated: bool, payload_text: str) -> float:
         cmd = (
             [sys.executable, "-I", "-S", "-O", str(launcher), "pretool"]
             if isolated
@@ -159,7 +344,7 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
         t0 = time.perf_counter_ns()
         proc = subprocess.run(
             cmd,
-            input=payload_json,
+            input=payload_text,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -174,32 +359,48 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
             raise RuntimeError(f"{kind} hook spawn failed: {proc.stderr}")
         return dt_ms
 
-    for _ in range(n_warmup):
-        _run_spawn_once(True)
-        _run_spawn_once(False)
+    for idx in range(n_warmup):
+        _run_spawn_once(True, ro_json)
+        _run_spawn_once(True, rw_lock_json if idx % 2 == 0 else rw_cmd_json)
+        _run_spawn_once(False, ro_json)
 
-    iso_samples: List[float] = []
+    ro_samples: List[float] = []
+    rw_occ_samples: List[float] = []
     std_samples: List[float] = []
     for trial_idx in range(n_spawns):
-        if trial_idx % 2 == 0:
-            iso_samples.append(_run_spawn_once(True))
-            std_samples.append(_run_spawn_once(False))
+        rw_json = rw_lock_json if trial_idx % 2 == 0 else rw_cmd_json
+        phase = trial_idx % 3
+        if phase == 0:
+            ro_samples.append(_run_spawn_once(True, ro_json))
+            rw_occ_samples.append(_run_spawn_once(True, rw_json))
+            std_samples.append(_run_spawn_once(False, ro_json))
+        elif phase == 1:
+            rw_occ_samples.append(_run_spawn_once(True, rw_json))
+            std_samples.append(_run_spawn_once(False, ro_json))
+            ro_samples.append(_run_spawn_once(True, ro_json))
         else:
-            std_samples.append(_run_spawn_once(False))
-            iso_samples.append(_run_spawn_once(True))
+            std_samples.append(_run_spawn_once(False, ro_json))
+            ro_samples.append(_run_spawn_once(True, ro_json))
+            rw_occ_samples.append(_run_spawn_once(True, rw_json))
 
     inproc_samples: List[float] = []
     for _ in range(n_inproc):
         t0 = time.perf_counter_ns()
-        res = evaluate_payload(payload, project_root=repo, db_path=db_path)
+        res = evaluate_payload(ro_payload, project_root=repo, db_path=db_path)
         dt_ms = (time.perf_counter_ns() - t0) / 1e6
         if res.get("decision") != "allow":
             raise RuntimeError(f"Unexpected in-proc decision: {res}")
         inproc_samples.append(dt_ms)
 
-    iso_p50 = _percentile(iso_samples, 0.50)
-    std_p50 = _percentile(std_samples, 0.50)
-    speedup_pct = round(((std_p50 - iso_p50) / std_p50) * 100.0, 2) if std_p50 > 0 else 0.0
+    ro_summary = _summarize_samples(ro_samples, seed=101)
+    rw_summary = _summarize_samples(rw_occ_samples, seed=102)
+    std_summary = _summarize_samples(std_samples, seed=103)
+    inproc_summary = _summarize_samples(inproc_samples, seed=104)
+    speedup_pct = (
+        round(((std_summary["p50"] - ro_summary["p50"]) / std_summary["p50"]) * 100.0, 2)
+        if std_summary["p50"] > 0
+        else 0.0
+    )
 
     return {
         "axis": "hook_startup_latency",
@@ -208,45 +409,74 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
         "interleaved": True,
         "flags": ["-I", "-S", "-O"],
         "inproc_trials": n_inproc,
-        "profile_a_s_o_ms": {
-            "p50": iso_p50,
-            "p95": _percentile(iso_samples, 0.95),
-            "p99": _percentile(iso_samples, 0.99),
-        },
-        "default_python_ms": {
-            "p50": std_p50,
-            "p95": _percentile(std_samples, 0.95),
-            "p99": _percentile(std_samples, 0.99),
-        },
-        "inproc_pretool_ms": {
-            "p50": _percentile(inproc_samples, 0.50),
-            "p95": _percentile(inproc_samples, 0.95),
-            "p99": _percentile(inproc_samples, 0.99),
-        },
+        "profile_a_ro_ms": ro_summary,
+        "profile_a_s_o_ms": dict(ro_summary),
+        "profile_a_rw_occ_ms": rw_summary,
+        "default_python_ms": std_summary,
+        "inproc_pretool_ms": inproc_summary,
         "startup_reduction_pct": speedup_pct,
     }
 
 
-def _run_unguarded_lockfile_baseline(target_file: Path, workers: int) -> int:
-    """Simulate N concurrent agents performing naive read-modify-write on a shared lockfile."""
+def _run_mp_occ_wave(
+    ctx: Any,
+    worker_fn: Any,
+    db_path: Path,
+    repo: Path,
+    lock_sha: str,
+    n_workers: int,
+) -> Tuple[int, int, float]:
+    ready_q = ctx.Queue()
+    go_ev = ctx.Event()
+    res_q = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=worker_fn,
+            args=(str(db_path), str(repo), lock_sha, i, ready_q, go_ev, res_q),
+        )
+        for i in range(n_workers)
+    ]
+    for p in procs:
+        p.start()
+    for _ in range(n_workers):
+        ready_q.get(timeout=30.0)
+    t0 = time.perf_counter_ns()
+    go_ev.set()
+    results = [res_q.get(timeout=30.0) for _ in range(n_workers)]
+    wall_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
+    for p in procs:
+        p.join(timeout=30.0)
+        if p.exitcode not in (0, None):
+            raise RuntimeError(f"OCC worker failed with exitcode={p.exitcode}")
+    for q in (ready_q, res_q):
+        q.close()
+        q.join_thread()
+    granted = sum(1 for ok, _ in results if ok)
+    rejected = sum(1 for ok, _ in results if not ok)
+    return granted, rejected, wall_ms
+
+
+def _run_unguarded_lockfile_baseline(ctx: Any, target_file: Path, workers: int) -> int:
+    """Run N spawned processes performing unguarded read-modify-write on a shared lockfile."""
     target_file.write_text("base=0\n", encoding="utf-8")
-    barrier = threading.Barrier(workers)
-
-    def _worker(idx: int) -> None:
-        barrier.wait()
-        try:
-            cur = target_file.read_text(encoding="utf-8")
-            time.sleep(0.002)
-            target_file.write_text(cur + f"dep_{idx}=1\n", encoding="utf-8")
-        except OSError:
-            # Windows sharing violations or partial-write collisions count as lost updates
-            pass
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(_worker, i) for i in range(workers)]
-        for f in futs:
-            f.result()
-
+    ready_q = ctx.Queue()
+    go_ev = ctx.Event()
+    procs = [
+        ctx.Process(
+            target=_mp_unguarded_lock_worker,
+            args=(str(target_file), i, ready_q, go_ev),
+        )
+        for i in range(workers)
+    ]
+    for p in procs:
+        p.start()
+    for _ in range(workers):
+        ready_q.get(timeout=30.0)
+    go_ev.set()
+    for p in procs:
+        p.join(timeout=30.0)
+    ready_q.close()
+    ready_q.join_thread()
     try:
         final_text = target_file.read_text(encoding="utf-8")
     except OSError:
@@ -256,53 +486,57 @@ def _run_unguarded_lockfile_baseline(target_file: Path, workers: int) -> int:
 
 
 def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dict[str, Any]:
-    """Axis 2: Measure lockfile OCC, drain exclusion, stale-PID fencing, and merge queue."""
+    """Axis 2: Measure multiprocessing OCC, drain exclusion, stale-PID fencing, and merge queue."""
     from conv_mesh.config import ConvMeshConfig
     from conv_mesh.sqlite_backend import SqliteLocalBackend
-    from conv_mesh.worktree_queue import cleanup_worktree, create_worktree, enqueue_and_merge
+    from conv_mesh.worktree_queue import cleanup_worktree, create_worktree
 
+    ctx = multiprocessing.get_context("spawn")
     worker_counts = (2, 4, 8) if quick else (2, 4, 8, 16, 32)
+    n_occ_waves = 2 if quick else 10
     scaling_rows: List[Dict[str, Any]] = []
 
     for n_workers in worker_counts:
         sub = work_dir / f"axis2_n{n_workers}"
         repo = _init_temp_git_repo(sub / "repo")
-        db_path = sub / "mesh.db"
+        lock_sha = hashlib.sha256((repo / "Cargo.lock").read_bytes()).hexdigest()
         cfg = ConvMeshConfig(
             node_id="bench",
             hierarchies={"compute": ("gpu_worker",)},
             child_to_parent={"gpu_worker": "compute"},
         )
-        backend = SqliteLocalBackend(db_path=db_path, project_root=repo, config=cfg)
 
-        # 2a. Lockfile OCC contention wave
-        lock_bytes = (repo / "Cargo.lock").read_bytes()
-        lock_sha = hashlib.sha256(lock_bytes).hexdigest()
-        barrier = threading.Barrier(n_workers)
+        pre_walls: List[float] = []
+        cold_walls: List[float] = []
+        total_granted = 0
+        total_rejected = 0
+        split_brain_total = 0
+        unguarded_lost_total = 0
 
-        def _claim_lock(idx: int) -> Tuple[bool, str]:
-            barrier.wait()
-            b = SqliteLocalBackend(db_path=db_path, project_root=repo, config=cfg)
-            dec = b.claim_manifest(
-                "Cargo.lock",
-                f"worker_{idx:02d}",
-                file_sha256=lock_sha,
-                intent_summary=f"dep update {idx}",
-                ttl_sec=30.0,
+        for wave in range(n_occ_waves):
+            pre_db = sub / f"pre_w{wave}.db"
+            g_pre, r_pre, w_pre = _run_mp_occ_wave(
+                ctx, _mp_occ_prewarmed_worker, pre_db, repo, lock_sha, n_workers
             )
-            return bool(dec.allowed), str(dec.reason or "")
+            pre_walls.append(w_pre)
+            total_granted += g_pre
+            total_rejected += r_pre
+            split_brain_total += max(0, g_pre - 1)
 
-        t0 = time.perf_counter_ns()
-        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            results = [f.result() for f in [pool.submit(_claim_lock, i) for i in range(n_workers)]]
-        occ_wall_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
+            cold_db = sub / f"cold_w{wave}.db"
+            g_cold, _r_cold, w_cold = _run_mp_occ_wave(
+                ctx, _mp_occ_cold_worker, cold_db, repo, lock_sha, n_workers
+            )
+            cold_walls.append(w_cold)
+            split_brain_total += max(0, g_cold - 1)
 
-        granted = sum(1 for ok, _ in results if ok)
-        rejected = sum(1 for ok, _ in results if not ok)
-        split_brain_events = max(0, granted - 1)
-        unguarded_lost_updates = _run_unguarded_lockfile_baseline(sub / "unguarded.lock", n_workers)
+            unguarded_lost_total += _run_unguarded_lockfile_baseline(
+                ctx, sub / f"unguarded_w{wave}.lock", n_workers
+            )
 
         # 2b. Hierarchical EXCLUSIVE_DRAIN blocks all N child gpu_worker claims
+        drain_db = sub / "drain.db"
+        backend = SqliteLocalBackend(db_path=drain_db, project_root=repo, config=cfg)
         drain_dec = backend.try_claim_slot(
             "bench:compute",
             "drain_owner",
@@ -317,7 +551,7 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
 
         def _claim_child(idx: int) -> bool:
             barrier_d.wait()
-            b = SqliteLocalBackend(db_path=db_path, project_root=repo, config=cfg)
+            b = SqliteLocalBackend(db_path=drain_db, project_root=repo, config=cfg)
             d = b.try_claim_slot("bench:gpu_worker", f"gpu_{idx:02d}", mode="EXCLUSIVE", ttl_sec=15.0)
             return bool(d.allowed)
 
@@ -326,14 +560,19 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
 
         backend.release_slot("bench:compute", "drain_owner", fencing_token=drain_dec.fencing_token)
 
+        pre_summary = _summarize_samples(pre_walls, seed=200 + n_workers)
+        cold_summary = _summarize_samples(cold_walls, seed=300 + n_workers)
         scaling_rows.append(
             {
                 "workers": n_workers,
-                "occ_granted": granted,
-                "occ_rejected": rejected,
-                "occ_split_brain_events": split_brain_events,
-                "occ_wall_ms": occ_wall_ms,
-                "unguarded_lost_updates": unguarded_lost_updates,
+                "waves": n_occ_waves,
+                "occ_granted": total_granted,
+                "occ_rejected": total_rejected,
+                "occ_split_brain_events": split_brain_total,
+                "occ_wall_ms": pre_summary["median"],
+                "prewarmed_occ_wall_ms": pre_summary,
+                "cold_init_occ_wall_ms": cold_summary,
+                "unguarded_lost_updates": unguarded_lost_total,
                 "drain_child_violations": child_admissions,
             }
         )
@@ -357,60 +596,87 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
     reap_ms = round((time.perf_counter_ns() - t_reap0) / 1e6, 3)
     fencing_monotonic = bool(d_dead.allowed and d_rec.allowed and int(d_rec.fencing_token) > int(d_dead.fencing_token))
 
-    # 2d. Serialized Git worktree merge queue throughput
-    wt_count = 3 if quick else 4
-    mq_repo = _init_temp_git_repo(work_dir / "axis2_mq_repo")
-    mq_db = work_dir / "axis2_mq.db"
-    mq_wt_root = work_dir / "axis2_mq_wts"
-    mq_backend = SqliteLocalBackend(db_path=mq_db, project_root=mq_repo)
+    # 2d. Serialized Git worktree merge queue across real multiprocessing.Process workers
+    mq_waves = 1 if quick else 3
+    wt_count = 2 if quick else 4
+    wave_total_walls: List[float] = []
+    all_merge_ms: List[float] = []
+    total_merged_ok = 0
+    total_commits_preserved = 0
 
-    specs = []
-    for i in range(wt_count):
-        spec = create_worktree(
-            f"bench_wt_{i}",
-            f"feat/bench-{i}",
-            base_ref="main",
-            project_root=mq_repo,
-            worktree_root=mq_wt_root,
-        )
-        wt_dir = Path(spec.worktree_path)
-        mod_file = wt_dir / f"module_{i}.py"
-        mod_file.write_text(f"INDEX = {i}\n", encoding="utf-8")
-        _git(wt_dir, "add", f"module_{i}.py")
-        _git(wt_dir, "commit", "-m", f"add module_{i}")
-        specs.append(spec)
+    for w_idx in range(mq_waves):
+        mq_repo = _init_temp_git_repo(work_dir / f"axis2_mq_repo_{w_idx}")
+        mq_db = work_dir / f"axis2_mq_{w_idx}.db"
+        mq_wt_root = work_dir / f"axis2_mq_wts_{w_idx}"
+        SqliteLocalBackend(db_path=mq_db, project_root=mq_repo).ensure_schema()
 
-    mq_barrier = threading.Barrier(wt_count)
+        specs = []
+        for i in range(wt_count):
+            spec = create_worktree(
+                f"bench_wt_{w_idx}_{i}",
+                f"feat/bench-{w_idx}-{i}",
+                base_ref="main",
+                project_root=mq_repo,
+                worktree_root=mq_wt_root,
+            )
+            wt_dir = Path(spec.worktree_path)
+            mod_file = wt_dir / f"module_{i}.py"
+            mod_file.write_text(f"INDEX = {i}\n", encoding="utf-8")
+            _git(wt_dir, "add", f"module_{i}.py")
+            _git(wt_dir, "commit", "-m", f"add module_{i}")
+            specs.append(spec)
 
-    def _merge_one(idx: int) -> Tuple[bool, float]:
-        spec = specs[idx]
-        mq_barrier.wait()
-        t0 = time.perf_counter_ns()
-        res = enqueue_and_merge(
-            spec.branch_name,
-            base_branch="main",
-            owner_cid=f"wt_worker_{idx}",
-            project_root=mq_repo,
-            worktree_root=mq_wt_root,
-            backend=mq_backend,
-        )
-        return bool(res.ok), (time.perf_counter_ns() - t0) / 1e6
+        ready_q = ctx.Queue()
+        go_ev = ctx.Event()
+        res_q = ctx.Queue()
+        procs = [
+            ctx.Process(
+                target=_mp_merge_worker,
+                args=(
+                    str(mq_repo),
+                    str(mq_wt_root),
+                    str(mq_db),
+                    specs[i].branch_name,
+                    f"wt_worker_{w_idx}_{i}",
+                    ready_q,
+                    go_ev,
+                    res_q,
+                ),
+            )
+            for i in range(wt_count)
+        ]
+        for p in procs:
+            p.start()
+        for _ in range(wt_count):
+            ready_q.get(timeout=30.0)
+        t_mq0 = time.perf_counter_ns()
+        go_ev.set()
+        mq_outcomes = [res_q.get(timeout=60.0) for _ in range(wt_count)]
+        wave_wall_ms = round((time.perf_counter_ns() - t_mq0) / 1e6, 3)
+        for p in procs:
+            p.join(timeout=30.0)
+        for q in (ready_q, res_q):
+            q.close()
+            q.join_thread()
 
-    t_mq0 = time.perf_counter_ns()
-    with ThreadPoolExecutor(max_workers=wt_count) as pool:
-        mq_outcomes = [f.result() for f in [pool.submit(_merge_one, i) for i in range(wt_count)]]
-    mq_total_ms = round((time.perf_counter_ns() - t_mq0) / 1e6, 3)
+        wave_total_walls.append(wave_wall_ms)
+        total_merged_ok += sum(1 for ok, _, _ in mq_outcomes if ok)
+        all_merge_ms.extend(ms for _, ms, _ in mq_outcomes)
+        tree_files = _git(mq_repo, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines()
+        total_commits_preserved += sum(1 for i in range(wt_count) if f"module_{i}.py" in tree_files)
 
-    merged_ok = sum(1 for ok, _ in mq_outcomes if ok)
-    mean_merge_ms = round(sum(ms for _, ms in mq_outcomes) / max(1, len(mq_outcomes)), 3)
-    tree_files = _git(mq_repo, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines()
-    commits_preserved = sum(1 for i in range(wt_count) if f"module_{i}.py" in tree_files)
+        for spec in specs:
+            cleanup_worktree(spec.worktree_path, project_root=mq_repo, force=True)
 
-    for spec in specs:
-        cleanup_worktree(spec.worktree_path, project_root=mq_repo, force=True)
-
+    wall_summary = _summarize_samples(wave_total_walls, seed=401)
+    merge_summary = _summarize_samples(all_merge_ms, seed=402)
     return {
         "axis": "concurrency_scaling",
+        "execution_model": "multiprocessing_spawn",
+        "occ_waves_per_n": n_occ_waves,
+        "unguarded_baseline_disclosure": (
+            "Spawned processes perform unguarded read-sleep(2ms)-write without file locks or OCC."
+        ),
         "scaling": scaling_rows,
         "total_split_brain_events": sum(r["occ_split_brain_events"] for r in scaling_rows),
         "total_drain_violations": sum(r["drain_child_violations"] for r in scaling_rows),
@@ -421,17 +687,59 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
             "reap_ms": reap_ms,
         },
         "worktree_merge_queue": {
+            "waves": mq_waves,
             "parallel_worktrees": wt_count,
-            "merged_ok": merged_ok,
-            "commits_preserved": commits_preserved,
-            "total_wall_ms": mq_total_ms,
-            "mean_merge_ms": mean_merge_ms,
+            "merged_ok": total_merged_ok,
+            "total_expected_merges": wt_count * mq_waves,
+            "commits_preserved": total_commits_preserved,
+            "total_wall_ms": wall_summary["median"],
+            "mean_merge_ms": merge_summary["mean"],
+            "total_wall_ms_summary": wall_summary,
+            "merge_ms_summary": merge_summary,
         },
     }
 
 
+def _run_executed_naive_gossip_baseline(
+    backend: Any,
+    *,
+    cid: str,
+    turns: int,
+) -> Tuple[int, int]:
+    """Execute a live per-turn SQLite snapshot and naive gossip JSON hook serialization."""
+    total_chars = 0
+    mutated = 0
+    for turn_idx in range(turns):
+        snap = backend.status_snapshot()
+        gossip_obj = {
+            "gossip_turn": turn_idx,
+            "ts_ns": snap.get("now_ns", 0),
+            "cid": cid,
+            "slots": [
+                {
+                    "slot": s.get("slot_key"),
+                    "state": s.get("health_state"),
+                    "owner": s.get("owner_cid"),
+                }
+                for s in (snap.get("slots") or [])
+            ],
+            "active_files": [
+                {
+                    "path": f.get("canonical_rel_path"),
+                    "owner": f.get("owner_cid"),
+                }
+                for f in (snap.get("advisory_files") or [])
+            ],
+            "mailbox_open": int(snap.get("mailbox_open_count") or 0),
+        }
+        serialized = json.dumps(gossip_obj, separators=(",", ":"), allow_nan=False)
+        mutated += 1
+        total_chars += len(serialized)
+    return mutated, total_chars
+
+
 def run_axis3_kv_cache_preservation(work_dir: Path, *, quick: bool = False) -> Dict[str, Any]:
-    """Axis 3: Compare GOSSIP_INJECTION=0 + unread-once wakeup vs per-turn hook gossip."""
+    """Axis 3: Compare GOSSIP_INJECTION=0 + unread-once wakeup vs executed per-turn hook gossip."""
     from conv_mesh.hooks.pretool import evaluate_payload
     from conv_mesh.mailbox import ask_peer
     from conv_mesh.sqlite_backend import SqliteLocalBackend
@@ -439,8 +747,6 @@ def run_axis3_kv_cache_preservation(work_dir: Path, *, quick: bool = False) -> D
     repo = _init_temp_git_repo(work_dir / "axis3_repo")
     db_path = work_dir / "axis3_mesh.db"
     backend = SqliteLocalBackend(db_path=db_path, project_root=repo)
-
-    # Simulate an active sibling editing another file
     backend.advisory_file_touch("sibling.py", "peer_beta", intent_summary="updating parser")
 
     turns = 10 if quick else 20
@@ -481,26 +787,37 @@ def run_axis3_kv_cache_preservation(work_dir: Path, *, quick: bool = False) -> D
             if "[MESH_MAILBOX_OPEN]" in ctx:
                 mailbox_delivered_count += 1
 
-    # Naive gossip baseline: injects dynamic peer/slot/file table into every turn's context
-    naive_gossip_sample = (
-        "[GOSSIP] active_peers=3 peer_beta=sibling.py(ttl=41s) peer_gamma=tests/test_a.py(ttl=38s) "
-        "slots=[gpu_0:HELD(cid=peer_gamma,rem=112s), merge_q:IDLE] "
-        "recent_edits=[sibling.py@1740000001, app.py@1740000002, utils.py@1740000003] "
-        "mailbox_open=1 msg=m_001 from=peer_beta subject='confirm API schema'"
+    naive_mutated_turns, naive_total_chars = _run_executed_naive_gossip_baseline(
+        backend, cid=cid_alpha, turns=turns
     )
-    naive_mutated_turns = turns
-    naive_total_chars = len(naive_gossip_sample) * turns
 
     mesh_preserved_ratio = round(((turns - mutated_turns_mesh) / max(1, turns)) * 100.0, 2)
-    naive_preserved_ratio = 0.0
+    naive_preserved_ratio = round(((turns - naive_mutated_turns) / max(1, turns)) * 100.0, 2)
     char_reduction_pct = (
         round(((naive_total_chars - total_ctx_chars_mesh) / naive_total_chars) * 100.0, 2)
         if naive_total_chars > 0
         else 0.0
     )
 
+    sweep: List[Dict[str, Any]] = []
+    b_bytes = max(1, total_ctx_chars_mesh)
+    for u_over_t in (0.05, 0.10, 0.25):
+        for g_bytes in (256, 512, 1024):
+            naive_bytes = turns * g_bytes
+            mesh_bytes = max(1.0, turns * u_over_t) * b_bytes
+            sweep.append(
+                {
+                    "u_over_t": u_over_t,
+                    "g_bytes": g_bytes,
+                    "b_bytes": b_bytes,
+                    "turn_prefix_preserved_pct": round((1.0 - u_over_t) * 100.0, 2),
+                    "hook_byte_reduction_pct": round(((naive_bytes - mesh_bytes) / max(1.0, naive_bytes)) * 100.0, 2),
+                }
+            )
+
     return {
         "axis": "kv_cache_preservation",
+        "accounting_scope": "turn_level_zero_mutation_hook_bytes",
         "turns": turns,
         "conv_mesh": {
             "mutated_turns": mutated_turns_mesh,
@@ -510,17 +827,19 @@ def run_axis3_kv_cache_preservation(work_dir: Path, *, quick: bool = False) -> D
             "est_injected_tokens": round(total_ctx_chars_mesh / 4.0, 1),
         },
         "naive_hook_gossip": {
+            "executed_live_snapshot": True,
             "mutated_turns": naive_mutated_turns,
             "prefix_preserved_turns_pct": naive_preserved_ratio,
             "injected_chars": naive_total_chars,
             "est_injected_tokens": round(naive_total_chars / 4.0, 1),
         },
         "context_byte_reduction_pct": char_reduction_pct,
+        "parametric_sweep": sweep,
     }
 
 
 def run_axis4_fault_containment(work_dir: Path, *, quick: bool = False) -> Dict[str, Any]:
-    """Axis 4: Measure TAINTED_RECOVERY blocking cascading GPU/compute failures."""
+    """Axis 4: Measure TAINTED_RECOVERY fault-injection containment vs executed unguarded control."""
     from conv_mesh.config import ConvMeshConfig
     from conv_mesh.health import NeutralHealthProvider
     from conv_mesh.protocols import HealthCheckResult
@@ -563,13 +882,15 @@ def run_axis4_fault_containment(work_dir: Path, *, quick: bool = False) -> Dict[
                 checked_ns=ts,
             )
 
+    subsequent_workers = 4 if quick else 8
+
+    # Guarded arm
     repo = _init_temp_git_repo(work_dir / "axis4_repo")
     db_path = work_dir / "axis4_mesh.db"
     cfg = ConvMeshConfig(node_id="gpu0", health_gated_slots=frozenset({"gpu_train"}))
     hp = _SimulatedVramLeakProvider(config=cfg)
     backend = SqliteLocalBackend(db_path=db_path, project_root=repo, config=cfg, health_provider=hp)
 
-    # First worker runs cleanly until release triggers a simulated VRAM leak
     hp.leaked = False
     d0 = backend.try_claim_slot("gpu0:gpu_train", "worker_faulty", mode="EXCLUSIVE", ttl_sec=60.0)
     if not d0.allowed:
@@ -584,14 +905,12 @@ def run_axis4_fault_containment(work_dir: Path, *, quick: bool = False) -> Dict[
     )
     tainted_entered = str(rel.get("health_state") or "") == "TAINTED_RECOVERY"
 
-    subsequent_workers = 4 if quick else 8
     blocked_while_tainted = 0
     for i in range(subsequent_workers):
         di = backend.try_claim_slot("gpu0:gpu_train", f"peer_{i}", mode="EXCLUSIVE", ttl_sec=60.0)
         if not di.allowed and "TAINTED" in str(di.reason or ""):
             blocked_while_tainted += 1
 
-    # Attempt premature clear_tainted_slot while leak persists (must be rejected)
     premature_clear = backend.clear_tainted_slot(
         "gpu0:gpu_train",
         "operator_cid",
@@ -599,7 +918,6 @@ def run_axis4_fault_containment(work_dir: Path, *, quick: bool = False) -> Dict[
     )
     premature_rejected = not bool(premature_clear.get("ok"))
 
-    # Leak resolves -> clear_tainted_slot succeeds -> next peer acquires cleanly
     hp.leaked = False
     clean_clear = backend.clear_tainted_slot(
         "gpu0:gpu_train",
@@ -608,14 +926,36 @@ def run_axis4_fault_containment(work_dir: Path, *, quick: bool = False) -> Dict[
     )
     d_after = backend.try_claim_slot("gpu0:gpu_train", "peer_recovered", mode="EXCLUSIVE", ttl_sec=60.0)
 
+    # Executed unguarded control arm (NeutralHealthProvider without GPU leak gating)
+    ctrl_repo = _init_temp_git_repo(work_dir / "axis4_ctrl_repo")
+    ctrl_db = work_dir / "axis4_ctrl_mesh.db"
+    ctrl_cfg = ConvMeshConfig(node_id="gpu0", health_gated_slots=frozenset())
+    ctrl_hp = NeutralHealthProvider(config=ctrl_cfg)
+    ctrl_backend = SqliteLocalBackend(db_path=ctrl_db, project_root=ctrl_repo, config=ctrl_cfg, health_provider=ctrl_hp)
+    cd0 = ctrl_backend.try_claim_slot("gpu0:gpu_train", "worker_faulty", mode="EXCLUSIVE", ttl_sec=60.0)
+    if not cd0.allowed:
+        raise RuntimeError(f"Control initial claim failed: {cd0}")
+    ctrl_backend.release_slot("gpu0:gpu_train", "worker_faulty", fencing_token=cd0.fencing_token)
+
+    control_blocked = 0
+    for i in range(subsequent_workers):
+        ci = ctrl_backend.try_claim_slot("gpu0:gpu_train", f"ctrl_peer_{i}", mode="EXCLUSIVE", ttl_sec=60.0)
+        if not ci.allowed and "TAINTED" in str(ci.reason or ""):
+            control_blocked += 1
+        elif ci.allowed:
+            ctrl_backend.release_slot("gpu0:gpu_train", f"ctrl_peer_{i}", fencing_token=ci.fencing_token)
+
     containment_pct = round((blocked_while_tainted / max(1, subsequent_workers)) * 100.0, 2)
+    control_containment_pct = round((control_blocked / max(1, subsequent_workers)) * 100.0, 2)
     return {
         "axis": "hardware_fault_containment",
+        "evaluation_kind": "deterministic_fault_injection_containment",
         "tainted_state_entered": tainted_entered,
         "subsequent_workers_tested": subsequent_workers,
         "blocked_while_tainted": blocked_while_tainted,
         "containment_pct": containment_pct,
-        "unguarded_containment_pct": 0.0,
+        "control_blocked_while_tainted": control_blocked,
+        "unguarded_containment_pct": control_containment_pct,
         "premature_clear_rejected": premature_rejected,
         "recovered_after_clean_check": bool(clean_clear.get("ok") and d_after.allowed),
     }
@@ -628,40 +968,45 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
     a4 = report["axis4_fault_containment"]
     max_row = a2["scaling"][-1]
     mq = a2["worktree_merge_queue"]
+    ro = a1["profile_a_ro_ms"]
+    rw = a1["profile_a_rw_occ_ms"]
+    pre_w = max_row["prewarmed_occ_wall_ms"]
+    cold_w = max_row["cold_init_occ_wall_ms"]
     lines = [
         "| Benchmark Axis | Metric | conv-mesh (Measured) | Baseline / Unguarded |",
         "| :--- | :--- | :--- | :--- |",
         (
-            f"| 1. Hook Cold Start | PreToolUse P50 / P95 (`-I -S -O`, n={a1['spawn_trials']}) | "
-            f"{a1['profile_a_s_o_ms']['p50']} ms / {a1['profile_a_s_o_ms']['p95']} ms "
-            f"(in-proc {a1['inproc_pretool_ms']['p50']} ms) | "
-            f"{a1['default_python_ms']['p50']} ms default Python ({a1['startup_reduction_pct']}% slower) |"
+            f"| 1. Hook Startup | PreToolUse RO / RW OCC median (`-I -S -O`, n={a1['spawn_trials']}) | "
+            f"RO {ro['median']} ms (IQR {ro['iqr']}, 95% CI [{ro['ci95_low']}, {ro['ci95_high']}]); "
+            f"RW {rw['median']} ms; in-proc {a1['inproc_pretool_ms']['median']} ms | "
+            f"{a1['default_python_ms']['median']} ms default Python ({a1['startup_reduction_pct']}% reduction) |"
         ),
         (
-            f"| 2a. Lockfile OCC (N={max_row['workers']}) | Split-brain / lost writes | "
-            f"{a2['total_split_brain_events']} across N=2..{max_row['workers']} "
-            f"({max_row['occ_wall_ms']} ms @ N={max_row['workers']}) | "
-            f"{a2['total_unguarded_lost_updates']} lost updates across unguarded waves |"
+            f"| 2a. Multiprocess OCC (N={max_row['workers']}, {max_row['waves']} waves) | Split-brain / Prewarmed vs Cold | "
+            f"{a2['total_split_brain_events']} split-brain; prewarmed {pre_w['median']} ms "
+            f"(IQR {pre_w['iqr']}) / cold {cold_w['median']} ms | "
+            f"{a2['total_unguarded_lost_updates']} lost updates across spawned unguarded waves |"
         ),
         (
             f"| 2b. Drain & Worktrees (`wait+merge`) | Drain violations / Parallel merges | "
-            f"{a2['total_drain_violations']} violations; {mq['merged_ok']}/{mq['parallel_worktrees']} "
-            f"merges ({mq['mean_merge_ms']} ms avg); stale PID reaped in "
+            f"{a2['total_drain_violations']} violations; {mq['merged_ok']}/{mq['total_expected_merges']} "
+            f"merges ({mq['mean_merge_ms']} ms avg, {mq['waves']} wave(s)); stale PID reaped in "
             f"{a2['stale_pid_fencing_recovery']['reap_ms']} ms | "
             f"Uncoordinated shared tree / stale lockfile |"
         ),
         (
-            f"| 3. KV-Cache Hygiene | Prefix-preserved turns ({a3['turns']} turns) | "
+            f"| 3. KV-Cache Hygiene | Turn-level zero-mutation ({a3['turns']} turns) | "
             f"{a3['conv_mesh']['prefix_preserved_turns_pct']}% preserved "
-            f"({a3['conv_mesh']['est_injected_tokens']} est. tokens; 1 unread-once ask) | "
+            f"({a3['conv_mesh']['injected_chars']} chars; 1 unread-once ask) | "
             f"{a3['naive_hook_gossip']['prefix_preserved_turns_pct']}% preserved "
-            f"({a3['naive_hook_gossip']['est_injected_tokens']} est. tokens; {a3['context_byte_reduction_pct']}% reduction) |"
+            f"({a3['naive_hook_gossip']['injected_chars']} chars executed; {a3['context_byte_reduction_pct']}% reduction) |"
         ),
         (
-            f"| 4. Fault Containment | Cascading jobs blocked on VRAM leak | "
+            f"| 4. Fault Containment | Deterministic fault-injection containment | "
             f"{a4['blocked_while_tainted']}/{a4['subsequent_workers_tested']} blocked "
             f"({a4['containment_pct']}%); clean recovery={a4['recovered_after_clean_check']} | "
-            f"0/{a4['subsequent_workers_tested']} blocked (0.0% containment) |"
+            f"{a4['control_blocked_while_tainted']}/{a4['subsequent_workers_tested']} blocked "
+            f"({a4['unguarded_containment_pct']}% executed control) |"
         ),
     ]
     return "\n".join(lines)

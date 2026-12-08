@@ -325,6 +325,7 @@ class TestStandaloneCoreSmoke(unittest.TestCase):
             text=True,
             timeout=20.0,
             check=False,
+            creationflags=_NO_WINDOW_FLAGS,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("ISOLATED_BOOT_OK", proc.stdout)
@@ -543,7 +544,7 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
                     "reason_code": "MVCC_OCC_SHA256_DRIFT",
                 },
                 full_capture=True,
-                now_ns=1_700_000_000_000_000_000 + i,
+                now_ns=now + i,
             )
         trim_bundle = build_support_bundle(project_root=self.tmp, db_path=trim_db, redact_mode="strict")
         self.assertLessEqual(len(trim_bundle["protocol_events"]), 128)
@@ -688,9 +689,9 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         self.assertNotIn("secret_project", hdr)
         self.assertNotIn("D:/workspace", hdr)
 
-        # Leaf-value privacy audit passes with USERNAME=user/host on clean bundle, catches 3-char token in leaf values
+        # Leaf-value privacy audit passes with USERNAME=user/host/windows/amd on clean bundle, catches 3-char token in leaf values
         db_path = self.tmp / ".git" / "conv-mesh" / "mesh.db"
-        for tok in ("user", "host"):
+        for tok in ("user", "host", "windows", "amd"):
             with mock.patch.dict(os.environ, {"USERNAME": tok}):
                 clean_b = build_support_bundle(project_root=self.tmp, db_path=db_path, redact_mode="strict")
                 self.assertTrue(clean_b["privacy_audit"]["self_audit_passed"], clean_b["privacy_audit"])
@@ -931,6 +932,52 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         self.assertEqual(ax1["flags"], ["-I", "-S", "-O"])
         self.assertTrue(ax1["interleaved"])
         self.assertGreater(ax1["profile_a_s_o_ms"]["p50"], 0.0)
+
+    def test_pkg_q05_q26_sq06_hardware_safety_guards(self) -> None:
+        from conv_mesh.health import (
+            _extract_amd_static_total_vram_mb,
+            detect_host_hardware_profile,
+            load_hardware_profile,
+            resolve_hardware_profile_path,
+            save_hardware_profile,
+        )
+        from conv_mesh.hooks.cli import main as cli_main
+        from conv_mesh.workspace_audit import audit_workspace, detect_repo_stacks
+
+        # amd-smi static --asic --json without vram_used
+        amd_static = json.dumps(
+            [{"asic": {"market_name": "AMD Radeon RX 7900 GRE"}, "vram": {"size": {"value": 16384, "unit": "MB"}}}]
+        )
+        self.assertAlmostEqual(_extract_amd_static_total_vram_mb(json.loads(amd_static)), 16384.0, places=1)
+
+        # Pure Python repo without ML/GPU manifest does not detect gpu stack even when host has GPU
+        pure_repo = self.tmp / "pure_repo"
+        pure_repo.mkdir()
+        _init_git_repo_fast(pure_repo)
+        (pure_repo / "pyproject.toml").write_text('[project]\nname = "pure-lib"\nversion = "0.1.0"\n', encoding="utf-8")
+        self.assertEqual(detect_repo_stacks(pure_repo), ["python"])
+        aud = audit_workspace(pure_repo)
+        self.assertEqual(aud["detected_stacks"], ["python"])
+
+        # doctor is read-only by default (does not write hardware_profile.json)
+        db_p = pure_repo / ".git" / "conv-mesh" / "mesh.db"
+        hw_p = resolve_hardware_profile_path(db_p)
+        buf = StringIO()
+        with mock.patch("sys.stdout", buf):
+            cli_main(["doctor", str(pure_repo), "--json"])
+        self.assertFalse(hw_p.exists())
+
+        # Symlinked hardware_profile path rejected before resolve/os.replace
+        outside = self.tmp / "outside.json"
+        link_p = self.tmp / "sym_hw.json"
+        prof = detect_host_hardware_profile(use_cache=False)
+        try:
+            os.symlink(str(outside), str(link_p))
+            with self.assertRaises(ValueError):
+                save_hardware_profile(prof, link_p)
+            self.assertIsNone(load_hardware_profile(link_p))
+        except (OSError, NotImplementedError):
+            pass
 
 
 if __name__ == "__main__":
