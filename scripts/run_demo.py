@@ -561,6 +561,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         b1 = result["beat1_audit"]
         print(
+            "Sandbox: isolated temp Git repo (Cargo.toml, Cargo.lock, pyproject.toml, mock nvidia-smi; "
+            "run 'conv-mesh-hook audit . --markdown' to score your own repo)"
+        )
+        print(
             f"Beat 1 (audit): {b1['score']}/{b1['max_score']} Grade {b1['grade']} -> "
             f"{b1['score_after']}/{b1['max_score']} Grade {b1['grade_after']} ({b1['recommended_preset']})"
         )

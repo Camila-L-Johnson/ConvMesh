@@ -1,7 +1,7 @@
 # conv-mesh
 
 [![conv-mesh CI](https://github.com/Camila-L-Johnson/ConvMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Camila-L-Johnson/ConvMesh/actions/workflows/ci.yml)
--- [License: Apache-2.0](LICENSE) | [Python 3.11+](pyproject.toml) | [Formal Proofs & Paper](https://github.com/Camila-L-Johnson/ConvMeshFormal) | [Proof Blueprint](https://camila-l-johnson.github.io/ConvMeshFormal/) | [Ecosystem](ECOSYSTEM.md)
+[License: Apache-2.0](https://github.com/Camila-L-Johnson/ConvMesh/blob/main/LICENSE) | [Python 3.11+](https://github.com/Camila-L-Johnson/ConvMesh/blob/main/pyproject.toml) | [Formal Proofs & Paper](https://github.com/Camila-L-Johnson/ConvMeshFormal) | [Proof Blueprint](https://camila-l-johnson.github.io/ConvMeshFormal/) | [Ecosystem](https://github.com/Camila-L-Johnson/ConvMesh/blob/main/ECOSYSTEM.md)
 
 Run 2 to 8 parallel AI coding agents on the same repository without clobbering
 lockfiles, colliding on local GPUs/Docker/VMs, corrupting Git merges, or
@@ -45,7 +45,7 @@ conv-mesh-hook doctor .                     # verify DB, trust boundary, and IDE
 
 ![conv-mesh split-pane live proof demo](https://github.com/Camila-L-Johnson/ConvMesh/raw/main/docs/demo_3beat.gif)
 
-*Static pure-ASCII vector twin: [docs/demo_3beat.svg](docs/demo_3beat.svg)*
+*Static pure-ASCII vector twin: [docs/demo_3beat.svg](https://github.com/Camila-L-Johnson/ConvMesh/blob/main/docs/demo_3beat.svg)*
 
 ```text
 Beat 1 (audit):  conv-mesh-hook audit . --markdown  -> 47/100 (Grade D), detects rust+python+gpu -> init polyglot-ml -> 93/100 (Grade A)

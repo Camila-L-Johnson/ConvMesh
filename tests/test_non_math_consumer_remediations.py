@@ -761,6 +761,108 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         self.assertTrue(hc_ok.clean)
         self.assertEqual(hc_ok.checked_ns, 654321)
 
+        # 7. Pre-launch PyPI README absolute links, metadata parity, demo provenance, publish-pypi guards, and L1b MCP identity_hint
+        import re
+        import tomllib
+        import urllib.parse
+        from conv_mesh.mcp import server as mcp_srv
+
+        rel_links = [
+            m.group(0)
+            for m in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", readme_txt)
+            if not m.group(2).startswith("#")
+            and urllib.parse.urlparse(m.group(2)).scheme not in ("https", "mailto")
+        ]
+        self.assertEqual(rel_links, [], f"Relative Markdown links 404 on PyPI: {rel_links}")
+        self.assertFalse(readme_txt.splitlines()[3].startswith("-- "))
+
+        human_buf = io.StringIO()
+        with redirect_stdout(human_buf):
+            self.assertEqual(demo_mod.main(["--verify"]), 0)
+        self.assertIn("Sandbox: isolated temp Git repo", human_buf.getvalue())
+
+        pyproj_ver = tomllib.loads((PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        self.assertEqual(pyproj_ver, __version__)
+        pjson_ver = json.loads((PKG_ROOT / "plugin_bundle" / "plugin.json").read_text(encoding="utf-8")).get("version")
+        self.assertEqual(pjson_ver, __version__)
+        zjson_ver = json.loads((PKG_ROOT / ".zenodo.json").read_text(encoding="utf-8")).get("version")
+        self.assertEqual(zjson_ver, __version__)
+        self.assertIn(f'version: "{__version__}"', (PKG_ROOT / "CITATION.cff").read_text(encoding="utf-8"))
+        changelog_txt = (PKG_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIsNotNone(
+            re.search(rf"^## \[?{re.escape(__version__)}\]?(?:\b|\s|$)", changelog_txt, flags=re.MULTILINE),
+            f"CHANGELOG.md missing heading for version {__version__}",
+        )
+
+        pub_wf = PKG_ROOT / ".github" / "workflows" / "publish-pypi.yml"
+        if pub_wf.is_file():
+            pub_txt = pub_wf.read_text(encoding="utf-8")
+            self.assertIn("default: true", pub_txt)
+            self.assertIn("!github.event.release.prerelease", pub_txt)
+            self.assertIn("!github.event.release.draft", pub_txt)
+            self.assertIn("needs: [build-and-verify, publish-pypi]", pub_txt)
+            self.assertIn("node tests/test_ui_app_dom.mjs", pub_txt)
+            self.assertIn("conv-mesh-hook --version", pub_txt)
+
+        # L1b additive identity_hint parity on standalone MCP handlers
+        saved_env = {k: os.environ.pop(k, None) for k in mcp_srv.SESSION_ENV_VARS}
+        saved_legacy = os.environ.pop("CONV_MESH_LEGACY_PPID_CID", None)
+        saved_data_dir = os.environ.get("CONV_MESH_DATA_DIR")
+        os.environ["CONV_MESH_DATA_DIR"] = str(repo / ".cm_mcp_data")
+        try:
+            sess = mcp_srv.McpSession()
+            sess.active_workspace = repo
+            w_fb, w_err = mcp_srv._handle_wait_slot(
+                sess, {"slot_name": "demo_wait", "timeout_sec": 0.05}
+            )
+            self.assertFalse(w_err)
+            self.assertIn("identity_hint", w_fb)
+            # Release fallback slot before testing explicit owner_cid
+            w_rel, w_rel_err = mcp_srv._handle_claim_slot(
+                sess,
+                {
+                    "action": "release",
+                    "slot_name": "demo_wait",
+                    "owner_cid": w_fb["owner_cid"],
+                    "fencing_token": w_fb["fencing_token"],
+                    "force_live_pid": True,
+                },
+            )
+            self.assertFalse(w_rel_err, w_rel)
+            w_ex, w_ex_err = mcp_srv._handle_wait_slot(
+                sess, {"slot_name": "demo_wait", "owner_cid": "explicit-tab", "timeout_sec": 0.05}
+            )
+            self.assertFalse(w_ex_err)
+            self.assertNotIn("identity_hint", w_ex)
+
+            ask_fb, ask_err = mcp_srv._handle_ask_peer(
+                sess, {"to_cid": "*", "question": "ping?", "force": True}
+            )
+            self.assertFalse(ask_err)
+            self.assertIn("identity_hint", ask_fb)
+            poll_fb, poll_err = mcp_srv._handle_poll_inbox(sess, {"direction": "all"})
+            self.assertFalse(poll_err)
+            self.assertIn("identity_hint", poll_fb)
+            poll_ex, poll_ex_err = mcp_srv._handle_poll_inbox(
+                sess, {"cid": "explicit-tab", "direction": "all"}
+            )
+            self.assertFalse(poll_ex_err)
+            self.assertNotIn("identity_hint", poll_ex)
+            ans_fb, _ans_err = mcp_srv._handle_answer_peer(
+                sess, {"msg_id": ask_fb["msg_id"], "answer": "pong"}
+            )
+            self.assertIn("identity_hint", ans_fb)
+        finally:
+            for k, v in saved_env.items():
+                if v is not None:
+                    os.environ[k] = v
+            if saved_legacy is not None:
+                os.environ["CONV_MESH_LEGACY_PPID_CID"] = saved_legacy
+            if saved_data_dir is None:
+                os.environ.pop("CONV_MESH_DATA_DIR", None)
+            else:
+                os.environ["CONV_MESH_DATA_DIR"] = saved_data_dir
+
 
 if __name__ == "__main__":
     unittest.main()

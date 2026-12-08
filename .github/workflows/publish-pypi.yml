@@ -8,7 +8,7 @@ on:
       dry_run:
         description: "Build and verify wheel, sdist, and Profile A ZIPs without publishing to PyPI"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -26,25 +26,55 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify release tag matches pyproject.toml version
-        if: github.ref_type == 'tag'
+      - name: Verify release tag and cross-file metadata parity
         shell: bash
         run: |
           python - <<'PY'
-          import os, tomllib
+          import json, os, re, tomllib
           from pathlib import Path
-          ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-          expected = f"v{ver}"
-          if ref_name != expected:
-              raise SystemExit(f"Tag {ref_name!r} does not match pyproject.toml version {expected!r}")
-          print(f"TAG_VERSION_MATCH_OK:{expected}")
-          PY
+          import sys
 
-      - name: Run standalone zero-outbound-network and core tests
+          sys.path.insert(0, str(Path("src").resolve()))
+          import conv_mesh
+
+          ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          if conv_mesh.__version__ != ver:
+              raise SystemExit(f"__init__.__version__ {conv_mesh.__version__!r} != pyproject {ver!r}")
+          pjson = json.loads(Path("plugin_bundle/plugin.json").read_text(encoding="utf-8"))
+          if pjson.get("version") != ver:
+              raise SystemExit(f"plugin.json version {pjson.get('version')!r} != {ver!r}")
+          zjson = json.loads(Path(".zenodo.json").read_text(encoding="utf-8"))
+          if zjson.get("version") != ver:
+              raise SystemExit(f".zenodo.json version {zjson.get('version')!r} != {ver!r}")
+          cff = Path("CITATION.cff").read_text(encoding="utf-8")
+          if f'version: "{ver}"' not in cff:
+              raise SystemExit(f"CITATION.cff missing version: \"{ver}\"")
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          if not re.search(rf"^## \[?{re.escape(ver)}\]?(?:\b|\s|$)", changelog, flags=re.MULTILINE):
+              raise SystemExit(f"CHANGELOG.md missing heading for version {ver}")
+
+          ev = os.environ.get("GITHUB_EVENT_NAME", "")
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ev == "release" or ref_type == "tag":
+              expected = f"v{ver}"
+              if ref_name != expected:
+                  raise SystemExit(f"Tag {ref_name!r} does not match pyproject.toml version {expected!r}")
+              if os.environ.get("RELEASE_IS_PRERELEASE", "false").lower() == "true":
+                  raise SystemExit("Refusing to publish prerelease to production PyPI")
+              if os.environ.get("RELEASE_IS_DRAFT", "false").lower() == "true":
+                  raise SystemExit("Refusing to publish draft release to production PyPI")
+          print(f"METADATA_AND_TAG_PARITY_OK:v{ver}")
+          PY
+        env:
+          RELEASE_IS_PRERELEASE: ${{ github.event.release.prerelease }}
+          RELEASE_IS_DRAFT: ${{ github.event.release.draft }}
+
+      - name: Run standalone zero-outbound-network, core, and UI DOM tests
         run: |
           python -m unittest discover -s tests -p "test_*.py" -v
           python -O -m unittest discover -s tests -p "test_*.py" -v
+          node tests/test_ui_app_dom.mjs
 
       - name: Build sdist and wheel
         env:
@@ -80,6 +110,8 @@ jobs:
           python -m venv /tmp/cm_pypi_smoke
           /tmp/cm_pypi_smoke/bin/pip install --no-deps dist/*.whl
           /tmp/cm_pypi_smoke/bin/conv-mesh-hook --help
+          /tmp/cm_pypi_smoke/bin/conv-mesh-hook --version
+          /tmp/cm_pypi_smoke/bin/conv-mesh-hook audit . --markdown > /dev/null
           /tmp/cm_pypi_smoke/bin/conv-mesh-triage --help
           /tmp/cm_pypi_smoke/bin/conv-mesh-hook doctor . --json
           printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"pypi-smoke","version":"1.0"}}}\n' | /tmp/cm_pypi_smoke/bin/conv-mesh-mcp | grep -q '"protocolVersion"'
@@ -126,7 +158,7 @@ jobs:
 
   publish-pypi:
     needs: [build-and-verify]
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    if: ${{ github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft }}
     runs-on: ubuntu-24.04
     environment:
       name: pypi
@@ -143,8 +175,8 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   attach-release-assets:
-    needs: [build-and-verify]
-    if: github.event_name == 'release'
+    needs: [build-and-verify, publish-pypi]
+    if: ${{ github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -1202,7 +1202,7 @@ def _handle_wait_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[s
     raw_slot_arg = args.get("slot_name") if args.get("slot_name") is not None else args.get("slot_key")
     raw_slot = _parse_required_str(raw_slot_arg, "slot_name")
     slot_key = normalize_slot_key(raw_slot, default_node_id=backend.default_node_id, config=cfg)
-    owner_cid = _resolve_cid(args, "owner_cid", "cid", session=session)
+    owner_cid, used_fallback_cid = _resolve_cid_with_meta(args, "owner_cid", "cid", session=session)
     timeout_sec = _parse_float(args.get("timeout_sec"), 30.0, "timeout_sec", 0.0, 600.0)
     poll_interval_sec = _parse_float(args.get("poll_interval_sec"), 0.25, "poll_interval_sec", 0.01, 5.0)
     mode = _parse_optional_str(args.get("mode"), "mode", "EXCLUSIVE").upper()
@@ -1221,7 +1221,7 @@ def _handle_wait_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[s
         ttl_sec=ttl_sec,
     )
     lease_dict = dec.to_dict()
-    return {
+    out_wait: Dict[str, Any] = {
         "ok": bool(dec.allowed),
         "allowed": bool(dec.allowed),
         "fencing_token": int(lease_dict.get("fencing_token", 0) or 0),
@@ -1231,7 +1231,10 @@ def _handle_wait_slot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[s
         "lease": lease_dict,
         "workspace_root": str(eff_root).replace("\\", "/"),
         "db_path": str(db_path).replace("\\", "/"),
-    }, not bool(dec.allowed)
+    }
+    if used_fallback_cid:
+        out_wait["identity_hint"] = _IDENTITY_HINT
+    return out_wait, not bool(dec.allowed)
 
 
 def _handle_claim_manifest(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
@@ -1315,7 +1318,7 @@ def _handle_claim_manifest(session: McpSession, args: Dict[str, Any]) -> Tuple[D
 
 def _handle_ask_peer(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     eff_root, _cfg, db_path, backend, _hp = _resolve_session_db_and_backend(session, args)
-    from_cid = _resolve_cid(args, "from_cid", "owner_cid", "cid", session=session)
+    from_cid, used_fallback_cid = _resolve_cid_with_meta(args, "from_cid", "owner_cid", "cid", session=session)
     to_cid = _parse_optional_str(args.get("to_cid"), "to_cid", "*")
     question = _parse_required_str(args.get("question"), "question")
     topic_files = _resolve_file_list_arg(args, "topic_files", "files", "target_files")
@@ -1327,7 +1330,7 @@ def _handle_ask_peer(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[st
     if to_cid and to_cid != "*" and not force:
         liveness_info = inspect_peer_target_liveness(to_cid, db_path=db_path, project_root=eff_root)
         if liveness_info.get("should_reject"):
-            return {
+            out_rej: Dict[str, Any] = {
                 "ok": False,
                 "reason": str(liveness_info.get("reason") or "INACTIVE_OR_CHILD_TARGET_REJECTED"),
                 "detail": str(liveness_info.get("detail") or ""),
@@ -1339,7 +1342,10 @@ def _handle_ask_peer(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[st
                 "override_hint": "Pass force=true to override or target suggested_root_cid / '*'.",
                 "workspace_root": str(eff_root).replace("\\", "/"),
                 "db_path": str(db_path).replace("\\", "/"),
-            }, True
+            }
+            if used_fallback_cid:
+                out_rej["identity_hint"] = _IDENTITY_HINT
+            return out_rej, True
 
     res = backend.ask_peer(
         from_cid,
@@ -1354,23 +1360,27 @@ def _handle_ask_peer(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[st
         res["target_liveness"] = liveness_info
     res["workspace_root"] = str(eff_root).replace("\\", "/")
     res["db_path"] = str(db_path).replace("\\", "/")
+    if used_fallback_cid:
+        res["identity_hint"] = _IDENTITY_HINT
     return res, not bool(res.get("ok", True))
 
 
 def _handle_answer_peer(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     eff_root, _cfg, db_path, backend, _hp = _resolve_session_db_and_backend(session, args)
     msg_id = _parse_required_str(args.get("msg_id"), "msg_id")
-    responder_cid = _resolve_cid(args, "responder_cid", "cid", "owner_cid", session=session)
+    responder_cid, used_fallback_cid = _resolve_cid_with_meta(args, "responder_cid", "cid", "owner_cid", session=session)
     answer = _parse_required_str(args.get("answer"), "answer")
     res = backend.answer_peer(msg_id, responder_cid, answer)
     res["workspace_root"] = str(eff_root).replace("\\", "/")
     res["db_path"] = str(db_path).replace("\\", "/")
+    if used_fallback_cid:
+        res["identity_hint"] = _IDENTITY_HINT
     return res, not bool(res.get("ok", True))
 
 
 def _handle_poll_inbox(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     eff_root, _cfg, db_path, backend, _hp = _resolve_session_db_and_backend(session, args)
-    cid = _resolve_cid(args, "cid", "reader_cid", "owner_cid", session=session)
+    cid, used_fallback_cid = _resolve_cid_with_meta(args, "cid", "reader_cid", "owner_cid", session=session)
     include_answered = _parse_bool(args.get("include_answered"), True, "include_answered")
     direction = _parse_optional_str(args.get("direction"), "direction", "incoming").lower()
     if direction not in ("incoming", "outgoing", "all"):
@@ -1407,7 +1417,7 @@ def _handle_poll_inbox(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
 
     snap = backend.status_snapshot()
     messages = mb_res.get("messages", [])
-    return {
+    out_poll: Dict[str, Any] = {
         "ok": bool(mb_res.get("ok", True)),
         "cid": cid,
         "direction": direction,
@@ -1419,7 +1429,10 @@ def _handle_poll_inbox(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
         "advisory_files": snap.get("advisory_files", []),
         "workspace_root": str(eff_root).replace("\\", "/"),
         "db_path": str(db_path).replace("\\", "/"),
-    }, not bool(mb_res.get("ok", True))
+    }
+    if used_fallback_cid:
+        out_poll["identity_hint"] = _IDENTITY_HINT
+    return out_poll, not bool(mb_res.get("ok", True))
 
 
 def _handle_status(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
@@ -1698,7 +1711,7 @@ def _handle_mesh_worktree(session: McpSession, args: Dict[str, Any]) -> Tuple[Di
     if action == "enqueue_merge":
         branch_name = _parse_required_str(args.get("branch_name"), "branch_name")
         base_branch = _parse_optional_str(args.get("base_branch"), "base_branch", cfg.base_branch or "main")
-        owner_cid = _resolve_cid(args, "owner_cid", "cid", session=session)
+        owner_cid, used_fallback_cid = _resolve_cid_with_meta(args, "owner_cid", "cid", session=session)
         test_targets = _parse_str_list(args.get("test_targets"), "test_targets")
 
         verifier: Optional[MergeVerifier] = None
@@ -1726,6 +1739,8 @@ def _handle_mesh_worktree(session: McpSession, args: Dict[str, Any]) -> Tuple[Di
         )
         res_d = res.to_dict() if hasattr(res, "to_dict") else (asdict(res) if is_dataclass(res) else dict(res))
         res_d.setdefault("action", "enqueue_merge")
+        if used_fallback_cid:
+            res_d["identity_hint"] = _IDENTITY_HINT
         ok = bool(res_d.get("ok", False))
         return res_d, not ok
 
