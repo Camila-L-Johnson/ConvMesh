@@ -11,6 +11,7 @@ All notable changes to `conv-mesh` are documented in this file.
 
 ### Fixed
 - **Workspace Audit Setup Command & Deduplication**: Added `--resolve-paths` to `audit_workspace()` `recommended_command` and consolidated redundant `conv-mesh-hook init` next-step bullets into one deduplicated setup step.
+- **Top-Level CLI Help/Version & Live-NATS Smoke Probe**: Handled `conv-mesh-hook --help` / `-h` / `help` / `--version` cleanly with exit code `0`, and aligned the `test_nats_live_smoke.py` health probe signature (`now_ns`, `acquired_ns`, `checked_ns`) with `NatsJetStreamBackend`.
 
 ## 1.2.0
 

@@ -122,7 +122,7 @@ jobs:
         env:
           CONV_MESH_LIVE_NATS_URL: nats://127.0.0.1:4222
           PYTHONPATH: src
-        run: python -m unittest tests/test_nats_live_smoke.py -v
+        run: python -m unittest discover -s tests -p "test_nats_live_smoke.py" -v
 
       - name: Stop nats-server container
         if: always()

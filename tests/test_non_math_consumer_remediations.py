@@ -726,6 +726,41 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
             self.assertTrue(gif_raw.endswith(b"\x3b"))
             self.assertLessEqual(len(gif_raw), 600 * 1024)
 
+        # 6. Top-level CLI --help/-h/help/--version & live-NATS smoke probe contract
+        from conv_mesh.hooks import cli as hook_cli
+
+        for help_flag in ("--help", "-h", "help"):
+            hbuf = io.StringIO()
+            with redirect_stdout(hbuf):
+                self.assertEqual(hook_cli.main([help_flag]), 0)
+            self.assertIn("Usage: conv-mesh-hook", hbuf.getvalue())
+            self.assertIn("clear-taint", hbuf.getvalue())
+        vbuf = io.StringIO()
+        with redirect_stdout(vbuf):
+            self.assertEqual(hook_cli.main(["--version"]), 0)
+        self.assertIn(__version__, vbuf.getvalue())
+
+        nats_test_py = PKG_ROOT / "tests" / "test_nats_live_smoke.py"
+        nspec = importlib.util.spec_from_file_location("_conv_mesh_nats_probe_check", str(nats_test_py))
+        assert nspec is not None and nspec.loader is not None
+        nmod = importlib.util.module_from_spec(nspec)
+        nspec.loader.exec_module(nmod)
+        probe = nmod._UnhealthyThenCleanProbe()
+        hc_bad = probe.evaluate_slot_release_health(
+            "linux0:gpu_worker",
+            acquired_ns=10,
+            fencing_token=1,
+            baseline_vram_mb=0.0,
+            consume=True,
+            now_ns=123456,
+        )
+        self.assertFalse(hc_bad.clean)
+        self.assertEqual(hc_bad.checked_ns, 123456)
+        probe.clean = True
+        hc_ok = probe.evaluate_slot_release_health("linux0:gpu_worker", now_ns=654321)
+        self.assertTrue(hc_ok.clean)
+        self.assertEqual(hc_ok.checked_ns, 654321)
+
 
 if __name__ == "__main__":
     unittest.main()

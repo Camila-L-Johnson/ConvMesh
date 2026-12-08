@@ -1541,16 +1541,56 @@ def _cmd_mailbox(argv: Sequence[str]) -> int:
     return 0 if res.get("ok") else 1
 
 
+_CLI_USAGE_LINE = (
+    "Usage: conv-mesh-hook <pretool|posttool|trust|doctor|init|audit|metrics|"
+    "support-bundle|a2a-card|status|slots|clear-taint|release|worktree|mailbox> [args]\n"
+)
+
+_CLI_HELP_TEXT = (
+    _CLI_USAGE_LINE
+    + "\n"
+    + "Core & Setup Subcommands:\n"
+    + "  audit           Read-only 0-100 workspace readiness score and setup command\n"
+    + "  init            Non-destructive repo config, IDE hooks, and universal skills\n"
+    + "  doctor          Verify SQLite WAL DB, Git version, trust boundary, and IDE wiring\n"
+    + "  trust           Manage Tier-B trusted repo pins (add|remove|list)\n"
+    + "  metrics         Inspect local 6-family metrics (json|markdown|prometheus|otel)\n"
+    + "\n"
+    + "Operator & Coordination Subcommands:\n"
+    + "  status          Show active compute slots, taints, leases, worktrees, and mailbox\n"
+    + "  slots           Inspect slot holders, waiters, and health state\n"
+    + "  clear-taint     Clear TAINTED_RECOVERY after health recovers\n"
+    + "  release         Release a held slot, manifest, or advisory file lease\n"
+    + "  worktree        Manage isolated linked Git worktrees and CAS merge queue\n"
+    + "  mailbox         Poll, ask, or answer unread-once peer mailbox messages\n"
+    + "  support-bundle  Generate zero-code scrubbed conv-mesh-diag/v1 bundle\n"
+    + "  a2a-card        Emit read-only local A2A agent card JSON\n"
+    + "\n"
+    + "Hook Wire Subcommands:\n"
+    + "  pretool         Evaluate PreToolUse hook payload from stdin\n"
+    + "  posttool        Evaluate PostToolUse hook payload from stdin\n"
+    + "\n"
+    + "Options:\n"
+    + "  -h, --help      Show this help message and exit\n"
+    + "  -V, --version   Show conv-mesh version and exit\n"
+)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
-        sys.stderr.write(
-            "Usage: conv-mesh-hook <pretool|posttool|trust|doctor|init|audit|metrics|"
-            "support-bundle|a2a-card|status|slots|clear-taint|release|worktree|mailbox> [args]\n"
-        )
+        sys.stderr.write(_CLI_USAGE_LINE)
         return 2
     subcmd = args[0].strip().lower()
     rest = args[1:]
+    if subcmd in ("-h", "--help", "help"):
+        sys.stdout.write(_CLI_HELP_TEXT)
+        return 0
+    if subcmd in ("-v", "--version"):
+        from conv_mesh import __version__
+
+        sys.stdout.write(f"conv-mesh-hook {__version__}\n")
+        return 0
     if subcmd == "pretool":
         return _cmd_pretool(rest)
     if subcmd == "posttool":

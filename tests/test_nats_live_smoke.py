@@ -12,6 +12,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, Tuple
@@ -59,12 +60,17 @@ class _UnhealthyThenCleanProbe:
         self,
         slot_key: str,
         *,
+        acquired_ns: int = 0,
         fencing_token: int = 0,
         baseline_vram_mb: Any = None,
         consume: bool = True,
+        now_ns: int = 0,
+        **_extra: Any,
     ) -> Any:
         from conv_mesh.health import HealthCheckResult
 
+        _ = (slot_key, acquired_ns, fencing_token, baseline_vram_mb, consume, _extra)
+        checked = int(now_ns or time.time_ns())
         if self.clean:
             return HealthCheckResult(
                 clean=True,
@@ -73,6 +79,7 @@ class _UnhealthyThenCleanProbe:
                 ram_avail_mb=8192.0,
                 isolation_viol=0,
                 reason="HEALTH_OK",
+                checked_ns=checked,
             )
         return HealthCheckResult(
             clean=False,
@@ -81,6 +88,7 @@ class _UnhealthyThenCleanProbe:
             ram_avail_mb=8192.0,
             isolation_viol=0,
             reason="VRAM_LEAK_LIVE_SMOKE",
+            checked_ns=checked,
         )
 
 
@@ -152,6 +160,7 @@ class TestNatsLiveJetStreamSmoke(unittest.TestCase):
         self.assertTrue(d_child.allowed, d_child.reason)
         rel = b.release_slot("linux0:gpu_worker", f"cid-gpu-{self.tag}")
         self.assertEqual(rel.get("health_state"), "TAINTED_RECOVERY")
+        self.assertEqual(rel.get("reason"), "VRAM_LEAK_LIVE_SMOKE")
         drain_blocked = b.try_claim_slot(
             "linux0:vm_host", f"cid-drain-{self.tag}", mode="EXCLUSIVE_DRAIN", ttl_sec=30.0
         )
