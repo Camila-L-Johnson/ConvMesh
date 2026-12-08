@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="conv-mesh-version" content="__SERVER_VERSION__">
 <title>Conv Mesh</title>
 <style>
 :root {
@@ -464,12 +465,15 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
 
   var PROTOCOL_VERSION = "2026-01-26";
   var MAX_IN_FLIGHT = 4;
+  var RPC_TIMEOUT_MS = 15000;
+  var STARTUP_REFRESH_DEBOUNCE_MS = 150;
   var state = {
     nextId: 1,
     pending: new Map(),
     inFlightCount: 0,
     callQueue: [],
     hostCapabilities: {},
+    hostCapsProvided: false,
     hostContext: {},
     snapshot: null,
     activeTab: "slots",
@@ -478,11 +482,38 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     selectedWorkspace: "",
     lastChangeDigest: null,
     autoRefreshTimer: null,
+    startupRefreshTimer: null,
+    resizeObserver: null,
+    teardown: false,
     autoRefreshMs: 0,
     lastSentWidth: 0,
     lastSentHeight: 0,
     initialized: false
   };
+
+  function resolveAppVersion() {
+    if (typeof window !== "undefined" && window.__CONV_MESH_VERSION__) {
+      return String(window.__CONV_MESH_VERSION__);
+    }
+    if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+      var meta = document.querySelector('meta[name="conv-mesh-version"]');
+      var val = meta && typeof meta.getAttribute === "function" ? String(meta.getAttribute("content") || "").trim() : "";
+      if (val && val !== ("__SERVER_" + "VERSION__")) return val;
+    }
+    if (state.snapshot && state.snapshot.server_version) {
+      return String(state.snapshot.server_version);
+    }
+    return "0.0.0";
+  }
+
+  function canCallServerTools() {
+    var caps = state.hostCapabilities || {};
+    if (caps.serverTools === false) return false;
+    if (state.initialized && state.hostCapsProvided) {
+      return Boolean(caps.serverTools);
+    }
+    return true;
+  }
 
   function byId(id) { return document.getElementById(id); }
 
@@ -570,33 +601,59 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
       sendSizeChanged(rect.width || target.scrollWidth, rect.height || target.scrollHeight);
     });
     ro.observe(target);
+    state.resizeObserver = ro;
   }
 
-  function sendRawRequest(method, params) {
+  function sendRawRequest(method, params, timeoutMs) {
     return new Promise(function (resolve, reject) {
+      if (state.teardown) {
+        reject(new Error("Resource torn down"));
+        return;
+      }
       var id = state.nextId++;
-      state.pending.set(id, { resolve: resolve, reject: reject, method: method });
-      postToHost({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+      var effTimeout = Number(timeoutMs || RPC_TIMEOUT_MS);
+      var timer = setTimeout(function () {
+        var pend = state.pending.get(id);
+        if (!pend) return;
+        state.pending.delete(id);
+        reject(new Error("RPC timeout (" + method + ") after " + effTimeout + "ms"));
+      }, effTimeout);
+      if (timer && typeof timer.unref === "function") timer.unref();
+      state.pending.set(id, { resolve: resolve, reject: reject, method: method, timer: timer });
+      try {
+        postToHost({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+      } catch (err) {
+        var pend = state.pending.get(id);
+        if (pend) {
+          if (pend.timer) clearTimeout(pend.timer);
+          state.pending.delete(id);
+        }
+        reject(err);
+      }
     });
   }
 
   function drainCallQueue() {
-    while (state.inFlightCount < MAX_IN_FLIGHT && state.callQueue.length > 0) {
+    while (!state.teardown && state.inFlightCount < MAX_IN_FLIGHT && state.callQueue.length > 0) {
       var item = state.callQueue.shift();
       state.inFlightCount += 1;
       updateInFlightBadge();
       (function (task) {
+        var settled = false;
+        function _finish() {
+          if (settled) return;
+          settled = true;
+          state.inFlightCount = Math.max(0, state.inFlightCount - 1);
+          updateInFlightBadge();
+          drainCallQueue();
+        }
         sendRawRequest("tools/call", { name: task.name, arguments: task.args || {} })
           .then(function (res) {
-            state.inFlightCount = Math.max(0, state.inFlightCount - 1);
-            updateInFlightBadge();
-            drainCallQueue();
+            _finish();
             task.resolve(res);
           })
           .catch(function (err) {
-            state.inFlightCount = Math.max(0, state.inFlightCount - 1);
-            updateInFlightBadge();
-            drainCallQueue();
+            _finish();
             task.reject(err);
           });
       })(item);
@@ -604,6 +661,13 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
   }
 
   function callServerTool(name, args) {
+    if (state.teardown) {
+      return Promise.reject(new Error("UI resource torn down"));
+    }
+    if (!canCallServerTools()) {
+      setStatus("Host does not support serverTools capability");
+      return Promise.reject(new Error("Host does not support serverTools capability"));
+    }
     return new Promise(function (resolve, reject) {
       state.callQueue.push({ name: name, args: args || {}, resolve: resolve, reject: reject });
       drainCallQueue();
@@ -639,6 +703,27 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     var ctxBtn = byId("btn-attach-ctx");
     if (msgBtn) { if (caps.message) msgBtn.classList.remove("hidden"); else msgBtn.classList.add("hidden"); }
     if (ctxBtn) { if (caps.updateModelContext) ctxBtn.classList.remove("hidden"); else ctxBtn.classList.add("hidden"); }
+    var toolsOk = canCallServerTools();
+    var toolBtnIds = [
+      "btn-reap-expired",
+      "btn-refresh",
+      "btn-claim-slot",
+      "btn-claim-manifest",
+      "btn-create-worktree",
+      "btn-merge-worktree",
+      "btn-ask-peer"
+    ];
+    for (var i = 0; i < toolBtnIds.length; i += 1) {
+      var btn = byId(toolBtnIds[i]);
+      if (btn) btn.disabled = !toolsOk;
+    }
+    var actionBtns = document.querySelectorAll("[data-action]");
+    for (var j = 0; j < actionBtns.length; j += 1) {
+      var ab = actionBtns[j];
+      if (ab && ab.dataset && ab.dataset.action !== "open-file") {
+        ab.disabled = !toolsOk;
+      }
+    }
   }
 
   function parseToolResultPayload(result) {
@@ -697,6 +782,7 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     btn.textContent = armedText || ("Confirm " + origText);
     if (btn.classList) btn.classList.add("btn-armed");
     var timer = setTimeout(function () { disarmButton(btn); }, ARM_TIMEOUT_MS);
+    if (timer && typeof timer.unref === "function") timer.unref();
     armedButtons.set(btn, { origText: origText, timer: timer });
     setStatus("Armed: click again within 8s to confirm");
     return false;
@@ -779,7 +865,12 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     }
     var hm = byId("header-meta");
     if (hm) {
-      hm.textContent = "WS: " + (snap.workspace_root || "n/a") + " | DB: " + (snap.db_path || "n/a") + " | v" + (snap.server_version || "1.0.0");
+      var verTxt = snap.server_version || resolveAppVersion();
+      if (snap.workspace_selected === false) {
+        hm.textContent = "No workspace selected (global view) | v" + verTxt;
+      } else {
+        hm.textContent = "WS: " + (snap.workspace_root || "n/a") + " | DB: " + (snap.db_path || "n/a") + " | v" + verTxt;
+      }
     }
 
     var heldCount = slots.filter(function (s) { return s.health_state === "HELD"; }).length;
@@ -803,6 +894,7 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     renderWorktreesAndMergeQueue(worktrees, mergeQueue, slots);
     renderMailbox(mailbox);
     renderMetrics(snap.metrics || null, lp, slots, manifests, advFiles, mergeQueue, mailbox);
+    updateCapabilityButtons();
   }
 
   function formatPeerDisplay(p) {
@@ -1144,6 +1236,7 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     state.autoRefreshMs = Number(ms || 0);
     if (state.autoRefreshMs >= 1000) {
       state.autoRefreshTimer = setInterval(pollEpochAndRefreshIfDirty, state.autoRefreshMs);
+      if (state.autoRefreshTimer && typeof state.autoRefreshTimer.unref === "function") state.autoRefreshTimer.unref();
       setStatus("Auto-refresh: " + (state.autoRefreshMs / 1000) + "s");
     }
   }
@@ -1176,6 +1269,7 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     if (msg.id !== undefined && msg.id !== null && !msg.method) {
       var pend = state.pending.get(msg.id);
       if (!pend) return;
+      if (pend.timer) clearTimeout(pend.timer);
       state.pending.delete(msg.id);
       if (msg.error) pend.reject(new Error(msg.error.message || "RPC error"));
       else pend.resolve(msg.result);
@@ -1183,6 +1277,36 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     }
     if (msg.method === "ping" && msg.id !== undefined && msg.id !== null) {
       postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === "ui/resource-teardown") {
+      state.teardown = true;
+      if (state.autoRefreshTimer) {
+        clearInterval(state.autoRefreshTimer);
+        state.autoRefreshTimer = null;
+      }
+      if (state.startupRefreshTimer) {
+        clearTimeout(state.startupRefreshTimer);
+        state.startupRefreshTimer = null;
+      }
+      if (state.resizeObserver && typeof state.resizeObserver.disconnect === "function") {
+        try { state.resizeObserver.disconnect(); } catch (_e) {}
+        state.resizeObserver = null;
+      }
+      state.callQueue.forEach(function (task) {
+        try { task.reject(new Error("Resource torn down")); } catch (_e) {}
+      });
+      state.callQueue.length = 0;
+      state.pending.forEach(function (pend) {
+        if (pend.timer) clearTimeout(pend.timer);
+        try { pend.reject(new Error("Resource torn down")); } catch (_e) {}
+      });
+      state.pending.clear();
+      state.inFlightCount = 0;
+      updateInFlightBadge();
+      if (msg.id !== undefined && msg.id !== null) {
+        postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
       return;
     }
     if (msg.method === "ui/notifications/host-context-changed") { applyHostContext(msg.params || {}); return; }
@@ -1199,6 +1323,10 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
       return;
     }
     if (msg.method === "ui/notifications/tool-result") {
+      if (state.startupRefreshTimer) {
+        clearTimeout(state.startupRefreshTimer);
+        state.startupRefreshTimer = null;
+      }
       var data = parseToolResultPayload(msg.params || {});
       if (data) { renderSnapshot(data); setStatus("Rendered tool result"); }
       return;
@@ -1307,7 +1435,9 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
         if (!state.hostCapabilities.message) return;
         var s = state.snapshot || {};
         var msg = "Conv Mesh: " + (s.slots || []).length + " slots, " + (s.worktrees || []).length + " worktrees, " + (s.mailbox || []).length + " mailbox items.";
-        sendRawRequest("ui/message", { role: "user", content: [{ type: "text", text: msg }] });
+        sendRawRequest("ui/message", { role: "user", content: [{ type: "text", text: msg }] })
+          .then(function () { setStatus("Sent summary message"); })
+          .catch(function (err) { setStatus("Send message failed: " + (err && err.message ? err.message : String(err))); });
       });
     }
     if (byId("btn-attach-ctx")) {
@@ -1315,7 +1445,9 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
         if (!state.hostCapabilities.updateModelContext) return;
         var s = state.snapshot || {};
         var txt = "Conv Mesh context: slots=" + (s.slots || []).length + ", manifests=" + (s.manifests || []).length;
-        sendRawRequest("ui/update-model-context", { content: [{ type: "text", text: txt }] });
+        sendRawRequest("ui/update-model-context", { content: [{ type: "text", text: txt }] })
+          .then(function () { setStatus("Updated model context"); })
+          .catch(function (err) { setStatus("Update context failed: " + (err && err.message ? err.message : String(err))); });
       });
     }
 
@@ -1391,18 +1523,30 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     updateInFlightBadge();
     sendRawRequest("ui/initialize", {
       protocolVersion: PROTOCOL_VERSION,
-      appInfo: { name: "Conv Mesh", version: "1.1.1" },
+      appInfo: { name: "Conv Mesh", version: resolveAppVersion() },
       appCapabilities: {}
     }).then(function (res) {
+      if (state.teardown) return;
       state.initialized = true;
-      if (res && res.hostCapabilities) state.hostCapabilities = res.hostCapabilities;
+      if (res && res.hostCapabilities && typeof res.hostCapabilities === "object") {
+        state.hostCapabilities = res.hostCapabilities;
+        state.hostCapsProvided = true;
+      }
       if (res && res.hostContext) applyHostContext(res.hostContext);
       updateCapabilityButtons();
       var conn = byId("badge-conn");
       if (conn) { conn.textContent = "CONNECTED"; conn.className = "badge badge-ok"; }
-      postToHost({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+      postToHost({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
       setStatus("Handshake complete");
-      if (!state.snapshot) refreshSnapshot();
+      if (!state.snapshot && !state.startupRefreshTimer && canCallServerTools()) {
+        state.startupRefreshTimer = setTimeout(function () {
+          state.startupRefreshTimer = null;
+          if (!state.teardown && !state.snapshot && canCallServerTools()) {
+            refreshSnapshot();
+          }
+        }, STARTUP_REFRESH_DEBOUNCE_MS);
+        if (state.startupRefreshTimer && typeof state.startupRefreshTimer.unref === "function") state.startupRefreshTimer.unref();
+      }
     }).catch(function (err) {
       var conn = byId("badge-conn");
       if (conn) { conn.textContent = "ERROR"; conn.className = "badge badge-bad"; }
@@ -1420,7 +1564,9 @@ th { color: var(--text-muted); font-weight: 600; font-size: 10px; text-transform
     renderSnapshot: renderSnapshot,
     renderMetrics: renderMetrics,
     armOrConfirmAction: armOrConfirmAction,
-    switchTab: switchTab
+    switchTab: switchTab,
+    canCallServerTools: canCallServerTools,
+    resolveAppVersion: resolveAppVersion
   };
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bootstrap);

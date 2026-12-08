@@ -61,8 +61,9 @@ Available stack presets (`--preset`): `default`, `python-gpu`, `rust-cargo`,
 
 ### D. Keep Hook Startup Under 75 ms (`-I -S -O`)
 - Prefer Profile A plugin bundles invoking Python directly with `-I -S -O`
-  (`~49 ms` P50 on Windows) over shell wrappers or `npx`/`console_scripts`
-  launchers (`~80+ ms` P50).
+  (`48.687 ms` P50 / `53.648 ms` P95 / `55.541 ms` P99 on Windows AMD64,
+  `n=50` interleaved vs. `54.643 ms` default Python) over shell wrappers or
+  `npx`/`console_scripts` launchers (`~80+ ms` P50).
 - Keep `[metrics] profile = "minimal"` (default) and
   `CONV_MESH_ENABLE_SYMBOL_ADVISORY=0` unless you actively want per-turn
   latency histograms or AST symbol overlap diagnostics.

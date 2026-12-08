@@ -25,18 +25,33 @@ benchmarks.
 ## Local Development & Verification
 
 ```sh
-# 1. Run reproducible 4-axis benchmarks (quick CI profile)
+# 1. Run standalone unit tests (normal and -O)
+python -m unittest discover -s tests -p "test_*.py" -v
+python -O -m unittest discover -s tests -p "test_*.py" -v
+
+# 2. Run reproducible 4-axis benchmarks (quick CI profile)
 python benchmarks/run_benchmarks.py --quick --markdown
 
-# 2. Verify read-only workspace auditing and CLI diagnostics
+# 3. Verify read-only workspace auditing and CLI diagnostics
 conv-mesh-hook audit . --markdown
 conv-mesh-hook doctor .
 
-# 3. Preview multi-IDE config & skill installation without writing files
+# 4. Preview multi-IDE config & skill installation without writing files
 conv-mesh-hook init . --preset multi-agent --ide all --with-skills --dry-run
 ```
 
-## Licensing
+## Developer Certificate of Origin (DCO) & Licensing
 
 All contributions are submitted under the Apache License, Version 2.0 (see
-`LICENSE`, Section 5).
+`LICENSE`, Section 5) with Developer Certificate of Origin (`DCO`) sign-off only
+and zero Contributor License Agreement (`CLA`).
+
+Every commit in a pull request must include a `Signed-off-by:` trailer:
+
+```sh
+git commit -s -m "fix: concise summary of change"
+```
+
+Pull requests are checked automatically by the `dco-check` CI job. For
+questions before opening a PR, use
+[GitHub Discussions](https://github.com/Camila-L-Johnson/ConvMesh/discussions).

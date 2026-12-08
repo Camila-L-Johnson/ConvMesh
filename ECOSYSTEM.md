@@ -27,7 +27,7 @@ recommend using that specialist tool (alone or paired with `conv-mesh`):
 | **Visual desktop or Kanban launcher for Git worktrees and agent terminals** | **`Superset`**, **`Nimbalyst`**, **`claude-squad`**, or **`worktree-mcp`** | Strong UI/TUI ergonomics for managing parallel agent panes. Run `conv-mesh` underneath them to add SQLite OCC, hierarchical hardware slots, and prompt-cache-safe hooks. |
 | **Live CRDT collaborative editing inside a shared file buffer** | **`AgentRoom`** (`arXiv:2608.23740`) / **`CodeCRDT`** (`arXiv:2510.18893`) | Purpose-built for concurrent text merging inside one shared buffer rather than strict worktree and lease serialization. |
 | **Centralized greenfield repo synthesis from upfront specs** | **`CAID`** (`arXiv:2603.21489`) / **`AECP`** (`arXiv:2610.06481`) | Purpose-built leader-worker pipelines with contract artifacts and automated dependency graphs. |
-| **Zero-dependency, cross-OS (Windows, macOS, Linux, WSL2) multi-IDE concurrency, GPU/VM taint gating, KV-cache-safe hooks, SHA-256 repo trust pinning, and Lean 4 proofs** | **`conv-mesh`** | Built for mixed-IDE sessions sharing one workstation with zero daemons, Docker, or telemetry. Companion Lean 4 proofs and paper live in `Camila-L-Johnson/ConvMeshFormal`. |
+| **Zero-dependency, cross-OS (Windows, macOS, Linux, WSL2) multi-IDE concurrency, GPU/VM taint gating, KV-cache-safe hooks, SHA-256 repo trust pinning, and Lean 4 proofs** | **`conv-mesh`** | Built for mixed-IDE sessions sharing one workstation with zero daemons, Docker, or telemetry. Companion Lean 4 proofs and paper live in [ConvMeshFormal](https://github.com/Camila-L-Johnson/ConvMeshFormal) ([interactive blueprint](https://camila-l-johnson.github.io/ConvMeshFormal/)). |
 
 ## Complementary Workflows
 
@@ -49,6 +49,6 @@ recommend using that specialist tool (alone or paired with `conv-mesh`):
 
 1. Capture a scrubbed wire payload skeleton via `conv-mesh-hook support-bundle .`
    or test directly against `conv_mesh.hooks.wire_adapter`.
-2. Open an issue using the `IDE Adapter Request` template on GitHub.
+2. Open an issue using the `IDE Adapter Request` template on [GitHub Issues](https://github.com/Camila-L-Johnson/ConvMesh/issues).
 3. Submit a pull request (signed off with `git commit -s`) adding schema
    detection, non-destructive config merge in `ide_installers.py`, and tests.

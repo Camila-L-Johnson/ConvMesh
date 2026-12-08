@@ -4,6 +4,8 @@
       "command": "py",
       "args": [
         "-3",
+        "-I",
+        "-S",
         "-O",
         "${PLUGIN_ROOT}/mcp/run_server.py"
       ],

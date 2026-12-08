@@ -4,6 +4,12 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify wheel, sdist, and Profile A ZIPs without publishing to PyPI"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -20,6 +26,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Verify release tag matches pyproject.toml version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          expected = f"v{ver}"
+          if ref_name != expected:
+              raise SystemExit(f"Tag {ref_name!r} does not match pyproject.toml version {expected!r}")
+          print(f"TAG_VERSION_MATCH_OK:{expected}")
+          PY
+
       - name: Run standalone zero-outbound-network and core tests
         run: |
           python -m unittest discover -s tests -p "test_*.py" -v
@@ -27,10 +48,10 @@ jobs:
 
       - name: Build sdist and wheel
         run: |
-          python -m pip install --upgrade build
+          python -m pip install build==1.2.2.post1
           python -m build --outdir dist
 
-      - name: Verify zero runtime dependencies in wheel metadata
+      - name: Verify wheel metadata and zero runtime dependencies
         shell: bash
         run: |
           python - <<'PY'
@@ -46,17 +67,43 @@ jobs:
               req_lines = [ln for ln in meta.splitlines() if ln.startswith("Requires-Dist:")]
               if req_lines:
                   raise SystemExit(f"Unexpected runtime deps: {req_lines}")
-          print("WHEEL_ZERO_RUNTIME_DEPS_OK")
+              if "Author:" not in meta or "Project-URL:" not in meta:
+                  raise SystemExit("Missing Author or Project-URL in wheel METADATA")
+          print("WHEEL_METADATA_AND_ZERO_DEPS_OK")
           PY
 
-      - name: Upload dist artifact
+      - name: Smoke-install built wheel in isolated venv
+        shell: bash
+        run: |
+          python -m venv /tmp/cm_pypi_smoke
+          /tmp/cm_pypi_smoke/bin/pip install --no-deps dist/*.whl
+          /tmp/cm_pypi_smoke/bin/conv-mesh-hook --help
+          /tmp/cm_pypi_smoke/bin/conv-mesh-triage --help
+          /tmp/cm_pypi_smoke/bin/conv-mesh-hook doctor . --json
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"pypi-smoke","version":"1.0"}}}\n' | /tmp/cm_pypi_smoke/bin/conv-mesh-mcp | grep -q '"protocolVersion"'
+          /tmp/cm_pypi_smoke/bin/python -c "from pathlib import Path; import conv_mesh.mcp.server as s; assert s.APP_HTML_PATH.is_file(); assert len(list((Path(s.__file__).resolve().parents[1] / 'community' / 'skills').glob('*/SKILL.md'))) == 6"
+
+      - name: Build and verify Profile A plugin ZIPs
+        run: python scripts/build_plugin_zips.py --out-dir dist_plugins --verify --json
+
+      - name: Run quick benchmark smoke check
+        run: python benchmarks/run_benchmarks.py --quick --markdown
+
+      - name: Upload Python package distributions
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: python-package-distributions
           path: dist/
 
+      - name: Upload Profile A plugin bundles
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: profile-a-plugin-bundles
+          path: dist_plugins/
+
   publish-pypi:
     needs: [build-and-verify]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
     runs-on: ubuntu-24.04
     environment:
       name: pypi

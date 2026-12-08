@@ -59,3 +59,9 @@ conv-mesh-hook init . --preset multi-agent --ide auto --with-skills
 conv-mesh-hook doctor .
 conv-mesh-hook trust add .
 ```
+
+Profile A plugin fallback (when `conv-mesh-hook` is not installed on `PATH`, run from `$PLUGIN_ROOT` or use `mesh_status` / `mesh_open_panel` MCP tools):
+
+```sh
+python -I -S -O "$PLUGIN_ROOT/hooks/run_hook.py" doctor .
+```

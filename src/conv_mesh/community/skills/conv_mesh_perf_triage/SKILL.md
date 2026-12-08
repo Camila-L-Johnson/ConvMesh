@@ -27,6 +27,10 @@ conv-mesh-hook metrics . --format prometheus
 conv-mesh-hook metrics . --format otel
 ```
 
+Profile A plugin fallback (without `conv-mesh-hook` on `PATH`): inspect via
+`mesh_status` or `python -I -S -O "$PLUGIN_ROOT/hooks/run_hook.py" metrics . --format markdown`
+(and `... run_hook.py trust add .` for trust pinning).
+
 ## 2. Diagnose by Metric Family
 
 | Metric Family | Warning Signal | Concrete `.conv_mesh.toml` / Workflow Action |

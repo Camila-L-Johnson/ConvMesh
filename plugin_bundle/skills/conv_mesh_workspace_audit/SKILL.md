@@ -51,3 +51,7 @@ conv-mesh-hook audit . --min-score 75
    ```
 3. Verify environment readiness with `conv-mesh-hook doctor .` and re-run
    `conv-mesh-hook audit . --markdown` to confirm score improvement.
+
+Profile A plugin fallback (without `conv-mesh-hook` on `PATH`): substitute
+`python -I -S -O "$PLUGIN_ROOT/hooks/run_hook.py"` for `conv-mesh-hook` on any
+`audit`, `init`, `doctor`, or `trust` command above.

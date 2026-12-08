@@ -14,15 +14,21 @@ _FLAT_ARG_KEYS = (
     "command_line",
     "cmd",
     "file_path",
+    "filePath",
     "path",
     "Path",
     "TargetFile",
     "target_file",
+    "TargetPath",
+    "targetPath",
     "edits",
     "Edits",
+    "replacements",
     "ReplacementChunks",
     "old_string",
     "new_string",
+    "oldString",
+    "newString",
     "old_str",
     "new_str",
     "TargetContent",
@@ -111,6 +117,11 @@ _FILE_EDIT_TOOL_NAMES = frozenset(
         "text_editor",
         "developer__text_editor",
         "write_file_content",
+        "strreplace",
+        "multistrreplace",
+        "delete",
+        "replace_string_in_file",
+        "multi_replace_string_in_file",
     }
 )
 
@@ -253,14 +264,34 @@ def extract_target_files(payload: Dict[str, Any]) -> List[str]:
                 found.append(s)
 
     for d in _collect_candidate_dicts(payload):
-        for key in ("Path", "TargetFile", "file_path", "target_file", "path", "notebook_path", "filename"):
+        for key in (
+            "Path",
+            "TargetFile",
+            "file_path",
+            "filePath",
+            "target_file",
+            "TargetPath",
+            "targetPath",
+            "path",
+            "notebook_path",
+            "filename",
+        ):
             _add(d.get(key))
-        for list_key in ("Paths", "TargetFiles", "file_paths", "target_files", "paths", "files"):
+        for list_key in ("Paths", "TargetFiles", "file_paths", "filePaths", "target_files", "paths", "files", "replacements"):
             items = d.get(list_key)
             if isinstance(items, (list, tuple)):
                 for item in items:
                     if isinstance(item, dict):
-                        for sub_k in ("Path", "TargetFile", "file_path", "target_file", "path"):
+                        for sub_k in (
+                            "Path",
+                            "TargetFile",
+                            "file_path",
+                            "filePath",
+                            "target_file",
+                            "TargetPath",
+                            "targetPath",
+                            "path",
+                        ):
                             _add(item.get(sub_k))
                     else:
                         _add(item)
@@ -388,11 +419,43 @@ def _normalize_event_name(raw_event: str, default_event: str) -> str:
     if not clean:
         return default_event
     low = clean.lower()
-    if low in ("beforetool", "beforeshellexecution", "beforemcpexecution", "pretooluse"):
+    if low in ("beforetool", "beforeshellexecution", "beforemcpexecution", "pretooluse", "pre-tool-use"):
         return "PreToolUse"
-    if low in ("aftertool", "aftershellexecution", "aftermcpexecution", "afterfileedit", "posttooluse"):
+    if low in ("aftertool", "aftershellexecution", "aftermcpexecution", "afterfileedit", "posttooluse", "post-tool-use"):
         return "PostToolUse"
     return clean
+
+
+def _detect_payload_error(payload: Dict[str, Any]) -> bool:
+    if payload.get("error") or payload.get("is_error") or payload.get("isError"):
+        return True
+    status_val = str(payload.get("status") or "").strip().lower()
+    if status_val in ("error", "failed", "failure"):
+        return True
+    for exit_k in ("exit_code", "exitCode"):
+        ec = payload.get(exit_k)
+        if ec is not None and not isinstance(ec, bool):
+            try:
+                if int(ec) != 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    tool_resp = payload.get("tool_response")
+    if isinstance(tool_resp, dict):
+        if tool_resp.get("is_error") or tool_resp.get("isError") or tool_resp.get("error"):
+            return True
+        tr_status = str(tool_resp.get("status") or "").strip().lower()
+        if tr_status in ("error", "failed", "failure"):
+            return True
+        for exit_k in ("exit_code", "exitCode"):
+            tr_ec = tool_resp.get(exit_k)
+            if tr_ec is not None and not isinstance(tr_ec, bool):
+                try:
+                    if int(tr_ec) != 0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+    return False
 
 
 def _extract_workspace_paths(payload: Dict[str, Any]) -> List[str]:
@@ -457,7 +520,7 @@ def normalize_hook_input(payload: Any, *, default_event: str = "PreToolUse") -> 
         "root_conversation_id": extract_root_conversation_id(payload),
         "cwd_hint": str(payload.get("cwd") or "").strip(),
         "workspace_paths": ws_paths,
-        "has_error": bool(payload.get("error")),
+        "has_error": _detect_payload_error(payload),
         "release_lease": bool(payload.get("releaseLease") or payload.get("release_lease") or False),
         "raw_payload": payload,
     }
@@ -507,7 +570,14 @@ def adapt_hook_output(
         if schema == "cursor":
             add_ctx = str(result.get("additionalContext") or "").strip()
             return {"agentMessage": add_ctx} if add_ctx else {}
-        return dict(result)
+        if schema in ("codex", "goose", "vscode"):
+            add_ctx = str(result.get("additionalContext") or "").strip()
+            return {"additionalContext": add_ctx} if add_ctx else {}
+        return {
+            k: v
+            for k, v in result.items()
+            if k not in ("shared_collision", "peer_cid", "peer_intent", "mailbox_advisory")
+        }
 
     # PreToolUse
     if schema == "antigravity" and not emit_add_ctx:
@@ -567,4 +637,18 @@ def adapt_hook_output(
             out_cur["agentMessage"] = f"{prev} | {add_ctx}" if prev else add_ctx
         return out_cur
 
-    return dict(result)
+    if schema in ("codex", "goose", "vscode"):
+        dec = str(result.get("decision") or "allow").strip().lower()
+        norm_dec = "deny" if dec == "deny" else ("ask" if dec in ("ask", "force_ask") else "allow")
+        out_cgv: Dict[str, Any] = {"decision": norm_dec}
+        if result.get("reason"):
+            out_cgv["reason"] = str(result["reason"])
+        if result.get("additionalContext"):
+            out_cgv["additionalContext"] = str(result["additionalContext"])
+        return out_cgv
+
+    return {
+        k: v
+        for k, v in result.items()
+        if k not in ("shared_collision", "peer_cid", "peer_intent", "mailbox_advisory")
+    }

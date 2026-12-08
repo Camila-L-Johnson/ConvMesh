@@ -40,3 +40,10 @@ Per `GOVERNANCE.md`, institutional patrons receive plain-text acknowledgment in
 `PATRONS.md` and direct sustainability impact -- never roadmap control,
 closed-source or early-access features, telemetry access, CLI banner ads, or
 voting seats.
+
+## Institutional Inquiry Channels
+
+OSPOs and grant committees can coordinate public sponsorship setup via
+[GitHub Discussions](https://github.com/Camila-L-Johnson/ConvMesh/discussions)
+or use [GitHub Private Reporting](https://github.com/Camila-L-Johnson/ConvMesh/security/advisories/new)
+for private fiscal-host invoice routing details.

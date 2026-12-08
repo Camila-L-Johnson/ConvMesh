@@ -6,10 +6,14 @@ import json
 import os
 import re
 import secrets
+import shlex
 import sys
 import threading
+import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
+
+from conv_mesh import __version__ as _PKG_VERSION
 
 SUPPORTED_IDES: Tuple[str, ...] = (
     "antigravity",
@@ -23,25 +27,48 @@ SUPPORTED_IDES: Tuple[str, ...] = (
 )
 
 IDE_DESCRIPTIONS: Dict[str, str] = {
-    "antigravity": "Antigravity protojson hooks (.agents/hooks.json) and MCP config (.agents/mcp_config.json)",
+    "antigravity": "Antigravity named hooks (.agents/hooks.json) and workspace plugin bundle (.agents/plugins/conv-mesh/{plugin.json,mcp_config.json})",
     "claude-code": "Claude Code hooks (.claude/settings.local.json) and workspace MCP (.mcp.json)",
     "gemini-cli": "Gemini CLI BeforeTool/AfterTool hooks and MCP server (.gemini/settings.json)",
-    "cursor": "Cursor lifecycle hooks (preToolUse, beforeShellExecution, afterShellExecution, afterFileEdit) and MCP server (.cursor/mcp.json)",
-    "codex": "Codex CLI workspace MCP config (.mcp.json) and config.toml snippet (.codex/conv_mesh_mcp.toml)",
-    "goose": "Goose local stdio MCP extension snippet (.goose/conv_mesh_extension.yaml)",
+    "cursor": "Cursor matcher-scoped lifecycle hooks (preToolUse, afterShellExecution, afterFileEdit) and MCP server (.cursor/mcp.json)",
+    "codex": "Codex CLI config merge (.codex/config.toml) and workspace MCP config (.mcp.json)",
+    "goose": "Goose global extension guidance (~/.config/goose/config.yaml; plus .goosehints when --with-skills is set)",
     "vscode": "VS Code MCP stdio server config (.vscode/mcp.json)",
     "generic": "Universal stdio MCP config (.mcp.json) and delimited AGENTS.md rules (Windsurf, Zed, Cline, Roo Code, JetBrains, Neovim, Aider)",
 }
+
+_CURSOR_FILE_EDIT_MATCHER = "Edit|Write|StrReplace|MultiStrReplace|Delete|MultiEdit|NotebookEdit|apply_patch"
 
 
 def _hook_cmd(event: str, *, hook_entrypoint: str = "conv-mesh-hook") -> str:
     return f"{hook_entrypoint} {event}"
 
 
+def _split_mcp_entrypoint(mcp_entrypoint: str) -> Tuple[str, List[str]]:
+    clean = str(mcp_entrypoint or "").strip() or "conv-mesh-mcp"
+    if not any(ch.isspace() for ch in clean):
+        return clean, []
+    try:
+        if Path(clean).exists():
+            return clean, []
+    except OSError:
+        pass
+    try:
+        parts = shlex.split(clean, posix=(sys.platform != "win32"))
+        if sys.platform == "win32":
+            parts = [p.strip('"') for p in parts if p.strip('"')]
+    except ValueError:
+        parts = clean.split()
+    if not parts:
+        return clean, []
+    return parts[0], parts[1:]
+
+
 def _mcp_server_entry(mcp_entrypoint: str = "conv-mesh-mcp") -> Dict[str, Any]:
+    cmd, args = _split_mcp_entrypoint(mcp_entrypoint)
     return {
-        "command": mcp_entrypoint,
-        "args": [],
+        "command": cmd,
+        "args": args,
         "env": {
             "CONV_MESH_ENABLE_ACTIVE_WAKEUP": "1",
         },
@@ -120,7 +147,37 @@ def _strip_jsonc(raw: str) -> str:
         out.append(ch)
         i += 1
     no_comments = "".join(out)
-    return re.sub(r",(\s*[}\]])", r"\1", no_comments)
+    out2: List[str] = []
+    m = len(no_comments)
+    j = 0
+    in_str2 = False
+    while j < m:
+        ch = no_comments[j]
+        if in_str2:
+            out2.append(ch)
+            if ch == "\\" and j + 1 < m:
+                out2.append(no_comments[j + 1])
+                j += 2
+                continue
+            if ch == '"':
+                in_str2 = False
+            j += 1
+            continue
+        if ch == '"':
+            in_str2 = True
+            out2.append(ch)
+            j += 1
+            continue
+        if ch == ",":
+            k = j + 1
+            while k < m and no_comments[k] in (" ", "\t", "\r", "\n"):
+                k += 1
+            if k < m and no_comments[k] in ("}", "]"):
+                j += 1
+                continue
+        out2.append(ch)
+        j += 1
+    return "".join(out2)
 
 
 def _read_json_dict(path: Path) -> Dict[str, Any]:
@@ -182,16 +239,20 @@ def _write_text_atomic(path: Path, text: str, *, repo_root: Path) -> None:
     os.replace(tmp, path)
 
 
-def _merge_hook_entry(existing: Any, cmd: str, matcher: str = "*") -> List[Dict[str, Any]]:
+def _merge_hook_entry(existing: Any, cmd: str, matcher: str = "") -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = list(existing) if isinstance(existing, list) else []
     for entry in items:
         if isinstance(entry, dict):
             if str(entry.get("command") or "").strip() == cmd:
+                if matcher == "" and entry.get("matcher") == "*":
+                    entry["matcher"] = ""
                 return items
             hooks_list = entry.get("hooks")
             if isinstance(hooks_list, list):
                 for h in hooks_list:
                     if isinstance(h, dict) and str(h.get("command") or "").strip() == cmd:
+                        if matcher == "" and entry.get("matcher") == "*":
+                            entry["matcher"] = ""
                         return items
     items.append(
         {
@@ -202,6 +263,88 @@ def _merge_hook_entry(existing: Any, cmd: str, matcher: str = "*") -> List[Dict[
     return items
 
 
+def _upsert_codex_toml_mcp(existing_text: str, mcp_entry: Dict[str, Any]) -> str:
+    cmd = str(mcp_entry.get("command") or "conv-mesh-mcp")
+    args = [str(a) for a in (mcp_entry.get("args") or ())]
+    args_toml = "[" + ", ".join(f'"{_toml_escape_str(a)}"' for a in args) + "]"
+    block_lines = [
+        "[mcp_servers.conv_mesh]",
+        f'command = "{_toml_escape_str(cmd)}"',
+        f"args = {args_toml}",
+        "",
+        "[mcp_servers.conv_mesh.env]",
+        'CONV_MESH_ENABLE_ACTIVE_WAKEUP = "1"',
+    ]
+    block_text = "\n".join(block_lines) + "\n"
+
+    clean_existing = existing_text.replace("\r\n", "\n")
+    if not clean_existing.strip():
+        return block_text
+
+    lines = clean_existing.splitlines(keepends=True)
+    kept: List[str] = []
+    skip_section = False
+    replaced = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and not stripped.startswith("[["):
+            hdr = stripped.strip("[]").strip()
+            if hdr in ("mcp_servers.conv_mesh", "mcp_servers.conv_mesh.env") or hdr.startswith("mcp_servers.conv_mesh."):
+                if not replaced:
+                    kept.append(block_text)
+                    replaced = True
+                skip_section = True
+                continue
+            skip_section = False
+        if not skip_section:
+            kept.append(line)
+
+    merged = "".join(kept)
+    if not replaced:
+        if merged and not merged.endswith("\n"):
+            merged += "\n"
+        if merged and not merged.endswith("\n\n"):
+            merged += "\n"
+        merged += block_text
+    return merged
+
+
+def get_ide_guidance(
+    ide_names: Sequence[str],
+    *,
+    mcp_entrypoint: str = "conv-mesh-mcp",
+) -> List[Dict[str, str]]:
+    guidance: List[Dict[str, str]] = []
+    if "goose" in ide_names:
+        cmd, args = _split_mcp_entrypoint(mcp_entrypoint)
+        yaml_cmd = json.dumps(cmd, ensure_ascii=True, allow_nan=False)
+        yaml_args = json.dumps(args, ensure_ascii=True, allow_nan=False)
+        snippet = (
+            "# Add under extensions in ~/.config/goose/config.yaml\n"
+            "extensions:\n"
+            "  conv-mesh:\n"
+            "    name: conv-mesh\n"
+            "    type: stdio\n"
+            f"    cmd: {yaml_cmd}\n"
+            f"    args: {yaml_args}\n"
+            "    envs:\n"
+            '      CONV_MESH_ENABLE_ACTIVE_WAKEUP: "1"\n'
+            "    enabled: true\n"
+        )
+        guidance.append(
+            {
+                "ide": "goose",
+                "target": "~/.config/goose/config.yaml",
+                "note": (
+                    "Goose loads MCP extensions from global ~/.config/goose/config.yaml "
+                    "(workspace sidecars are not autoloaded). Add the snippet below there."
+                ),
+                "snippet": snippet,
+            }
+        )
+    return guidance
+
+
 def _read_text_quiet(path: Path) -> str:
     if not path.is_file():
         return ""
@@ -209,6 +352,19 @@ def _read_text_quiet(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return ""
+
+
+def _read_toml_validated(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    raw_text = path.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        return ""
+    try:
+        tomllib.loads(raw_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Refusing to overwrite malformed TOML config '{path}': {exc}") from exc
+    return raw_text
 
 
 def build_ide_plan(
@@ -232,13 +388,34 @@ def build_ide_plan(
         if ide == "antigravity":
             hooks_p = root / ".agents" / "hooks.json"
             h_doc = _read_json_dict(hooks_p)
-            h_hooks = dict(h_doc.get("hooks") or {}) if isinstance(h_doc.get("hooks"), dict) else {}
-            h_hooks["PreToolUse"] = _merge_hook_entry(h_hooks.get("PreToolUse"), pre_cmd)
-            h_hooks["PostToolUse"] = _merge_hook_entry(h_hooks.get("PostToolUse"), post_cmd)
-            h_doc["hooks"] = h_hooks
+            cm_hooks = dict(h_doc.get("conv-mesh") or {}) if isinstance(h_doc.get("conv-mesh"), dict) else {}
+            cm_hooks["PreToolUse"] = _merge_hook_entry(cm_hooks.get("PreToolUse"), pre_cmd, matcher="")
+            cm_hooks["PostToolUse"] = _merge_hook_entry(cm_hooks.get("PostToolUse"), post_cmd, matcher="")
+            h_doc["conv-mesh"] = cm_hooks
             plans.append({"ide": ide, "path": hooks_p, "format": "json", "content": h_doc})
 
-            mcp_p = root / ".agents" / "mcp_config.json"
+            plugin_dir = root / ".agents" / "plugins" / "conv-mesh"
+            plugin_manifest_p = plugin_dir / "plugin.json"
+            p_doc = _read_json_dict(plugin_manifest_p)
+            p_doc.setdefault("name", "conv-mesh")
+            p_doc.setdefault("displayName", "Conv Mesh")
+            p_doc["version"] = str(_PKG_VERSION)
+            p_doc.setdefault(
+                "description",
+                "Local multi-agent concurrency plane: compute slots, lockfile OCC, Git worktree merge queue, and peer mailbox.",
+            )
+            p_doc.setdefault("author", {"name": "Conv Mesh Contributors"})
+            p_doc.setdefault(
+                "suggestedPrompts",
+                [
+                    "Open the Conv Mesh panel with mesh_open_panel to inspect compute slots, worktrees, peer mailbox, and metrics",
+                    "Claim a compute slot or hard-exclusive lockfile lease before modifying shared resources",
+                    "Poll peer Q&A inbox and coordinate worktree merges via the serialized merge queue",
+                ],
+            )
+            plans.append({"ide": ide, "path": plugin_manifest_p, "format": "json", "content": p_doc})
+
+            mcp_p = plugin_dir / "mcp_config.json"
             m_doc = _read_json_dict(mcp_p)
             servers = dict(m_doc.get("mcpServers") or {}) if isinstance(m_doc.get("mcpServers"), dict) else {}
             servers["conv-mesh"] = mcp_entry
@@ -249,8 +426,8 @@ def build_ide_plan(
             cfg_p = root / ".claude" / "settings.local.json"
             c_doc = _read_json_dict(cfg_p)
             c_hooks = dict(c_doc.get("hooks") or {}) if isinstance(c_doc.get("hooks"), dict) else {}
-            c_hooks["PreToolUse"] = _merge_hook_entry(c_hooks.get("PreToolUse"), pre_cmd)
-            c_hooks["PostToolUse"] = _merge_hook_entry(c_hooks.get("PostToolUse"), post_cmd)
+            c_hooks["PreToolUse"] = _merge_hook_entry(c_hooks.get("PreToolUse"), pre_cmd, matcher="")
+            c_hooks["PostToolUse"] = _merge_hook_entry(c_hooks.get("PostToolUse"), post_cmd, matcher="")
             c_doc["hooks"] = c_hooks
             plans.append({"ide": ide, "path": cfg_p, "format": "json", "content": c_doc})
 
@@ -265,8 +442,8 @@ def build_ide_plan(
             cfg_p = root / ".gemini" / "settings.json"
             g_doc = _read_json_dict(cfg_p)
             g_hooks = dict(g_doc.get("hooks") or {}) if isinstance(g_doc.get("hooks"), dict) else {}
-            g_hooks["BeforeTool"] = _merge_hook_entry(g_hooks.get("BeforeTool"), pre_cmd)
-            g_hooks["AfterTool"] = _merge_hook_entry(g_hooks.get("AfterTool"), post_cmd)
+            g_hooks["BeforeTool"] = _merge_hook_entry(g_hooks.get("BeforeTool"), pre_cmd, matcher="")
+            g_hooks["AfterTool"] = _merge_hook_entry(g_hooks.get("AfterTool"), post_cmd, matcher="")
             g_doc["hooks"] = g_hooks
             servers = dict(g_doc.get("mcpServers") or {}) if isinstance(g_doc.get("mcpServers"), dict) else {}
             servers["conv-mesh"] = mcp_entry
@@ -278,9 +455,19 @@ def build_ide_plan(
             cu_doc = _read_json_dict(hooks_p)
             cu_doc.setdefault("version", 1)
             cu_hooks = dict(cu_doc.get("hooks") or {}) if isinstance(cu_doc.get("hooks"), dict) else {}
+            # Retain preToolUse with empty matcher so file edits and shell commands fire once without beforeShellExecution
+            pre_list = list(cu_hooks.get("preToolUse") or []) if isinstance(cu_hooks.get("preToolUse"), list) else []
+            found_pre = False
+            for x in pre_list:
+                if isinstance(x, dict) and str(x.get("command") or "").strip() == pre_cmd:
+                    if x.get("matcher") in ("*", _CURSOR_FILE_EDIT_MATCHER, None):
+                        x["matcher"] = ""
+                    found_pre = True
+            if not found_pre:
+                pre_list.append({"matcher": "", "command": pre_cmd})
+            cu_hooks["preToolUse"] = pre_list
+
             for ev_name, cmd_str in (
-                ("preToolUse", pre_cmd),
-                ("beforeShellExecution", pre_cmd),
                 ("afterShellExecution", post_cmd),
                 ("afterFileEdit", post_cmd),
             ):
@@ -299,16 +486,8 @@ def build_ide_plan(
             plans.append({"ide": ide, "path": mcp_p, "format": "json", "content": m_doc})
 
         elif ide == "codex":
-            toml_p = root / ".codex" / "conv_mesh_mcp.toml"
-            toml_text = (
-                "# Add this section to ~/.codex/config.toml or .codex/config.toml\n"
-                "[mcp_servers.conv_mesh]\n"
-                f'command = "{_toml_escape_str(clean_mcp_ep)}"\n'
-                "args = []\n"
-                "\n"
-                "[mcp_servers.conv_mesh.env]\n"
-                'CONV_MESH_ENABLE_ACTIVE_WAKEUP = "1"\n'
-            )
+            toml_p = root / ".codex" / "config.toml"
+            toml_text = _upsert_codex_toml_mcp(_read_toml_validated(toml_p), mcp_entry)
             plans.append({"ide": ide, "path": toml_p, "format": "text", "content": toml_text})
 
             mcp_p = root / ".mcp.json"
@@ -319,21 +498,9 @@ def build_ide_plan(
             plans.append({"ide": ide, "path": mcp_p, "format": "json", "content": m_doc})
 
         elif ide == "goose":
-            yaml_p = root / ".goose" / "conv_mesh_extension.yaml"
-            yaml_cmd = json.dumps(clean_mcp_ep, ensure_ascii=True, allow_nan=False)
-            yaml_text = (
-                "# Import into Goose extensions (~/.config/goose/config.yaml)\n"
-                "extensions:\n"
-                "  conv-mesh:\n"
-                "    name: conv-mesh\n"
-                "    type: stdio\n"
-                f"    cmd: {yaml_cmd}\n"
-                "    args: []\n"
-                "    envs:\n"
-                '      CONV_MESH_ENABLE_ACTIVE_WAKEUP: "1"\n'
-                "    enabled: true\n"
-            )
-            plans.append({"ide": ide, "path": yaml_p, "format": "text", "content": yaml_text})
+            # Goose loads MCP extensions globally from ~/.config/goose/config.yaml;
+            # guidance is returned in apply_ide_configs() instead of writing an inert workspace sidecar.
+            pass
 
         elif ide == "vscode":
             mcp_p = root / ".vscode" / "mcp.json"
@@ -341,11 +508,9 @@ def build_ide_plan(
             servers = dict(v_doc.get("servers") or {}) if isinstance(v_doc.get("servers"), dict) else {}
             servers["conv-mesh"] = {
                 "type": "stdio",
-                "command": clean_mcp_ep,
-                "args": [],
-                "env": {
-                    "CONV_MESH_ENABLE_ACTIVE_WAKEUP": "1",
-                },
+                "command": mcp_entry["command"],
+                "args": list(mcp_entry["args"]),
+                "env": dict(mcp_entry["env"]),
             }
             v_doc["servers"] = servers
             plans.append({"ide": ide, "path": mcp_p, "format": "json", "content": v_doc})
@@ -480,6 +645,7 @@ def apply_ide_configs(
             }
         )
 
+    guidance = get_ide_guidance(targets, mcp_entrypoint=mcp_entrypoint)
     return {
         "ok": True,
         "mode": clean,
@@ -487,5 +653,6 @@ def apply_ide_configs(
         "with_skills": bool(with_skills),
         "dry_run": bool(dry_run),
         "files": written,
+        "guidance": guidance,
         "platform": sys.platform,
     }

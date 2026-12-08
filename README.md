@@ -1,8 +1,15 @@
 # conv-mesh
 
+[![conv-mesh CI](https://github.com/Camila-L-Johnson/ConvMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Camila-L-Johnson/ConvMesh/actions/workflows/ci.yml)
+-- [License: Apache-2.0](LICENSE) | [Python 3.11+](pyproject.toml) | [Formal Verification & Paper](https://github.com/Camila-L-Johnson/ConvMeshFormal) | [Proof Blueprint](https://camila-l-johnson.github.io/ConvMeshFormal/) | [Ecosystem](ECOSYSTEM.md)
+
 Pure-stdlib Python 3.11+ local concurrency plane, cross-IDE lifecycle hook
 harness, and bidirectional MCP server for running parallel AI coding agents
 safely on the same machine -- regardless of IDE or model provider.
+
+- **Repository:** [Camila-L-Johnson/ConvMesh](https://github.com/Camila-L-Johnson/ConvMesh)
+- **Formal Proofs & Paper (`ConvMeshSpec`):** [Camila-L-Johnson/ConvMeshFormal](https://github.com/Camila-L-Johnson/ConvMeshFormal) | [Interactive Proof Blueprint](https://camila-l-johnson.github.io/ConvMeshFormal/)
+- **Questions, Bug Reports & Security:** [GitHub Discussions](https://github.com/Camila-L-Johnson/ConvMesh/discussions) | [GitHub Issues](https://github.com/Camila-L-Johnson/ConvMesh/issues) | [Private Vulnerability Reporting](https://github.com/Camila-L-Johnson/ConvMesh/security/advisories/new)
 
 ## Why This Exists
 
@@ -20,6 +27,42 @@ predictable ways without a local concurrency plane:
 workflows to enforce local mutual exclusion, optimistic concurrency control
 (OCC), serialized Git worktree merges, hardware health gating, and zero-gossip
 peer messaging in a single zero-dependency Python package.
+
+## Installation
+
+Choose either Profile A (zero-install plugin bundle with `-I -S -O` hook speed)
+or Profile B (standard Python package install):
+
+### Profile A: Standalone Plugin ZIP (Fastest Hook Startup)
+
+Download `conv-mesh-plugin-win.zip` (Windows) or `conv-mesh-plugin-unix.zip`
+(macOS/Linux) and `SHA256SUMS.txt` from
+[GitHub Releases](https://github.com/Camila-L-Johnson/ConvMesh/releases), or
+build locally from source:
+
+```sh
+python scripts/build_plugin_zips.py --out-dir dist_plugins --verify
+```
+
+Each Profile A ZIP vendors `conv_mesh`, `assets/logo.svg`, `SECURITY.md`,
+`CHANGELOG.md`, `SUPPORT.md`, and OS-specific `hooks.json` / `mcp_config.json`.
+
+### Profile B: Standard Python Package (`pip` / `pipx` / `uv`)
+
+```sh
+python -m pip install --no-deps conv-mesh
+# or isolated CLI install:
+pipx install conv-mesh
+uv tool install conv-mesh
+```
+
+Install from source (zero third-party runtime dependencies):
+
+```sh
+git clone https://github.com/Camila-L-Johnson/ConvMesh.git
+cd ConvMesh
+python -m pip install --no-deps .
+```
 
 ## Architecture
 
@@ -65,17 +108,17 @@ peer messaging in a single zero-dependency Python package.
 
 ## Verified 4-Axis Benchmarks
 
-Measured with `python benchmarks/run_benchmarks.py --markdown` on Windows
-AMD64 (12 CPUs, Python 3.13.13, pure-stdlib SQLite WAL, isolated temporary Git
-repositories):
+Measured with `python benchmarks/run_benchmarks.py --markdown` (`n=50`
+interleaved trials, `5` warmup trials discarded) on Windows AMD64 (12 CPUs,
+Python 3.13.13, pure-stdlib SQLite WAL, isolated temporary Git repositories):
 
 | Benchmark Axis | Metric | `conv-mesh` (Measured) | Baseline / Unguarded |
 | :--- | :--- | :--- | :--- |
-| 1. Hook Cold Start | PreToolUse P50 / P95 / P99 (`-I -S -O`) | 63.866 ms / 67.011 ms / 67.782 ms (in-proc 1.75 ms) | 67.966 ms P50 / 72.915 ms P99 default Python |
-| 2a. Lockfile OCC (`N=2..32`) | Split-brain / lost writes | 0 across `N=2..32` (329.808 ms wall @ `N=32`) | 57 lost updates across unguarded waves |
-| 2b. Drain & Worktrees | Drain violations / Parallel merges | 0 violations; 4/4 merges (2,039.81 ms avg); stale PID reaped in 16.848 ms | Uncoordinated shared tree / stale lockfile |
+| 1. Hook Cold Start | PreToolUse P50 / P95 / P99 (`-I -S -O`, `n=50`) | 48.687 ms / 53.648 ms / 55.541 ms (in-proc 1.424 ms) | 54.643 ms P50 default Python (10.9% startup reduction) |
+| 2a. Lockfile OCC (`N=2..32`) | Split-brain / lost writes | 0 across `N=2..32` (1,031.665 ms wall @ `N=32`) | 57 lost updates across unguarded waves |
+| 2b. Drain & Worktrees (`wait+merge`) | Drain violations / Parallel merges | 0 violations; 4/4 merges (1,927.452 ms avg / 3,060.979 ms total); stale PID reaped in 17.001 ms | Uncoordinated shared tree / stale lockfile |
 | 3. KV-Cache Hygiene | Prefix-preserved turns (20 turns) | 95.0% preserved (32.0 est. tokens; 1 unread-once ask) | 0.0% preserved (1,465.0 est. tokens; 97.82% reduction) |
-| 4. Fault Containment | Cascading jobs blocked on VRAM leak | 8/8 blocked (100.0%); clean recovery verified | 0/8 blocked (0.0% containment) |
+| 4. Fault Containment | Cascading jobs blocked on VRAM leak | 8/8 blocked (100.0%; premature clear rejected; recovered after clean check) | 0/8 blocked (0.0% containment) |
 
 Reproduce all four axes locally (creates and cleans up isolated temp dirs):
 
@@ -107,7 +150,7 @@ conv-mesh-hook metrics . --format markdown
 
 - **8 Stack Presets (`--preset`)**: `default`, `python-gpu`, `rust-cargo`,
   `node-monorepo`, `docker-compose`, `go-service`, `polyglot-ml`, `multi-agent`.
-- **8 IDE Targets (`--ide`)**: `"antigravity"`, `claude-code`, `"gemini-cli"`,
+- **8 IDE Targets (`--ide`)**: `antigravity`, `claude-code`, `gemini-cli`,
   `cursor`, `codex`, `goose`, `vscode`, `generic` (Windsurf, Zed, Cline,
   Roo Code, JetBrains, Neovim, Aider), plus `auto` and `all`.
 - **6 Universal Skills (`--with-skills`)**: `conv-mesh`,
@@ -200,15 +243,19 @@ and C/C++.
 ### Profile A: OS-Targeted Vendored Plugin Bundles (`-I -S -O`, `< 75 ms` Target)
 
 The OS-targeted plugin archives (`conv-mesh-plugin-win.zip` and
-`conv-mesh-plugin-unix.zip`) invoke Python directly with `-I -S -O` on
-`"${PLUGIN_ROOT}/hooks/run_hook.py"`:
+`conv-mesh-plugin-unix.zip`) invoke Python directly with `-I -S -O`:
 
-- Windows: `py -3 -I -S -O "${PLUGIN_ROOT}/hooks/run_hook.py" pretool`
-- Unix/macOS: `python3 -I -S -O "${PLUGIN_ROOT}/hooks/run_hook.py" pretool`
+- Windows hooks (`hooks.json`): `py -3 -I -S -O "./hooks/run_hook.py" pretool`
+- Unix/macOS hooks (`hooks.json`): `python3 -I -S -O "./hooks/run_hook.py" pretool`
+- MCP server (`mcp_config.json`): `py -3 -I -S -O "${PLUGIN_ROOT}/mcp/run_server.py"` (Windows) / `python3 -I -S -O "${PLUGIN_ROOT}/mcp/run_server.py"` (Unix)
 
-Skipping `site.py` (`-S`) and assertions (`-O`) avoids `console_scripts`
-wrapper hops and virtual-environment overhead, keeping cold hook startup at
-`63.866 ms` P50 (`67.782 ms` P99) on Windows AMD64.
+Hooks use relative `"./hooks/run_hook.py"` because plugin hosts execute hook
+commands with working directory set to the plugin root without interpolating
+`${PLUGIN_ROOT}` inside shell strings, whereas `mcp_config.json` expands
+`${PLUGIN_ROOT}` in `args`. Skipping `site.py` (`-S`) and assertions (`-O`)
+avoids `console_scripts` wrapper hops and virtual-environment overhead, keeping
+cold hook startup at `48.687 ms` P50 (`53.648 ms` P95 / `55.541 ms` P99; `10.9%`
+faster than `54.643 ms` default Python) on Windows AMD64.
 
 ### Profile B: Standard Python Package (`pip` / `pipx` / `uv tool`)
 
@@ -236,9 +283,16 @@ Tradeoffs for Profile B in desktop IDE hosts:
 - `docs/METRICS_REFERENCE.md`: 6-family local optimization metrics and Prometheus/OTel reference
 - `docs/IDE_INTEGRATION_MATRIX.md`: Cross-IDE config paths, wire schemas, skills, and MCP/A2A interop
 - `docs/ci_workspace_audit.yml`: Sample GitHub Actions readiness gate workflow
-- `CONTRIBUTING.md`, `SECURITY.md`, `SUPPORT.md`, `GOVERNANCE.md`, `ECOSYSTEM.md`, `FUNDING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`
+- `CONTRIBUTING.md`, `SECURITY.md`, `SUPPORT.md`, `GOVERNANCE.md`, `ECOSYSTEM.md`, `FUNDING.md`, `PATRONS.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`
+
+## Formal Verification & Research
+
+- Lean 4 proofs & Z3 SMT suite: [ConvMeshFormal](https://github.com/Camila-L-Johnson/ConvMeshFormal)
+  ([interactive blueprint](https://camila-l-johnson.github.io/ConvMeshFormal/))
+- Companion verification work: [SelfBoundingACICBF](https://github.com/Camila-L-Johnson/SelfBoundingACICBF)
 
 ## License & Citation
 
 Licensed under the Apache License, Version 2.0 (see `LICENSE`).
-For academic citation metadata (author, version, and ORCID), see `CITATION.cff`.
+For academic citation metadata (author, version, and ORCID), see `CITATION.cff`
+and `.zenodo.json`.

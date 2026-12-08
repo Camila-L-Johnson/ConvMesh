@@ -8,18 +8,18 @@ sessions on the same workstation.
 
 | `--ide` Target | Hook Config Path | MCP Config Path | `--with-skills` Target | Wire Schema |
 | :--- | :--- | :--- | :--- | :--- |
-| `"antigravity"` | `.agents/hooks.json` | `.agents/mcp_config.json` | `.agents/skills/*/SKILL.md` (6 skills) | Antigravity protojson |
+| `antigravity` | `.agents/hooks.json` (named `conv-mesh` entry) | `.agents/plugins/conv-mesh/mcp_config.json` (+ `plugin.json`) | `.agents/skills/*/SKILL.md` (6 skills) | Antigravity protojson |
 | `claude-code` | `.claude/settings.local.json` | `.mcp.json` | `.claude/skills/*/SKILL.md` (6 skills) | `hookSpecificOutput` |
-| `"gemini-cli"` | `.gemini/settings.json` | `.gemini/settings.json` | `.gemini/skills/*/SKILL.md` (6 skills) | `BeforeTool` / `AfterTool` |
-| `cursor` | `.cursor/hooks.json` (`preToolUse`, `beforeShellExecution`, `afterShellExecution`, `afterFileEdit`) | `.cursor/mcp.json` | `.cursor/rules/conv-mesh.mdc` | `beforeShellExecution` / `permission` |
-| `codex` | N/A (MCP + rules) | `.mcp.json` + `.codex/conv_mesh_mcp.toml` | `.agents/skills/*/SKILL.md` (6 skills) | `codex_session_id` |
-| `goose` | N/A (MCP + rules) | `.goose/conv_mesh_extension.yaml` | `.goosehints` (delimited block) | `goose_session_id` |
+| `gemini-cli` | `.gemini/settings.json` | `.gemini/settings.json` | `.gemini/skills/*/SKILL.md` (6 skills) | `BeforeTool` / `AfterTool` |
+| `cursor` | `.cursor/hooks.json` (`preToolUse`, `afterShellExecution`, `afterFileEdit`) | `.cursor/mcp.json` | `.cursor/rules/conv-mesh.mdc` | `preToolUse` / `permission` |
+| `codex` | N/A (MCP + rules) | `.codex/config.toml` (+ `.mcp.json`) | `.agents/skills/*/SKILL.md` (6 skills) | `codex_session_id` |
+| `goose` | N/A (MCP + rules) | Global `~/.config/goose/config.yaml` (documented snippet) | `.goosehints` (delimited block) | `goose_session_id` |
 | `vscode` | N/A (MCP + rules) | `.vscode/mcp.json` | `.github/copilot-instructions.md` (delimited block) | `vscode_session_id` |
-| `generic` | N/A (MCP + rules) | `.mcp.json` | `AGENTS.md` (delimited block) + `.agents/skills/*/SKILL.md` | `"generic"` fallback |
+| `generic` | N/A (MCP + rules) | `.mcp.json` | `AGENTS.md` (delimited block) + `.agents/skills/*/SKILL.md` | `generic` fallback |
 
-All JSON mergers preserve existing user hooks and MCP servers. Text rule blocks
-use `<!-- conv-mesh:start -->` and `<!-- conv-mesh:end -->` markers so re-runs
-update cleanly without overwriting user instructions.
+All JSON and TOML mergers preserve existing user hooks and MCP servers. Text rule
+blocks use `<!-- conv-mesh:start -->` and `<!-- conv-mesh:end -->` markers so
+re-runs update cleanly without overwriting user instructions.
 
 ## Universal Bundled Skills (Installed via `--with-skills`)
 

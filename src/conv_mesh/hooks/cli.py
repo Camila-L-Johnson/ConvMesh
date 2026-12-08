@@ -257,7 +257,7 @@ ttl_sec = 300.0
 mode = "EXCLUSIVE_DRAIN"
 command_names = ["docker", "podman"]
 script_stems = []
-arg_globs = ["compose down*", "down", "down *", "system prune*", "prune*", "restart *", "stop *"]
+arg_globs = ["compose down*", "compose *down*", "down", "down *", "system prune*", "prune*", "restart *", "stop *"]
 
 [[hooks.command_rules]]
 slot = "container_build"
@@ -265,7 +265,7 @@ ttl_sec = 180.0
 mode = "EXCLUSIVE"
 command_names = ["docker", "podman"]
 script_stems = []
-arg_globs = ["build *", "compose build*", "compose up*"]
+arg_globs = ["build", "build *", "compose build*", "compose *build*", "compose up*", "compose *up*"]
 
 [worktree]
 base_branch = "main"
@@ -311,7 +311,7 @@ arg_globs = ["*down*", "*prune*"]
 slot = "gpu"
 ttl_sec = 300.0
 mode = "EXCLUSIVE"
-command_names = ["nvidia-smi", "amd-smi", "rocm-smi", "torchrun"]
+command_names = ["torchrun", "accelerate", "deepspeed"]
 script_stems = []
 arg_globs = []
 
@@ -319,7 +319,7 @@ arg_globs = []
 slot = "build"
 ttl_sec = 180.0
 mode = "EXCLUSIVE"
-command_names = ["cargo", "turbo", "nx", "cmake"]
+command_names = ["cargo", "turbo", "nx", "cmake", "go"]
 script_stems = []
 arg_globs = ["*build*", "*check*", "*clippy*"]
 
@@ -330,6 +330,14 @@ mode = "EXCLUSIVE"
 command_names = ["pytest", "playwright"]
 script_stems = []
 arg_globs = []
+
+[[hooks.command_rules]]
+slot = "test_suite"
+ttl_sec = 180.0
+mode = "EXCLUSIVE"
+command_names = ["cargo", "go"]
+script_stems = []
+arg_globs = ["*test*", "*bench*"]
 
 [worktree]
 base_branch = "main"
@@ -368,7 +376,7 @@ ttl_sec = 180.0
 mode = "EXCLUSIVE"
 command_names = ["go"]
 script_stems = []
-arg_globs = ["test *", "*test*"]
+arg_globs = ["test", "test *", "*test*"]
 
 [[hooks.command_rules]]
 slot = "go_build"
@@ -376,7 +384,7 @@ ttl_sec = 180.0
 mode = "EXCLUSIVE"
 command_names = ["go"]
 script_stems = []
-arg_globs = ["build *", "vet *", "generate *"]
+arg_globs = ["build", "build *", "vet", "vet *", "generate", "generate *"]
 
 [worktree]
 base_branch = "main"
@@ -487,6 +495,7 @@ def _cmd_pretool(argv: Sequence[str]) -> int:
         print(json.dumps(res, indent=2, allow_nan=False))
         return 0
 
+    payload: Any = None
     try:
         payload = _read_stdin_json()
         if payload is None:
@@ -497,7 +506,12 @@ def _cmd_pretool(argv: Sequence[str]) -> int:
         print(json.dumps(out, allow_nan=False))
         return 0
     except Exception as exc:
-        print(json.dumps({"decision": "ask", "reason": f"Hook error: {exc}"}, allow_nan=False))
+        err_out = adapt_hook_output(
+            payload if isinstance(payload, dict) else {},
+            {"decision": "ask", "reason": f"Hook error: {exc}"},
+            hook_event="PreToolUse",
+        )
+        print(json.dumps(err_out, allow_nan=False))
         return 0
 
 
@@ -528,6 +542,7 @@ def _cmd_posttool(argv: Sequence[str]) -> int:
 
 def _cmd_trust(argv: Sequence[str]) -> int:
     import argparse
+    import shlex
     from pathlib import Path
     from conv_mesh.config import add_trusted_repo, load_trusted_repos, remove_trusted_repo
 
@@ -556,7 +571,19 @@ def _cmd_trust(argv: Sequence[str]) -> int:
 
     ns = parser.parse_args(list(argv))
     if ns.trust_action == "add":
-        cmds: List[List[str]] = [c.split() for c in ns.verify_cmd if c.strip()]
+        cmds: List[List[str]] = []
+        for raw_cmd in ns.verify_cmd:
+            if not str(raw_cmd or "").strip():
+                continue
+            try:
+                parts = shlex.split(str(raw_cmd), posix=(sys.platform != "win32"))
+                if sys.platform == "win32":
+                    parts = [p.strip('"') for p in parts if p.strip('"')]
+            except ValueError as exc:
+                print(json.dumps({"ok": False, "error": f"Invalid --verify-cmd syntax: {exc}"}, indent=2, allow_nan=False))
+                return 2
+            if parts:
+                cmds.append(parts)
         rec = add_trusted_repo(
             Path(ns.repo),
             data_dir=ns.data_dir,
@@ -618,7 +645,8 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="conv-mesh-hook doctor")
     parser.add_argument("repo", nargs="?", default=".")
     parser.add_argument("--data-dir", default=None)
-    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    parser.add_argument("--sync-hw", action="store_true", help="Opt-in hardware profile sync (doctor is read-only by default)")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     ns = parser.parse_args(list(argv))
 
     repo_root = Path(ns.repo).expanduser().resolve()
@@ -631,7 +659,7 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
     db_path: Optional[Path] = None
     try:
         cfg = load_config(repo_root, data_dir=ns.data_dir)
-        db_path = resolve_db_path(repo_root, config=cfg)
+        db_path = resolve_db_path(repo_root, config=cfg, ensure_exclude=False)
         cfg_dict = {
             "trusted": cfg.trusted,
             "config_path": cfg.config_path,
@@ -722,6 +750,27 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
             "Profile A plugin bundles or an absolute entrypoint path."
         )
 
+    hardware_synced = False
+    if ns.sync_hw and not config_error and db_path is not None and db_path.is_file() and db_dir_writable and db_read_ok:
+        try:
+            import conv_mesh.health as _health_mod
+
+            sync_fn = getattr(_health_mod, "sync_node_hardware_to_mesh", None)
+            if callable(sync_fn):
+                sync_res = sync_fn(
+                    repo_root,
+                    config=cfg,
+                    db_path=db_path,
+                    ttl_sec=3600.0,
+                    persist_file=True,
+                    register_db=True,
+                )
+                hardware_synced = bool(
+                    isinstance(sync_res, dict) and (sync_res.get("profile_written") or sync_res.get("db_registered"))
+                )
+        except Exception:
+            hardware_synced = False
+
     from conv_mesh.hooks.ide_installers import SUPPORTED_IDES, detect_present_ides
 
     report = {
@@ -733,6 +782,7 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
             and db_read_ok
             and not tainted_slots
         ),
+        "read_only": not bool(ns.sync_hw),
         "python_version": ".".join(str(x) for x in sys.version_info[:3]),
         "python_ok": py_ok,
         "git_ok": git_ok,
@@ -756,6 +806,7 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
             "active_slots_count": active_slots_count,
             "active_file_leases_count": active_file_leases_count,
             "gpu_probe_tool": gpu_probe_tool,
+            "hardware_synced": hardware_synced,
             "gui_path_warning": gui_path_warning,
             "available_presets": sorted(INIT_PRESETS.keys()),
             "supported_ides": list(SUPPORTED_IDES),
@@ -939,12 +990,13 @@ def _cmd_audit(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="conv-mesh-hook audit")
     parser.add_argument("repo", nargs="?", default=".")
     parser.add_argument("--data-dir", default="")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Print JSON readiness scorecard")
     parser.add_argument("--markdown", action="store_true", help="Print Markdown readiness scorecard")
     parser.add_argument("--min-score", type=int, default=0, help="CI gate: fail with exit code 1 if score < N")
     ns = parser.parse_args(list(argv))
 
     report = audit_workspace(Path(ns.repo).expanduser().resolve(), data_dir=ns.data_dir or None)
-    if ns.markdown:
+    if ns.markdown and not ns.as_json:
         sys.stdout.write(format_audit_markdown(report))
     else:
         print(json.dumps(report, indent=2, allow_nan=False))
@@ -1034,6 +1086,8 @@ def _cmd_support_bundle(argv: Sequence[str]) -> int:
         print(json.dumps(out_summary, indent=2, ensure_ascii=True, allow_nan=False))
     else:
         sys.stdout.write(str(res.get("markdown_header") or ""))
+        if res.get("path"):
+            sys.stderr.write(f"Saved diagnostic bundle to: {res['path']}\n")
     return 0 if res.get("ok") else 1
 
 

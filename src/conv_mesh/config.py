@@ -611,13 +611,20 @@ def load_config(
         import hashlib
         import tomllib
 
-        raw_bytes = cfg_path.read_bytes()
-        cfg_valid_file = True
-        if has_trust_file:
-            cfg_sha = hashlib.sha256(raw_bytes).hexdigest()
-        loaded = tomllib.loads(raw_bytes.decode("utf-8"))
-        if isinstance(loaded, dict):
-            parsed = loaded
+        try:
+            raw_bytes = cfg_path.read_bytes()
+            loaded = tomllib.loads(raw_bytes.decode("utf-8"))
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError, OSError) as exc:
+            untrusted_ignored.append(f"config_parse_error:{type(exc).__name__}")
+            sys.stderr.write(
+                f"[conv-mesh] Warning: ignoring malformed .conv_mesh.toml ({type(exc).__name__}); using passive defaults.\n"
+            )
+        else:
+            cfg_valid_file = True
+            if has_trust_file:
+                cfg_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if isinstance(loaded, dict):
+                parsed = loaded
 
     repo_key = canonical_repo_key(root)
     trust_records = load_trusted_repos(data_dir) if has_trust_file else {}
@@ -625,7 +632,8 @@ def load_config(
     is_trusted = bool(
         has_trust_file
         and trust_rec is not None
-        and bool(cfg_sha or not cfg_valid_file)
+        and cfg_valid_file
+        and bool(cfg_sha)
         and trust_rec.config_sha256 == cfg_sha
     )
 

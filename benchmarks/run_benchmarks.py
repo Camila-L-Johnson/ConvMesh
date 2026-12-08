@@ -55,7 +55,10 @@ def _cleanup_tree(path: Path) -> None:
     gc.collect()
     for _ in range(8):
         try:
-            shutil.rmtree(path, onexc=_handle_remove_readonly)
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_handle_remove_readonly)
+            else:
+                shutil.rmtree(path, onerror=_handle_remove_readonly)
             return
         except OSError:
             gc.collect()
@@ -73,7 +76,7 @@ def _percentile(values: Sequence[float], q: float) -> float:
 
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
+        ["git", "-C", str(repo), "-c", "commit.gpgsign=false", *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -87,13 +90,18 @@ def _git(repo: Path, *args: str) -> str:
 
 def _init_temp_git_repo(repo_dir: Path) -> Path:
     repo_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(repo_dir)], capture_output=True, check=True)
+    subprocess.run(
+        ["git", "init", "--template=", "-b", "main", str(repo_dir)],
+        capture_output=True,
+        check=True,
+    )
     _git(repo_dir, "config", "user.name", "Conv Mesh Bench")
     _git(repo_dir, "config", "user.email", "noreply@localhost")
+    _git(repo_dir, "config", "commit.gpgsign", "false")
     (repo_dir / "app.py").write_text("def compute(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
     (repo_dir / "Cargo.lock").write_text("version = 3\n[[package]]\nname = \"demo\"\n", encoding="utf-8")
     _git(repo_dir, "add", "app.py", "Cargo.lock")
-    _git(repo_dir, "commit", "-m", "initial commit")
+    _git(repo_dir, "commit", "--no-gpg-sign", "-m", "initial commit")
     return repo_dir
 
 
@@ -138,14 +146,19 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
     backend = SqliteLocalBackend(db_path=db_path, project_root=repo)
     backend.advisory_file_touch("app.py", "bench-axis1-session", intent_summary="warmup")
 
-    n_spawns = 5 if quick else 15
+    n_warmup = 2 if quick else 5
+    n_spawns = 5 if quick else 50
     n_inproc = 40 if quick else 200
 
-    iso_samples: List[float] = []
-    for _ in range(n_spawns):
+    def _run_spawn_once(isolated: bool) -> float:
+        cmd = (
+            [sys.executable, "-I", "-S", "-O", str(launcher), "pretool"]
+            if isolated
+            else [sys.executable, str(launcher), "pretool"]
+        )
         t0 = time.perf_counter_ns()
         proc = subprocess.run(
-            [sys.executable, "-I", "-S", "-O", str(launcher), "pretool"],
+            cmd,
             input=payload_json,
             capture_output=True,
             text=True,
@@ -157,27 +170,23 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
         )
         dt_ms = (time.perf_counter_ns() - t0) / 1e6
         if proc.returncode != 0:
-            raise RuntimeError(f"Isolated hook spawn failed: {proc.stderr}")
-        iso_samples.append(dt_ms)
+            kind = "Isolated (-I -S -O)" if isolated else "Default"
+            raise RuntimeError(f"{kind} hook spawn failed: {proc.stderr}")
+        return dt_ms
 
+    for _ in range(n_warmup):
+        _run_spawn_once(True)
+        _run_spawn_once(False)
+
+    iso_samples: List[float] = []
     std_samples: List[float] = []
-    for _ in range(n_spawns):
-        t0 = time.perf_counter_ns()
-        proc = subprocess.run(
-            [sys.executable, str(launcher), "pretool"],
-            input=payload_json,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            cwd=str(repo),
-            env=env,
-            timeout=15,
-            check=False,
-        )
-        dt_ms = (time.perf_counter_ns() - t0) / 1e6
-        if proc.returncode != 0:
-            raise RuntimeError(f"Default hook spawn failed: {proc.stderr}")
-        std_samples.append(dt_ms)
+    for trial_idx in range(n_spawns):
+        if trial_idx % 2 == 0:
+            iso_samples.append(_run_spawn_once(True))
+            std_samples.append(_run_spawn_once(False))
+        else:
+            std_samples.append(_run_spawn_once(False))
+            iso_samples.append(_run_spawn_once(True))
 
     inproc_samples: List[float] = []
     for _ in range(n_inproc):
@@ -195,6 +204,9 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
     return {
         "axis": "hook_startup_latency",
         "spawn_trials": n_spawns,
+        "warmup_trials_discarded": n_warmup,
+        "interleaved": True,
+        "flags": ["-I", "-S", "-O"],
         "inproc_trials": n_inproc,
         "profile_a_s_o_ms": {
             "p50": iso_p50,
@@ -620,7 +632,7 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
         "| Benchmark Axis | Metric | conv-mesh (Measured) | Baseline / Unguarded |",
         "| :--- | :--- | :--- | :--- |",
         (
-            f"| 1. Hook Cold Start | PreToolUse P50 / P95 (`-S -O`) | "
+            f"| 1. Hook Cold Start | PreToolUse P50 / P95 (`-I -S -O`, n={a1['spawn_trials']}) | "
             f"{a1['profile_a_s_o_ms']['p50']} ms / {a1['profile_a_s_o_ms']['p95']} ms "
             f"(in-proc {a1['inproc_pretool_ms']['p50']} ms) | "
             f"{a1['default_python_ms']['p50']} ms default Python ({a1['startup_reduction_pct']}% slower) |"
@@ -632,7 +644,7 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
             f"{a2['total_unguarded_lost_updates']} lost updates across unguarded waves |"
         ),
         (
-            f"| 2b. Drain & Worktrees | Drain violations / Parallel merges | "
+            f"| 2b. Drain & Worktrees (`wait+merge`) | Drain violations / Parallel merges | "
             f"{a2['total_drain_violations']} violations; {mq['merged_ok']}/{mq['parallel_worktrees']} "
             f"merges ({mq['mean_merge_ms']} ms avg); stale PID reaped in "
             f"{a2['stale_pid_fencing_recovery']['reap_ms']} ms | "

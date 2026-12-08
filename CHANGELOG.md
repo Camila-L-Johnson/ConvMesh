@@ -18,23 +18,33 @@ All notable changes to `conv-mesh` are documented in this file.
 - **Offline Maintainer Triage & `ConvMeshSpec` Trace Replay (`conv-mesh-triage`)**:
   - Added pure-stdlib offline CLI `conv-mesh-triage <bundle.json> [--markdown]`
     validating `conv-mesh-diag/v1`, classifying into 5 actionable remediation
-    buckets, and replaying `protocol_events` against core `ConvMeshSpec` safety
-    properties (`thm1..thm11b`).
+    buckets, and replaying `protocol_events` against `ConvMeshSpec` runtime
+    safety properties (`thm1..thm10`), paired with static/Z3-verified
+    properties (`thm11a_two_tier_trust_pin_execution_safety`,
+    `thm11b_zero_code_ast_scrub_noninterference`).
 - **Generic IDE Target (`--ide generic`) & Cursor `preToolUse`**:
   - Added `--ide generic` emitting bare `.mcp.json` plus an idempotent
     delimited `AGENTS.md` block for Windsurf, Zed, Cline, Roo Code, JetBrains,
     Neovim, and Aider.
   - Added synchronous `preToolUse` hook binding alongside
     `beforeShellExecution` and `afterFileEdit` for Cursor.
+- **Profile A Bundle Completeness & Standalone Packaging**:
+  - Switched `plugin_bundle/hooks.{win,unix}.json` to relative
+    `./hooks/run_hook.py` for verbatim `cmd /c` and `sh -c` execution, added
+    `-I -S` isolation flags to `plugin_bundle/mcp_config.{win,unix}.json`,
+    added `plugin_bundle/assets/logo.svg` and marketplace metadata in
+    `plugin.json`, bundled `SECURITY.md`, `CHANGELOG.md`, and `SUPPORT.md` in
+    Profile A plugin ZIPs, and added `scripts/build_plugin_zips.py`.
 - **Community Support Charter & Static Zero-Egress CI Guard**:
-  - Added `SUPPORT.md` and `.github/ISSUE_TEMPLATE/diagnostic_ast_log.yml`
-    alongside static AST verification (`test_zero_outbound_network.py`).
+  - Added `SUPPORT.md`, `PATRONS.md`, `.zenodo.json`, `MANIFEST.in`,
+    `.gitattributes`, and `.github/ISSUE_TEMPLATE/diagnostic_ast_log.yml`
+    alongside static AST verification (`tests/test_standalone_ci.py`).
 
 ## 1.1.0
 
 ### Added
 - **Cross-IDE Wire Adapters & Installers**: Expanded hook protocol support to
-  7 hosts (`"antigravity"`, `claude-code`, `"gemini-cli"`, `cursor`, `codex`,
+  7 hosts (`antigravity`, `claude-code`, `gemini-cli`, `cursor`, `codex`,
   `goose`, `vscode`) plus non-destructive `conv-mesh-hook init --ide <auto|all|...>`
   and `--dry-run`.
 - **6-Skill Universal Multi-Agent Pack (`--with-skills`)**: Bundled 6

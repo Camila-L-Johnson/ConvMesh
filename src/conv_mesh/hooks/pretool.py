@@ -516,9 +516,9 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
                 ).fetchone()[0]
                 or 0
             )
-            heal_conn.execute("COMMIT")
             if rem == 0:
-                _unlink_mailbox_sidecar_quiet(db_path)
+                _unlink_mailbox_sidecar_quiet(db_path, expected_mtime_ns=before_mtime_ns)
+            heal_conn.execute("COMMIT")
         except Exception:
             if heal_conn is not None and heal_conn.in_transaction:
                 try:
@@ -538,12 +538,14 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
 
     mark_ids = [m["msg_id"] for m in unread[:3]]
     rw_conn: Optional[sqlite3.Connection] = None
+    delivered_ok = False
     try:
         rw_conn = sqlite3.connect(str(db_path), timeout=2.0, isolation_level=None)
         rw_conn.execute("PRAGMA busy_timeout=2000;")
         rw_conn.execute("BEGIN IMMEDIATE")
         _mark_mailbox_delivered_in_tx(rw_conn, mark_ids, clean_cid, cur_ns)
         rw_conn.execute("COMMIT")
+        delivered_ok = True
     except Exception:
         if rw_conn is not None and rw_conn.in_transaction:
             try:
@@ -556,6 +558,25 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
                 rw_conn.close()
             except Exception:
                 pass
+    if delivered_ok and os.environ.get("CONV_MESH_DIAG_CAPTURE", "0").strip().lower() in ("1", "true", "yes", "on"):
+        try:
+            from conv_mesh.diag import record_diag_event
+
+            record_diag_event(
+                db_path,
+                "protocol_event",
+                {
+                    "actor_id": clean_cid,
+                    "resource_kind": "mailbox",
+                    "resource_id": str(mark_ids[0]) if mark_ids else "mailbox",
+                    "op": "mailbox_wakeup",
+                    "batch_count": len(mark_ids),
+                    "decision": "allow",
+                    "reason_code": "MAILBOX_WAKEUP_DELIVERED",
+                },
+            )
+        except Exception:
+            pass
     return _format_mailbox_wakeup_advisory(unread)
 
 
@@ -744,7 +765,13 @@ def _fast_sqlite_advisory_touch(
     cur_ns = time.time_ns()
     ttl_ns = max(1, int(float(ttl_sec) * 1e9))
     exp_ns = min(_SQLITE_INT64_MAX, cur_ns + ttl_ns)
-    sidecar_exists = active_wakeup and Path(f"{db_path}.mailbox_open").is_file()
+    sidecar_mtime_ns: Optional[int] = None
+    if active_wakeup:
+        try:
+            sidecar_mtime_ns = int(os.stat(f"{db_path}.mailbox_open").st_mtime_ns)
+        except OSError:
+            sidecar_mtime_ns = None
+    sidecar_exists = sidecar_mtime_ns is not None
     if not sidecar_exists:
         min_rem_ns = max(1, int(ttl_ns * 0.75))
         ro_conn: Optional[sqlite3.Connection] = None
@@ -765,11 +792,12 @@ def _fast_sqlite_advisory_touch(
                 p_str = str(r_path or "")
                 o_str = str(r_owner or "")
                 if p_str == rel_path:
-                    target_row = (o_str, str(r_intent or "unspecified"), int(r_exp or 0))
+                    target_row = (o_str, str(r_intent or ""), int(r_exp or 0))
                 elif release_prior and o_str == owner_cid and not _is_hard_exclusive_manifest(p_str, manifests):
                     has_other_advisory = True
             if target_row is not None:
-                t_owner, t_intent, t_exp = target_row
+                t_owner, t_intent_raw, t_exp = target_row
+                t_intent = t_intent_raw or "unspecified"
                 if t_owner != owner_cid:
                     notice = (
                         f"[CONV_MESH_COLLISION] Shared file '{rel_path}' is actively edited by "
@@ -782,7 +810,7 @@ def _fast_sqlite_advisory_touch(
                         "peer_cid": t_owner,
                         "peer_intent": t_intent,
                     }
-                if (t_exp - cur_ns) >= min_rem_ns and not has_other_advisory:
+                if (t_exp - cur_ns) >= min_rem_ns and not has_other_advisory and t_intent_raw == str(intent_summary or ""):
                     return {"decision": "allow", "shared_collision": False}
         except sqlite3.Error:
             pass
@@ -806,8 +834,19 @@ def _fast_sqlite_advisory_touch(
         mailbox_advisory = ""
         should_unlink_sidecar = False
         if active_wakeup:
-            unread, saw_zero_open = _extract_unread_mailbox_from_conn(conn, owner_cid, cur_ns, db_path=db_path)
-            if saw_zero_open:
+            if sidecar_mtime_ns is None:
+                try:
+                    sidecar_mtime_ns = int(os.stat(f"{db_path}.mailbox_open").st_mtime_ns)
+                except OSError:
+                    sidecar_mtime_ns = None
+            unread, saw_zero_open = _extract_unread_mailbox_from_conn(
+                conn,
+                owner_cid,
+                cur_ns,
+                db_path=db_path,
+                sidecar_mtime_ns=sidecar_mtime_ns,
+            )
+            if saw_zero_open and sidecar_mtime_ns is not None:
                 should_unlink_sidecar = True
             elif unread:
                 try:
@@ -822,9 +861,9 @@ def _fast_sqlite_advisory_touch(
                 f"[CONV_MESH_COLLISION] Shared file '{rel_path}' is actively edited by "
                 f"'{row_owner}' (intent={row_intent})."
             )
-            conn.execute("COMMIT")
             if should_unlink_sidecar:
-                _unlink_mailbox_sidecar_quiet(db_path)
+                _unlink_mailbox_sidecar_quiet(db_path, expected_mtime_ns=sidecar_mtime_ns)
+            conn.execute("COMMIT")
             return {
                 "decision": "allow",
                 "additionalContext": notice,
@@ -878,9 +917,9 @@ def _fast_sqlite_advisory_touch(
                         "DELETE FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ? AND owner_cid = ?",
                         (worktree_id, prp, owner_cid),
                     )
-        conn.execute("COMMIT")
         if should_unlink_sidecar:
-            _unlink_mailbox_sidecar_quiet(db_path)
+            _unlink_mailbox_sidecar_quiet(db_path, expected_mtime_ns=sidecar_mtime_ns)
+        conn.execute("COMMIT")
         return {
             "decision": "allow",
             "additionalContext": "",

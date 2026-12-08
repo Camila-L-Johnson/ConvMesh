@@ -394,6 +394,7 @@ def _has_reparse_conv_mesh_storage(common_dir: Path) -> bool:
         cm_dir / "mesh.db-wal",
         cm_dir / "mesh.db-shm",
         cm_dir / "mesh.db.mailbox_open",
+        cm_dir / "hardware_profile.json",
     )
     try:
         if any(_is_reparse_point(t) for t in targets):

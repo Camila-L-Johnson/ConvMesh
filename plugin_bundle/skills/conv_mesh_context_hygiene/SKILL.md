@@ -46,3 +46,5 @@ conv-mesh-hook metrics . --format markdown
 
 Target `prefix_preserved_turns_pct >= 90%` on steady-state sessions and keep
 `conv-mesh-hook audit .` green on the `instruction_prompt_budget` check.
+Profile A plugin fallback (without `pip install`): use `mesh_status` or
+`python -I -S -O "$PLUGIN_ROOT/hooks/run_hook.py" metrics . --format markdown`.

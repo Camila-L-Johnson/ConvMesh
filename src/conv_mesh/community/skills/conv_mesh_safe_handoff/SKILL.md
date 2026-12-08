@@ -46,8 +46,10 @@ Body:
 
 When handing off to an Agent2Agent (A2A) aware local tool with
 `CONV_MESH_ENABLE_A2A_BRIDGE=1`, generate the live capability card via
-`conv-mesh-hook a2a-card .` and translate mailbox handoff entries losslessly
-using `mailbox_message_to_a2a_task()` and `a2a_task_to_mailbox_ask()`.
+`conv-mesh-hook a2a-card .` (Profile A fallback:
+`python -I -S -O "$PLUGIN_ROOT/hooks/run_hook.py" a2a-card .`) and translate
+mailbox handoff entries losslessly using `mailbox_message_to_a2a_task()` and
+`a2a_task_to_mailbox_ask()`.
 
 ## 4. Receiving a Handoff
 

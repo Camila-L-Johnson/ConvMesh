@@ -46,6 +46,68 @@ _HOOK_CONFIG_CANDIDATES: Tuple[str, ...] = (
     ".cursor/hooks.json",
 )
 
+_MCP_CONFIG_CANDIDATES: Tuple[str, ...] = (
+    ".mcp.json",
+    ".agents/plugins/conv-mesh/mcp_config.json",
+    ".gemini/settings.json",
+    ".cursor/mcp.json",
+    ".vscode/mcp.json",
+    ".codex/config.toml",
+)
+
+_GPU_PROBE_DISABLED_VALUES = frozenset({"off", "0", "false", "none", "no"})
+_ML_GPU_TOKENS = (
+    "torch",
+    "pytorch",
+    "deepspeed",
+    "accelerate",
+    "cuda",
+    "rocm",
+    "triton",
+    "jax",
+    "tensorflow",
+    "cupy",
+    "vllm",
+    "bitsandbytes",
+    "onnxruntime-gpu",
+    "nvidia-cuda",
+)
+_ML_GPU_MANIFEST_FILES: Tuple[str, ...] = (
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "environment.yml",
+    "Dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+)
+
+
+def _repo_has_ml_gpu_manifest(repo_root: Path) -> bool:
+    root = Path(repo_root).expanduser().resolve()
+    for rel in _ML_GPU_MANIFEST_FILES:
+        fp = root / rel
+        if not fp.is_file():
+            continue
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="ignore").lower()
+        except OSError:
+            continue
+        if any(tok in txt for tok in _ML_GPU_TOKENS):
+            return True
+    return False
+
+
+def _is_gpu_probe_enabled_env() -> Optional[bool]:
+    raw = os.environ.get("CONV_MESH_GPU_PROBE", "").strip().lower()
+    if not raw:
+        return None
+    return raw not in _GPU_PROBE_DISABLED_VALUES
+
 
 def detect_repo_stacks(repo_root: Path, *, has_gpu_cli: Optional[bool] = None) -> List[str]:
     """Auto-detect programming and infrastructure stacks present in repo_root."""
@@ -65,16 +127,9 @@ def detect_repo_stacks(repo_root: Path, *, has_gpu_cli: Optional[bool] = None) -
 
     gpu_flag = has_gpu_cli
     if gpu_flag is None:
-        gpu_flag = any(bool(shutil.which(cmd)) for cmd in ("nvidia-smi", "amd-smi", "rocm-smi"))
-    if not gpu_flag:
-        pp = root / "pyproject.toml"
-        if pp.is_file():
-            try:
-                txt = pp.read_text(encoding="utf-8", errors="ignore").lower()
-                if any(tok in txt for tok in ("torch", "deepspeed", "accelerate", "cuda", "rocm")):
-                    gpu_flag = True
-            except OSError:
-                pass
+        gpu_flag = _repo_has_ml_gpu_manifest(root)
+    elif not gpu_flag and _repo_has_ml_gpu_manifest(root):
+        gpu_flag = True
     if gpu_flag:
         stacks.append("gpu")
     return stacks
@@ -169,10 +224,11 @@ def audit_workspace(
     git_info = resolve_git_common_dir(root)
     git_ok, git_ver, git_msg = check_git_version(root)
 
+    repo_has_ml_gpu = _repo_has_ml_gpu_manifest(root)
     gpu_tool = ""
     if gpu_probe_tool_override is not None:
         gpu_tool = str(gpu_probe_tool_override).strip()
-    else:
+    elif repo_has_ml_gpu:
         for cand in ("nvidia-smi", "amd-smi", "rocm-smi"):
             if shutil.which(cand):
                 gpu_tool = cand
@@ -331,7 +387,8 @@ def audit_workspace(
         c6_detail = "No local GPU CLI (nvidia-smi/amd-smi/rocm-smi) detected; CPU-only mode nominal."
     else:
         has_hg = len(cfg.health_gated_slots) > 0
-        has_probe_env = bool(os.environ.get("CONV_MESH_GPU_PROBE", "").strip())
+        probe_env_flag = _is_gpu_probe_enabled_env()
+        has_probe_env = bool(probe_env_flag) if probe_env_flag is not None else False
         if has_hg and has_probe_env:
             c6_pts, c6_status = 10, "pass"
             c6_detail = f"GPU CLI '{gpu_tool}' guarded by health_gated slots and CONV_MESH_GPU_PROBE."

@@ -1,0 +1,39 @@
+{
+  "title": "conv-mesh: Zero-Dependency Cross-IDE, Model-Agnostic Concurrency Control for Multi-Agent Coding Environments",
+  "description": "Zero-dependency Python 3.11+ local and multi-node concurrency control plane for parallel coding agents across heterogeneous IDEs and foundation models.",
+  "upload_type": "software",
+  "license": "Apache-2.0",
+  "version": "1.1.1",
+  "publication_date": "2026-12-08",
+  "creators": [
+    {
+      "name": "Johnson, Camila L.",
+      "orcid": "0009-0000-3565-9014"
+    }
+  ],
+  "keywords": [
+    "multi-agent systems",
+    "concurrency control",
+    "model context protocol",
+    "agent2agent protocol",
+    "git worktrees",
+    "optimistic concurrency control"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/Camila-L-Johnson/ConvMesh",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://github.com/Camila-L-Johnson/ConvMeshFormal",
+      "relation": "isDocumentedBy",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://camila-l-johnson.github.io/ConvMeshFormal/",
+      "relation": "isDocumentedBy",
+      "scheme": "url"
+    }
+  ]
+}

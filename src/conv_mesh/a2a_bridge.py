@@ -11,8 +11,11 @@ import os
 import time
 import urllib.parse
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+from conv_mesh import __version__ as _PKG_VERSION
 
 A2A_PROTOCOL_VERSION = "0.3.0"
 A2A_AGENT_CARD_URI = "a2a://conv-mesh/agent-card.json"
@@ -85,7 +88,7 @@ def build_local_agent_card(
     project_root: Optional[Path | str] = None,
     *,
     node_id: Optional[str] = None,
-    version: str = "1.1.1",
+    version: Optional[str] = None,
     transport_url: str = "stdio://conv-mesh-mcp",
     active_peers: Optional[Sequence[Mapping[str, Any]]] = None,
     active_slots: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -113,7 +116,8 @@ def build_local_agent_card(
         eff_node = "local"
 
     clean_url = _clean_ascii(transport_url or "stdio://conv-mesh-mcp", max_len=160)
-    if urllib.parse.urlparse(clean_url).scheme.lower() in ("http", "https"):
+    parsed_url = urllib.parse.urlparse(clean_url)
+    if parsed_url.scheme.lower() != "stdio" or not parsed_url.netloc:
         clean_url = "stdio://conv-mesh-mcp"
 
     peers_out = _sanitize_peer_rows(active_peers)
@@ -128,12 +132,25 @@ def build_local_agent_card(
             "and cross-session peer mailbox routing."
         ),
         "url": clean_url,
-        "version": _clean_ascii(version or "1.1.1", max_len=32),
-        "preferredTransport": "MCP-STDIO",
+        "version": _clean_ascii(version or _PKG_VERSION, max_len=32),
+        "preferredTransport": "JSONRPC",
         "capabilities": {
             "streaming": False,
             "pushNotifications": False,
             "stateTransitionHistory": True,
+            "extensions": {
+                "conv_mesh": {
+                    "node_id": eff_node,
+                    "repo_hash": eff_repo_hash,
+                    "worktree_id": eff_wt,
+                    "transport_backend": _clean_ascii(transport_backend or "sqlite", max_len=24),
+                    "active_peer_count": len(peers_out),
+                    "active_slot_count": len(slots_out),
+                    "active_peers": peers_out,
+                    "active_slots": slots_out,
+                    "a2a_bridge_enabled": is_a2a_bridge_enabled(),
+                }
+            },
         },
         "defaultInputModes": ["application/json", "text/plain"],
         "defaultOutputModes": ["application/json", "text/plain"],
@@ -175,19 +192,6 @@ def build_local_agent_card(
                 "tags": ["mailbox", "a2a", "messaging"],
             },
         ],
-        "extensions": {
-            "conv_mesh": {
-                "node_id": eff_node,
-                "repo_hash": eff_repo_hash,
-                "worktree_id": eff_wt,
-                "transport_backend": _clean_ascii(transport_backend or "sqlite", max_len=24),
-                "active_peer_count": len(peers_out),
-                "active_slot_count": len(slots_out),
-                "active_peers": peers_out,
-                "active_slots": slots_out,
-                "a2a_bridge_enabled": is_a2a_bridge_enabled(),
-            }
-        },
     }
 
 
@@ -245,12 +249,16 @@ def mailbox_message_to_a2a_task(msg: Mapping[str, Any]) -> Dict[str, Any]:
             }
         )
 
+    eff_ns = answered_ns if answered_ns > 0 else (created_ns or time.time_ns())
+    dt = datetime.fromtimestamp(eff_ns / 1_000_000_000.0, tz=timezone.utc)
+    iso_timestamp = dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond:06d}Z"
+
     return {
         "id": msg_id,
         "contextId": from_cid or to_cid or "local",
         "status": {
             "state": a2a_state,
-            "timestampNs": answered_ns if answered_ns > 0 else (created_ns or time.time_ns()),
+            "timestamp": iso_timestamp,
         },
         "history": history,
         "artifacts": artifacts,
@@ -352,7 +360,7 @@ def export_live_agent_card(
     *,
     db_path: Optional[Path | str] = None,
     data_dir: Optional[Path | str] = None,
-    version: str = "1.1.1",
+    version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Read local mesh status without mutating SQLite and return a live Agent Card."""
     from conv_mesh.config import load_config
@@ -401,7 +409,7 @@ def export_live_agent_card(
     return build_local_agent_card(
         project_root=root,
         node_id=get_local_node_id(cfg),
-        version=version,
+        version=version or _PKG_VERSION,
         active_peers=list(peer_cids.values()),
         active_slots=active_slots,
         transport_backend=cfg.transport_backend,

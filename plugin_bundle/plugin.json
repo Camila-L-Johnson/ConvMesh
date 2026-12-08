@@ -3,8 +3,12 @@
   "displayName": "Conv Mesh",
   "version": "1.1.1",
   "description": "Zero-dependency cross-conversation coordination core, lifecycle hook harness, Git worktree merge queue, async peer mailbox, and 4-panel MCP App side pane.",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/Camila-L-Johnson/ConvMesh",
+  "repository": "https://github.com/Camila-L-Johnson/ConvMesh",
   "author": {
-    "name": "Conv Mesh Contributors"
+    "name": "Camila L. Johnson",
+    "url": "https://github.com/Camila-L-Johnson"
   },
   "suggestedPrompts": [
     "Open the Conv Mesh panel with mesh_open_panel to inspect compute slots, worktrees, peer mailbox, and metrics",

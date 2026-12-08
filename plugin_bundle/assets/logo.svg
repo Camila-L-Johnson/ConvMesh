@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Conv Mesh Logo">
+  <defs>
+    <linearGradient id="cm-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="cm-accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="24" fill="url(#cm-bg)" stroke="#334155" stroke-width="3"/>
+  <g stroke="url(#cm-accent)" stroke-width="5" stroke-linecap="round" fill="none">
+    <line x1="34" y1="38" x2="94" y2="38"/>
+    <line x1="34" y1="38" x2="64" y2="90"/>
+    <line x1="94" y1="38" x2="64" y2="90"/>
+    <line x1="64" y1="60" x2="34" y2="38"/>
+    <line x1="64" y1="60" x2="94" y2="38"/>
+    <line x1="64" y1="60" x2="64" y2="90"/>
+  </g>
+  <circle cx="34" cy="38" r="10" fill="#38bdf8" stroke="#0f172a" stroke-width="3"/>
+  <circle cx="94" cy="38" r="10" fill="#38bdf8" stroke="#0f172a" stroke-width="3"/>
+  <circle cx="64" cy="90" r="10" fill="#22c55e" stroke="#0f172a" stroke-width="3"/>
+  <circle cx="64" cy="60" r="12" fill="#f8fafc" stroke="#0f172a" stroke-width="3"/>
+</svg>

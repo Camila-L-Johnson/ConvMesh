@@ -4,7 +4,8 @@ message: "If you use conv-mesh, its benchmark suite, or its protocol specificati
 type: software
 license: Apache-2.0
 version: "1.1.1"
-date-released: "2026-12-07"
+date-released: "2026-12-08"
+url: "https://github.com/Camila-L-Johnson/ConvMesh"
 repository-code: "https://github.com/Camila-L-Johnson/ConvMesh"
 authors:
   - family-names: "Johnson"
@@ -28,3 +29,21 @@ abstract: >-
   post-release health verification, prompt-cache-preserving unread-once peer
   mailboxes, two-tier SHA-256 trust-pinned repository configuration, and an
   opt-in local Agent2Agent (A2A) discovery and mailbox interop bridge.
+references:
+  - type: software
+    title: "ConvMeshFormal: Machine-Checked Lean 4 and Z3 Verification for conv-mesh"
+    authors:
+      - family-names: "Johnson"
+        given-names: "Camila L."
+        orcid: "https://orcid.org/0009-0000-3565-9014"
+    repository-code: "https://github.com/Camila-L-Johnson/ConvMeshFormal"
+    url: "https://camila-l-johnson.github.io/ConvMeshFormal/"
+    license: Apache-2.0
+  - type: software
+    title: "SelfBoundingACICBF: Formally Verified Self-Bounding ACI Control Barrier Functions"
+    authors:
+      - family-names: "Johnson"
+        given-names: "Camila L."
+        orcid: "https://orcid.org/0009-0000-3565-9014"
+    repository-code: "https://github.com/Camila-L-Johnson/SelfBoundingACICBF"
+    license: Apache-2.0

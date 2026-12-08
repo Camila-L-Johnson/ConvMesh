@@ -94,11 +94,16 @@ def _touch_mailbox_sidecar(db_path: Path, exp_ns: int) -> None:
         pass
 
 
-def _unlink_mailbox_sidecar(db_path: Path) -> None:
+def _unlink_mailbox_sidecar(db_path: Path, expected_mtime_ns: Optional[int] = None) -> None:
     try:
         sidecar = _mailbox_sidecar_path(db_path)
-        if sidecar.exists():
-            sidecar.unlink()
+        if not sidecar.exists():
+            return
+        if expected_mtime_ns is not None:
+            st = sidecar.stat()
+            if int(st.st_mtime_ns) != int(expected_mtime_ns):
+                return
+        sidecar.unlink()
     except OSError:
         pass
 
@@ -367,8 +372,8 @@ def ask_peer(
                 exp_ns,
             ),
         )
-        conn.execute("COMMIT")
         _touch_mailbox_sidecar(resolved_db, exp_ns)
+        conn.execute("COMMIT")
     except Exception:
         if conn is not None and conn.in_transaction:
             try:
@@ -425,6 +430,13 @@ def answer_peer(
     conn: Optional[sqlite3.Connection] = None
     try:
         conn = _open_rw_conn(resolved_db)
+        before_mtime_ns: Optional[int] = None
+        try:
+            sidecar = _mailbox_sidecar_path(resolved_db)
+            if sidecar.exists():
+                before_mtime_ns = int(sidecar.stat().st_mtime_ns)
+        except OSError:
+            before_mtime_ns = None
         row = conn.execute("SELECT * FROM mesh_mailbox WHERE msg_id = ?", (clean_mid,)).fetchone()
         if row is None:
             conn.execute("ROLLBACK")
@@ -483,9 +495,9 @@ def answer_peer(
             ).fetchone()[0]
             or 0
         )
-        conn.execute("COMMIT")
         if rem_open == 0:
-            _unlink_mailbox_sidecar(resolved_db)
+            _unlink_mailbox_sidecar(resolved_db, expected_mtime_ns=before_mtime_ns)
+        conn.execute("COMMIT")
         return {
             "ok": True,
             "enabled": True,

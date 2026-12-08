@@ -47,7 +47,12 @@ from conv_mesh import __version__ as _PKG_VERSION
 
 SERVER_NAME = "conv-mesh"
 SERVER_VERSION = _PKG_VERSION
-PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS: Tuple[str, ...] = (
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
+PROTOCOL_VERSION = "2025-06-18"
 MAX_WORKERS = 8
 MAX_WAITER_WORKERS = 4
 MAX_STDIN_LINE_BYTES = 4 * 1024 * 1024
@@ -283,7 +288,6 @@ class McpSession:
         self.declared_roots: List[Path] = []
         self.active_workspace: Optional[Path] = None
         self.workspace_lru: OrderedDict[str, Dict[str, Any]] = OrderedDict()
-        self.subscribed_uris: Set[str] = set()
 
         self._next_req_id: int = 1
         self._pending: Dict[Any, Tuple[threading.Event, Dict[str, Any]]] = {}
@@ -621,13 +625,14 @@ def _resolve_session_db_and_backend(
     args: Optional[Dict[str, Any]] = None,
     *,
     set_active_ws: bool = False,
+    ensure_exclude: bool = True,
 ) -> Tuple[Path, ConvMeshConfig, Path, MeshBackend, HealthProvider]:
     eff_root, cfg = session.resolve_workspace(args, set_active=set_active_ws)
     explicit_db: Optional[Path] = None
     if isinstance(args, dict) and args.get("db_path") is not None:
         raw_db = _parse_required_str(args.get("db_path"), "db_path")
         explicit_db = session.validate_subpath(raw_db, eff_root, param_name="db_path")
-    db_path = resolve_db_path(eff_root, db_path=explicit_db, config=cfg, ensure_exclude=True)
+    db_path = resolve_db_path(eff_root, db_path=explicit_db, config=cfg, ensure_exclude=ensure_exclude)
 
     hp: HealthProvider = create_default_health_provider(config=cfg)
     if cfg.trusted and cfg.health_provider:
@@ -638,11 +643,13 @@ def _resolve_session_db_and_backend(
         except Exception:
             pass
 
+    eff_prefix = str(getattr(cfg, "table_prefix", "mesh_") or "mesh_").strip() or "mesh_"
     backend = create_mesh_backend(
         db_path=db_path,
         project_root=eff_root,
         config=cfg,
         health_provider=hp,
+        table_prefix=eff_prefix,
     )
     return eff_root, cfg, db_path, backend, hp
 
@@ -748,9 +755,13 @@ def _compute_snapshot_digest(db_snap: Dict[str, Any], ws_root: Path) -> str:
     return hashlib.sha256(json.dumps(summary, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()[:16]
 
 
-def _list_worktrees_safe(project_root: Path) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+def _list_worktrees_safe(
+    project_root: Path,
+    *,
+    health_provider: Optional[HealthProvider] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     try:
-        specs = list_worktrees(project_root=project_root)
+        specs = list_worktrees(project_root=project_root, health_provider=health_provider)
     except Exception as exc:
         return [], f"worktree list error: {exc}"
     out: List[Dict[str, Any]] = []
@@ -762,6 +773,97 @@ def _list_worktrees_safe(project_root: Path) -> Tuple[List[Dict[str, Any]], Opti
     return out, None
 
 
+def _has_selectable_workspace(session: McpSession, args: Optional[Dict[str, Any]]) -> bool:
+    if isinstance(args, dict) and args.get("project_root") is not None:
+        return True
+    session._wait_for_roots_sync(timeout_sec=2.0)
+    with session._lock:
+        if session.client_supports_roots and not session._allowed_roots_locked():
+            return False
+    return True
+
+
+def _build_unselected_workspace_snapshot(
+    session: McpSession,
+    *,
+    cid: str = "",
+    epoch_only: bool = False,
+) -> Dict[str, Any]:
+    now_ns = time.time_ns()
+    if epoch_only:
+        return {
+            "ok": True,
+            "epoch_only": True,
+            "schema_version": 1,
+            "workspace_selected": False,
+            "workspace_root": "",
+            "workspaces": session.list_workspaces(),
+            "generated_ns": now_ns,
+            "change_digest": "no-workspace",
+        }
+    local_node = capture_node_health_snapshot(node_id=get_local_node_id(None), config=None, now_ns=now_ns)
+    return {
+        "ok": True,
+        "schema_version": 1,
+        "server_name": SERVER_NAME,
+        "server_version": SERVER_VERSION,
+        "workspace_selected": False,
+        "workspace_root": "",
+        "workspaces": session.list_workspaces(),
+        "db_path": "",
+        "db_exists": False,
+        "worktree_id": "",
+        "generated_ns": now_ns,
+        "viewer_cid": cid,
+        "change_digest": "no-workspace",
+        "config": {
+            "trusted": False,
+            "slot_policy": "open",
+            "transport_backend": "sqlite",
+            "base_branch": "main",
+            "hierarchies": {},
+        },
+        "slots": [],
+        "slot_holders": [],
+        "waiters": [],
+        "tainted_slots": [],
+        "node_health": {
+            "decision": "ALLOW",
+            "allowed": True,
+            "local_node": local_node.to_dict(),
+            "nodes": [],
+        },
+        "manifests": [],
+        "advisory_files": [],
+        "worktrees": [],
+        "worktrees_error": None,
+        "merge_queue": [],
+        "mailbox": [],
+        "mailbox_open_count": 0,
+        "live_peers": {"peers": [], "active_top_level_cids": []},
+        "metrics": {
+            "slots_total": 0,
+            "slots_held": 0,
+            "slots_tainted": 0,
+            "slots_live_pid": 0,
+            "waiters_active": 0,
+            "manifests_locked": 0,
+            "advisory_files_active": 0,
+            "worktrees_total": 0,
+            "worktrees_linked": 0,
+            "merge_queue_total": 0,
+            "merge_queue_merged": 0,
+            "merge_queue_conflicts": 0,
+            "merge_queue_gate_failed": 0,
+            "merge_pass_rate_pct": 100.0,
+            "mailbox_open": 0,
+            "mailbox_answered": 0,
+            "peers_active": 0,
+            "peers_total": 0,
+        },
+    }
+
+
 def _build_snapshot_payload(
     session: McpSession,
     *,
@@ -771,8 +873,10 @@ def _build_snapshot_payload(
     max_items: int = 25,
     set_active_ws: bool = False,
 ) -> Dict[str, Any]:
+    if not _has_selectable_workspace(session, args):
+        return _build_unselected_workspace_snapshot(session, cid=cid, epoch_only=False)
     eff_root, cfg, db_path, backend, _hp = _resolve_session_db_and_backend(
-        session, args, set_active_ws=set_active_ws
+        session, args, set_active_ws=set_active_ws, ensure_exclude=False
     )
     now_ns = time.time_ns()
     mesh_snap = backend.status_snapshot(now_ns=now_ns)
@@ -793,7 +897,7 @@ def _build_snapshot_payload(
         mailbox_items = mb_res.get("messages", []) if isinstance(mb_res, dict) else []
 
     local_node = capture_node_health_snapshot(node_id=get_local_node_id(cfg), config=cfg, now_ns=now_ns)
-    wt_list, wt_err = _list_worktrees_safe(eff_root) if include_worktrees else ([], None)
+    wt_list, wt_err = _list_worktrees_safe(eff_root, health_provider=_hp) if include_worktrees else ([], None)
     eff_prefix = str(getattr(cfg, "table_prefix", "mesh_") or "mesh_").strip() or "mesh_"
     live_peers = discover_live_peers(
         db_path=db_path,
@@ -839,6 +943,7 @@ def _build_snapshot_payload(
         "schema_version": 1,
         "server_name": SERVER_NAME,
         "server_version": SERVER_VERSION,
+        "workspace_selected": True,
         "workspace_root": str(eff_root).replace("\\", "/"),
         "workspaces": session.list_workspaces(),
         "db_path": str(db_path).replace("\\", "/"),
@@ -1207,9 +1312,11 @@ def _handle_poll_inbox(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
 
 
 def _handle_status(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
-    eff_root, cfg, db_path, backend, _hp = _resolve_session_db_and_backend(session, args)
-    cid = _parse_optional_str(args.get("cid"), "cid")
     reap_expired = _parse_bool(args.get("reap_expired"), False, "reap_expired")
+    eff_root, cfg, db_path, backend, _hp = _resolve_session_db_and_backend(
+        session, args, ensure_exclude=bool(reap_expired)
+    )
+    cid = _parse_optional_str(args.get("cid"), "cid")
     include_idle_peers = _parse_bool(args.get("include_idle_peers"), False, "include_idle_peers")
 
     reap_res = backend.reap_expired() if reap_expired else None
@@ -1415,6 +1522,7 @@ def _handle_mesh_worktree(session: McpSession, args: Dict[str, Any]) -> Tuple[Di
         )
 
     eff_root, cfg, db_path, backend, hp = _resolve_session_db_and_backend(session, args)
+    eff_prefix = str(getattr(cfg, "table_prefix", "mesh_") or "mesh_").strip() or "mesh_"
     raw_wt_root = _parse_optional_str(args.get("worktree_root"), "worktree_root")
     eff_wt_root: Optional[Path] = (
         session.validate_subpath(raw_wt_root, eff_root, param_name="worktree_root", path_kind="worktree")
@@ -1423,7 +1531,7 @@ def _handle_mesh_worktree(session: McpSession, args: Dict[str, Any]) -> Tuple[Di
     )
 
     if action == "list":
-        wt_list, wt_err = _list_worktrees_safe(eff_root)
+        wt_list, wt_err = _list_worktrees_safe(eff_root, health_provider=hp)
         ok = wt_err is None
         return {
             "ok": ok,
@@ -1501,6 +1609,7 @@ def _handle_mesh_worktree(session: McpSession, args: Dict[str, Any]) -> Tuple[Di
             health_provider=hp,
             verifier=verifier,
             test_targets=test_targets or None,
+            table_prefix=eff_prefix,
         )
         res_d = res.to_dict() if hasattr(res, "to_dict") else (asdict(res) if is_dataclass(res) else dict(res))
         res_d.setdefault("action", "enqueue_merge")
@@ -1515,7 +1624,7 @@ def _handle_mesh_worktree(session: McpSession, args: Dict[str, Any]) -> Tuple[Di
             param_name="worktree_path",
             path_kind="worktree",
         )
-        wt_list, wt_err = _list_worktrees_safe(eff_root)
+        wt_list, wt_err = _list_worktrees_safe(eff_root, health_provider=hp)
         if _is_main_worktree_target(target_p, eff_root, wt_list):
             return {
                 "ok": False,
@@ -1556,10 +1665,10 @@ def _handle_mesh_worktree(session: McpSession, args: Dict[str, Any]) -> Tuple[Di
         }, not removed
 
     limit = _parse_int(args.get("limit"), 50, "limit", 1, 500)
-    wt_list, wt_err = _list_worktrees_safe(eff_root)
+    wt_list, wt_err = _list_worktrees_safe(eff_root, health_provider=hp)
     slot_res = backend.get_slot_status("local:merge_queue")
     local_mq_slot = slot_res.get("slot") if isinstance(slot_res, dict) else None
-    mq_ro = list_merge_queue(db_path=db_path, project_root=eff_root, limit=limit)
+    mq_ro = list_merge_queue(db_path=db_path, project_root=eff_root, limit=limit, table_prefix=eff_prefix)
     mq_entries = list(mq_ro.get("entries") or [])
     return {
         "ok": True,
@@ -1576,21 +1685,25 @@ def _handle_mesh_worktree(session: McpSession, args: Dict[str, Any]) -> Tuple[Di
 def _handle_app_snapshot(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     epoch_only = _parse_bool(args.get("epoch_only"), False, "epoch_only")
     set_active = bool(args.get("project_root"))
+    cid = _parse_optional_str(args.get("cid"), "cid")
+    if not _has_selectable_workspace(session, args):
+        snap = _build_unselected_workspace_snapshot(session, cid=cid, epoch_only=epoch_only)
+        return snap, False
     if epoch_only:
         eff_root, _cfg, db_path, backend, _hp = _resolve_session_db_and_backend(
-            session, args, set_active_ws=set_active
+            session, args, set_active_ws=set_active, ensure_exclude=False
         )
         mesh_snap = backend.status_snapshot()
         return {
             "ok": bool(mesh_snap.get("ok", True)),
             "epoch_only": True,
             "schema_version": 1,
+            "workspace_selected": True,
             "workspace_root": str(eff_root).replace("\\", "/"),
             "generated_ns": time.time_ns(),
             "change_digest": _compute_snapshot_digest(mesh_snap, eff_root),
         }, not bool(mesh_snap.get("ok", True))
 
-    cid = _parse_optional_str(args.get("cid"), "cid")
     include_worktrees = _parse_bool(args.get("include_worktrees"), True, "include_worktrees")
     max_items = _parse_int(args.get("max_items"), 25, "max_items", 1, 100)
     snap = _build_snapshot_payload(
@@ -1911,10 +2024,70 @@ TOOL_HANDLERS: Dict[str, Callable[[McpSession, Dict[str, Any]], Tuple[Dict[str, 
 }
 
 
-def _make_tool_result(payload: Dict[str, Any], *, is_error: bool = False) -> Dict[str, Any]:
+def _summarize_tool_payload(payload: Dict[str, Any], *, tool_name: str = "") -> str:
+    ok = bool(payload.get("ok", True))
+    if tool_name in ("mesh_open_panel", "mesh_app_snapshot"):
+        if payload.get("workspace_selected") is False:
+            return "Conv Mesh panel ready (workspace_selected=False; waiting for workspace selection)."
+        if payload.get("epoch_only"):
+            return f"Conv Mesh epoch: ok={ok} digest={payload.get('change_digest', '')}"
+        m = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+        ws_root = str(payload.get("workspace_root") or "")
+        ws_name = Path(ws_root).name if ws_root else "n/a"
+        return (
+            f"Conv Mesh {tool_name}: ok={ok} ws={ws_name} "
+            f"slots={m.get('slots_held', 0)}/{m.get('slots_total', 0)} "
+            f"tainted={m.get('slots_tainted', 0)} manifests={m.get('manifests_locked', 0)} "
+            f"worktrees={m.get('worktrees_total', 0)} mailbox_open={m.get('mailbox_open', 0)} "
+            f"digest={payload.get('change_digest', '')}"
+        )
+    if tool_name == "mesh_status":
+        m = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+        return (
+            f"Conv Mesh status={payload.get('status', 'NOMINAL')}: ok={ok} "
+            f"slots_held={m.get('slots_held', 0)}/{m.get('slots_total', 0)} "
+            f"tainted={m.get('slots_tainted', 0)} manifests={m.get('manifests_locked', 0)} "
+            f"mailbox_open={payload.get('mailbox_open_count', 0)}"
+        )
+    if tool_name in ("mesh_claim_slot", "mesh_wait_slot"):
+        lease = payload.get("lease") if isinstance(payload.get("lease"), dict) else payload.get("lease_result") or {}
+        reason = lease.get("reason") or payload.get("reason") or ""
+        return (
+            f"Conv Mesh {tool_name} ({payload.get('action', 'claim')}): ok={ok} "
+            f"slot={payload.get('slot_name', '')} fencing_token={payload.get('fencing_token', 0)} reason={reason}"
+        )
+    if tool_name == "mesh_claim_manifest":
+        lease = payload.get("lease") if isinstance(payload.get("lease"), dict) else payload.get("lease_result") or {}
+        reason = lease.get("reason") or payload.get("reason") or ""
+        return (
+            f"Conv Mesh {tool_name} ({payload.get('action', 'claim')}): ok={ok} "
+            f"manifest={payload.get('manifest_path', '')} reason={reason}"
+        )
+    if tool_name in ("mesh_ask_peer", "mesh_answer_peer", "mesh_poll_inbox"):
+        return (
+            f"Conv Mesh {tool_name}: ok={ok} msg_id={payload.get('msg_id', '')} "
+            f"count={payload.get('message_count', payload.get('count', 0))} "
+            f"open={payload.get('open_count', 0)} reason={payload.get('reason', '')}"
+        ).strip()
+    if tool_name in ("mesh_worktree", "mesh_app_action"):
+        return (
+            f"Conv Mesh {tool_name} ({payload.get('action', '')}): ok={ok} "
+            f"status={payload.get('status', '')} count={payload.get('count', '')}"
+        ).strip()
+    compact = json.dumps(payload, separators=(",", ":"), allow_nan=False)
+    return compact if len(compact) <= 512 else (compact[:509] + "...")
+
+
+def _make_tool_result(
+    payload: Dict[str, Any],
+    *,
+    is_error: bool = False,
+    tool_name: str = "",
+) -> Dict[str, Any]:
     sanitized = _sanitize_json(payload)
+    summary_text = _summarize_tool_payload(sanitized, tool_name=tool_name)
     res: Dict[str, Any] = {
-        "content": [{"type": "text", "text": json.dumps(sanitized, indent=2, allow_nan=False)}],
+        "content": [{"type": "text", "text": summary_text}],
         "structuredContent": sanitized,
     }
     if is_error:
@@ -1932,7 +2105,7 @@ def _load_app_html() -> str:
         raise ValueError(f"MCP App HTML file is empty: {target}")
     if len(text.encode("utf-8")) > 10 * 1024 * 1024:
         raise ValueError("MCP App HTML exceeds 10 MiB MCP App ceiling.")
-    return text
+    return text.replace("__SERVER_VERSION__", SERVER_VERSION)
 
 
 def _process_single_message(
@@ -1990,7 +2163,11 @@ def _process_single_message(
 
     if method == "initialize":
         raw_params = msg.get("params")
+        negotiated_version = PROTOCOL_VERSION
         if isinstance(raw_params, dict):
+            req_ver = raw_params.get("protocolVersion")
+            if isinstance(req_ver, str) and req_ver.strip() in SUPPORTED_PROTOCOL_VERSIONS:
+                negotiated_version = req_ver.strip()
             caps = raw_params.get("capabilities")
             if isinstance(caps, dict) and isinstance(caps.get("roots"), dict):
                 roots_cap = caps["roots"]
@@ -2009,8 +2186,8 @@ def _process_single_message(
             "jsonrpc": "2.0",
             "id": msg_id,
             "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {}, "resources": {"subscribe": True, "listChanged": True}},
+                "protocolVersion": negotiated_version,
+                "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": "Use mesh_claim_slot, mesh_claim_manifest, mesh_worktree, and mesh_ask_peer to coordinate multi-agent edits.",
             },
@@ -2049,7 +2226,7 @@ def _process_single_message(
             "result": {"resources": res_list},
         }
 
-    if method in ("resources/read", "resources/subscribe", "resources/unsubscribe"):
+    if method == "resources/read":
         raw_params = msg.get("params")
         if not isinstance(raw_params, dict):
             return {
@@ -2066,20 +2243,13 @@ def _process_single_message(
                 "id": msg_id,
                 "error": {"code": -32602, "message": f"Unknown resource URI: {uri!r}"},
             }
-        if method == "resources/subscribe":
-            with sess._lock:
-                sess.subscribed_uris.add(uri)
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
-        if method == "resources/unsubscribe":
-            with sess._lock:
-                sess.subscribed_uris.discard(uri)
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
         if is_a2a_card:
             try:
                 from conv_mesh.a2a_bridge import A2A_AGENT_CARD_MIME, A2A_AGENT_CARD_URI, export_live_agent_card
 
+                sess._wait_for_roots_sync(timeout_sec=2.0)
                 with sess._lock:
-                    card_root = sess.active_workspace
+                    card_root = sess.active_workspace or (sess.declared_roots[0] if sess.declared_roots else None)
                 card_obj = export_live_agent_card(project_root=card_root, version=SERVER_VERSION)
                 card_json = json.dumps(_sanitize_json(card_obj), indent=2, allow_nan=False)
                 return {
@@ -2176,7 +2346,7 @@ def _process_single_message(
                     payload, is_err = handler(sess, tool_args)
             else:
                 payload, is_err = handler(sess, tool_args)
-            return {"jsonrpc": "2.0", "id": msg_id, "result": _make_tool_result(payload, is_error=is_err)}
+            return {"jsonrpc": "2.0", "id": msg_id, "result": _make_tool_result(payload, is_error=is_err, tool_name=tool_name)}
         except ValueError as ve:
             return {
                 "jsonrpc": "2.0",

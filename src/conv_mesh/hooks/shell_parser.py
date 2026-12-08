@@ -12,7 +12,52 @@ if TYPE_CHECKING:
 _HEREDOC_OP_RE = re.compile(r"<<-?\s*(?:'([A-Za-z0-9_]+)'|\"([A-Za-z0-9_]+)\"|([A-Za-z0-9_]+))")
 _ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
-_GENERIC_WRAPPERS = frozenset({"env", "sudo", "nohup", "time", "nice", "command", "exec"})
+_GENERIC_WRAPPERS = frozenset({"env", "sudo", "nohup", "time", "nice", "command", "exec", "wsl", "timeout"})
+_WSL_VALUE_FLAGS = frozenset({"-d", "--distribution", "-u", "--user", "--cd", "--shell-type"})
+_WSL_INFO_FLAGS = frozenset(
+    {
+        "-l",
+        "--list",
+        "-v",
+        "--verbose",
+        "--status",
+        "--shutdown",
+        "-t",
+        "--terminate",
+        "--unregister",
+        "--export",
+        "--import",
+        "--install",
+        "--update",
+        "--version",
+        "-h",
+        "--help",
+    }
+)
+_TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
+_UV_POETRY_GLOBAL_VALUE_FLAGS = frozenset(
+    {"--directory", "-C", "--project", "--python", "-p", "--config-file", "--cache-dir", "--python-preference", "--color"}
+)
+_UV_POETRY_RUN_VALUE_FLAGS = frozenset(
+    {
+        "--directory",
+        "-C",
+        "--project",
+        "--python",
+        "-p",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--from",
+        "--env-file",
+        "--group",
+        "--extra",
+        "--package",
+        "--index",
+        "--default-index",
+    }
+)
+_NPX_VALUE_FLAGS = frozenset({"-p", "--package", "--userconfig", "--cache"})
 _SHELL_WRAPPER_FLAGS: Dict[str, frozenset[str]] = {
     "bash": frozenset({"-c", "-lc"}),
     "sh": frozenset({"-c", "-lc"}),
@@ -49,7 +94,6 @@ _NON_EXEC_DATA_HEADS = frozenset(
         "out-host",
         "out-null",
         "out-file",
-        "git",
         "rg",
         "grep",
         "findstr",
@@ -715,7 +759,84 @@ def _eval_segment_tokens(
             elif stem == "nohup":
                 if idx < n and not tokens[idx][1] and tokens[idx][0] == "--":
                     idx += 1
+            elif stem == "wsl":
+                while idx < n and not tokens[idx][1] and tokens[idx][0].startswith("-"):
+                    flag = tokens[idx][0]
+                    if flag == "--":
+                        idx += 1
+                        break
+                    flow = flag.lower()
+                    if flow in _WSL_INFO_FLAGS:
+                        return
+                    if flow in _WSL_VALUE_FLAGS and idx + 1 < n:
+                        idx += 2
+                    else:
+                        idx += 1
+                if idx >= n:
+                    return
+            elif stem == "timeout":
+                while idx < n and not tokens[idx][1] and tokens[idx][0].startswith("-"):
+                    flag = tokens[idx][0]
+                    if flag == "--":
+                        idx += 1
+                        break
+                    if flag.lower() in _TIMEOUT_VALUE_FLAGS and idx + 1 < n:
+                        idx += 2
+                    else:
+                        idx += 1
+                if idx < n:
+                    idx += 1
+                if idx >= n:
+                    return
             continue
+        if not tok_quoted and stem in ("uv", "poetry"):
+            look = idx + 1
+            while look < n and not tokens[look][1] and tokens[look][0].startswith("-"):
+                gflag = tokens[look][0]
+                if gflag == "--":
+                    look += 1
+                    break
+                if gflag.lower() in _UV_POETRY_GLOBAL_VALUE_FLAGS and look + 1 < n:
+                    look += 2
+                else:
+                    look += 1
+            if look < n and not tokens[look][1] and tokens[look][0].lower() == "run":
+                look += 1
+                while look < n and not tokens[look][1] and tokens[look][0].startswith("-"):
+                    rflag = tokens[look][0]
+                    if rflag == "--":
+                        look += 1
+                        break
+                    if rflag.lower() in _UV_POETRY_RUN_VALUE_FLAGS and look + 1 < n:
+                        look += 2
+                    else:
+                        look += 1
+                if look < n:
+                    idx = look
+                    continue
+        if not tok_quoted and stem == "npx":
+            look = idx + 1
+            while look < n and not tokens[look][1] and tokens[look][0].startswith("-"):
+                nflag = tokens[look][0]
+                if nflag == "--":
+                    look += 1
+                    break
+                nlow = nflag.lower()
+                if nlow in ("-c", "--call") and look + 1 < n:
+                    if depth + 1 <= 4:
+                        out.extend(extract_invoked_commands(tokens[look + 1][0], _depth=depth + 1))
+                    return
+                if nlow.startswith("--call="):
+                    if depth + 1 <= 4:
+                        out.extend(extract_invoked_commands(nflag.split("=", 1)[1], _depth=depth + 1))
+                    return
+                if nlow in _NPX_VALUE_FLAGS and look + 1 < n:
+                    look += 2
+                else:
+                    look += 1
+            if look < n:
+                idx = look
+                continue
         if (
             not tok_quoted
             and stem in ("then", "do", "else")
@@ -831,7 +952,9 @@ def _eval_segment_tokens(
                 return
             if (not rquoted) and (rlow in trigger_flags or is_combined_posix_c) and r_idx + 1 < len(rest):
                 next_tok, next_quoted = rest[r_idx + 1]
-                if not next_quoted or len(rest) - (r_idx + 1) > 1:
+                if next_quoted and head != "cmd":
+                    payload_str = next_tok
+                elif not next_quoted or (head == "cmd" and len(rest) - (r_idx + 1) > 1):
                     payload_str = " ".join(
                         ('"' + tok.replace('"', '\\"') + '"') if is_q else tok
                         for tok, is_q in rest[r_idx + 1 :]
@@ -880,6 +1003,12 @@ def _eval_segment_tokens(
             "raw_segment": raw_seg,
         }
     )
+
+    if not head_quoted and head == "git":
+        if raw_seg and depth + 1 <= 5:
+            for sub_cmd in _extract_cmd_substitutions_non_sq(raw_seg):
+                out.extend(extract_invoked_commands(sub_cmd, _depth=depth + 1))
+        return
 
     for blk in _extract_unquoted_brace_blocks(tokens[idx:]):
         _eval_segment_tokens(blk, depth=depth + 1, out=out, case_stack=case_stack, allow_case_pattern=False)

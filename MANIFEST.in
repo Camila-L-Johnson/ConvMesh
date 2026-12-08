@@ -1,0 +1,19 @@
+include LICENSE
+include README.md
+include CITATION.cff
+include .gitattributes
+include .zenodo.json
+include CHANGELOG.md
+include CODE_OF_CONDUCT.md
+include CONTRIBUTING.md
+include ECOSYSTEM.md
+include FUNDING.md
+include GOVERNANCE.md
+include SECURITY.md
+include SUPPORT.md
+recursive-include plugin_bundle *
+recursive-include docs *
+recursive-include benchmarks *.py
+recursive-include scripts *.py
+recursive-include tests *.py
+global-exclude __pycache__ *.py[cod] *.tmp *.bak

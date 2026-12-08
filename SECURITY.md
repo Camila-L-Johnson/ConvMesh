@@ -30,22 +30,27 @@
 ## Voluntary Zero-Code Diagnostics (`conv-mesh-diag/v1`)
 
 `conv-mesh` performs zero outbound non-loopback network calls on default paths
-(verified statically via AST audit in `tests/test_zero_outbound_network.py`).
+(verified statically via AST audit in `tests/test_standalone_ci.py`).
 To report a bug without exposing proprietary source code:
 
 1. Run `conv-mesh-hook support-bundle .` (`--redact strict` default: zero
    source bytes, zero raw paths, zero symbol identifiers, zero usernames or
    hostnames, `<= 128 KiB`).
 2. Inspect the generated plain JSON file and its `privacy_audit` block locally.
-3. Attach it to a GitHub Issue (`Diagnostic / Scrubbed AST Log` template) or
-   analyze it offline using `conv-mesh-triage <bundle.json> --markdown`.
+3. Attach it to a [GitHub Issue](https://github.com/Camila-L-Johnson/ConvMesh/issues)
+   (`Diagnostic / Scrubbed AST Log` template) or analyze it offline using
+   `conv-mesh-triage <bundle.json> --markdown`.
 
 ## Reporting a Vulnerability
 
 If you discover a security issue (such as a trust-boundary bypass, command
 injection in shell parsing, symlink escape in worktree handling, or path
-leakage), please open a private security advisory through the repository's
-Security tab rather than posting exploit details in a public issue. Include:
+leakage), please open a private security advisory through
+[GitHub Private Vulnerability Reporting](https://github.com/Camila-L-Johnson/ConvMesh/security/advisories/new)
+rather than posting exploit details in a public issue. For non-sensitive
+security hardening questions, use
+[GitHub Discussions](https://github.com/Camila-L-Johnson/ConvMesh/discussions).
+Include:
 
 - Affected `conv-mesh` version and Python / Git / OS version
 - Minimal reproduction steps or test case

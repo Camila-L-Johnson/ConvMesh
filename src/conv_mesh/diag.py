@@ -86,6 +86,137 @@ def _open_ro(db_path: Path) -> Optional[sqlite3.Connection]:
     return conn
 
 
+_ALLOWLISTED_WIRE_KEYS = frozenset(
+    {
+        "toolCall",
+        "tool_name",
+        "toolName",
+        "name",
+        "tool_input",
+        "toolInput",
+        "args",
+        "arguments",
+        "parameters",
+        "input",
+        "tool_response",
+        "toolResponse",
+        "result",
+        "output",
+        "error",
+        "is_error",
+        "isError",
+        "exit_code",
+        "exitCode",
+        "status",
+        "hookEventName",
+        "hook_event_name",
+        "event",
+        "cwd",
+        "workspacePaths",
+        "workspace_paths",
+        "workspace_roots",
+        "workspaceFolders",
+        "transcriptPath",
+        "transcript_path",
+        "artifactDirectoryPath",
+        "conversationId",
+        "conversation_id",
+        "conversation",
+        "id",
+        "session_id",
+        "sessionId",
+        "composer_id",
+        "generation_id",
+        "cursor_version",
+        "codex_session_id",
+        "turn_id",
+        "thread_id",
+        "goose_session_id",
+        "extension_name",
+        "vscode_session_id",
+        "mcp_context",
+        "parentRunId",
+        "parent_run_id",
+        "parentConversationId",
+        "parent_conversation_id",
+        "orchestratorRunId",
+        "orchestrator_run_id",
+        "swarmId",
+        "swarm_id",
+        "runId",
+        "run_id",
+        "rootConversationId",
+        "root_conversation_id",
+        "releaseLease",
+        "release_lease",
+        "permission_mode",
+        "hook_specific_output",
+        "uri",
+        "fsPath",
+        "command",
+        "CommandLine",
+        "commandLine",
+        "command_line",
+        "cmd",
+        "file_path",
+        "path",
+        "Path",
+        "TargetFile",
+        "target_file",
+        "notebook_path",
+        "filename",
+        "Paths",
+        "TargetFiles",
+        "file_paths",
+        "target_files",
+        "paths",
+        "files",
+        "edits",
+        "Edits",
+        "ReplacementChunks",
+        "old_string",
+        "new_string",
+        "old_str",
+        "new_str",
+        "oldText",
+        "newText",
+        "oldString",
+        "newString",
+        "TargetContent",
+        "ReplacementContent",
+        "StartLine",
+        "EndLine",
+        "startLine",
+        "endLine",
+        "start_line",
+        "end_line",
+        "line_range",
+        "lineRange",
+        "patch",
+        "diff",
+        "content",
+        "contents",
+        "text",
+        "expected_sha256",
+        "file_sha256",
+        "intentSummary",
+        "intent_summary",
+        "Instruction",
+        "Description",
+        "summary",
+        "description",
+        "WaitMsBeforeAsync",
+        "toolSummary",
+        "SafeToAutoRun",
+        "Overwrite",
+        "Append",
+        "CreateIfNotExists",
+        "Blocking",
+        "Cwd",
+    }
+)
+
+
 def _type_skeleton(val: Any, *, depth: int = 0, max_depth: int = 4) -> Any:
     """Convert any JSON value into its key-and-type skeleton copying zero string values."""
     if val is None:
@@ -108,7 +239,8 @@ def _type_skeleton(val: Any, *, depth: int = 0, max_depth: int = 4) -> Any:
                 break
             clean_k = "".join(ch for ch in str(k)[:48] if 0x20 <= ord(ch) <= 0x7E)
             if clean_k:
-                out[clean_k] = _type_skeleton(v, depth=depth + 1, max_depth=max_depth)
+                safe_k = clean_k if clean_k in _ALLOWLISTED_WIRE_KEYS else f"key_{idx:02d}"
+                out[safe_k] = _type_skeleton(v, depth=depth + 1, max_depth=max_depth)
         return out
     if isinstance(val, (list, tuple)):
         if not val:
@@ -443,6 +575,134 @@ class _EphemeralAnonymizer:
         return self._slots[k]
 
 
+_SCHEMA_ENUM_EXEMPTIONS: Tuple[Tuple[Tuple[str, ...], frozenset[str]], ...] = (
+    (("schema",), frozenset({"conv-mesh-diag/v1"})),
+    (("redact_mode",), frozenset({"strict", "paths-only", "none"})),
+    (("environment", "os_family"), frozenset({"windows", "darwin", "linux"})),
+    (
+        ("environment", "detected_ides", "*"),
+        frozenset({"antigravity", "claude-code", "gemini-cli", "cursor", "codex", "goose", "vscode", "generic"}),
+    ),
+    (("environment", "config_profile", "slots_policy"), frozenset({"open", "declared"})),
+    (("environment", "config_profile", "metrics_profile"), frozenset({"off", "minimal", "finops", "hardware", "full"})),
+    (
+        ("wire_skeletons", "*", "detected_host_schema"),
+        frozenset({"antigravity", "claude_code", "claude-code", "gemini_cli", "gemini-cli", "cursor", "codex", "goose", "vscode", "generic"}),
+    ),
+    (
+        ("wire_skeletons", "*", "hook_event"),
+        frozenset(
+            {
+                "PreToolUse",
+                "PostToolUse",
+                "BeforeTool",
+                "AfterTool",
+                "BeforeAgent",
+                "AfterAgent",
+                "beforeShellExecution",
+                "afterShellExecution",
+                "beforeMCPExecution",
+                "afterMCPExecution",
+                "afterFileEdit",
+                "beforeReadFile",
+                "preToolUse",
+                "postToolUse",
+            }
+        ),
+    ),
+    (("wire_skeletons", "*", "tool_category"), frozenset({"command", "file_edit", "other"})),
+    (("ast_topology_traces", "*", "parser_backend"), frozenset({"python_ast", "brace_regex", "none", "unknown"})),
+    (("ast_topology_traces", "*", "parse_status"), frozenset({"ok", "syntax_error", "io_error", "too_large", "unsupported_ext"})),
+    (("ast_topology_traces", "*", "line_ending_style"), frozenset({"lf", "crlf", "mixed"})),
+    (
+        ("ast_topology_traces", "*", "span_outline", "*", "node_kind"),
+        frozenset({"FunctionDef", "AsyncFunctionDef", "ClassDef", "BraceDecl", "Unknown"}),
+    ),
+    (("ast_topology_traces", "*", "span_outline", "*", "extractor_rule"), frozenset({"py_ast", "brace_regex", "unknown"})),
+    (
+        ("ast_topology_traces", "*", "edit_resolution", "snippet_match_method"),
+        frozenset({"explicit_line_range", "exact_text_offset", "def_regex_fallback", "unresolved"}),
+    ),
+    (("ast_topology_traces", "*", "edit_resolution", "advisory_outcome"), frozenset({"OVERLAP", "DISJOINT", "EMPTY_FALLBACK"})),
+    (
+        ("protocol_events", "*", "host_schema"),
+        frozenset({"antigravity", "claude_code", "claude-code", "gemini_cli", "gemini-cli", "cursor", "codex", "goose", "vscode", "generic"}),
+    ),
+    (("protocol_events", "*", "resource_kind"), frozenset({"compute", "manifest", "file", "advisory_file", "mailbox"})),
+    (
+        ("protocol_events", "*", "op"),
+        frozenset(
+            {
+                "claim",
+                "child_claim",
+                "drain_claim",
+                "drain_release",
+                "release",
+                "taint",
+                "clear_taint",
+                "reap",
+                "occ_check",
+                "advisory",
+                "mailbox_wakeup",
+                "restore_delegated",
+                "merge_enqueue",
+                "merge_commit",
+            }
+        ),
+    ),
+    (("protocol_events", "*", "decision"), frozenset({"allow", "deny", "ask"})),
+)
+_TYPE_SKELETON_LEAF_VALUES = frozenset(
+    {
+        "null",
+        "bool",
+        "int",
+        "float",
+        "str",
+        "dict",
+        "list",
+        "list[]",
+        "list[null]",
+        "list[bool]",
+        "list[int]",
+        "list[float]",
+        "list[str]",
+        "list[dict]",
+        "list[list]",
+    }
+)
+
+
+def _is_exempt_schema_enum(path: Tuple[str, ...], val: str) -> bool:
+    if len(path) >= 4 and path[0] == "wire_skeletons" and path[2] == "key_type_tree" and val in _TYPE_SKELETON_LEAF_VALUES:
+        return True
+    for pat, allowed_vals in _SCHEMA_ENUM_EXEMPTIONS:
+        if len(pat) != len(path):
+            continue
+        if all(p == "*" or p == k for p, k in zip(pat, path)):
+            if val in allowed_vals:
+                return True
+    return False
+
+
+def _collect_json_leaf_strings(
+    node: Any,
+    path: Tuple[str, ...] = (),
+    out: Optional[List[Tuple[Tuple[str, ...], str]]] = None,
+) -> List[Tuple[Tuple[str, ...], str]]:
+    if out is None:
+        out = []
+    if isinstance(node, str):
+        out.append((path, node))
+    elif isinstance(node, Mapping):
+        for k, v in node.items():
+            _collect_json_leaf_strings(v, path + (str(k),), out)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_json_leaf_strings(item, path + ("*",), out)
+    return out
+
+
 def _collect_host_sensitive_tokens() -> List[Tuple[str, str]]:
     tokens: List[Tuple[str, str]] = []
     home_str = str(Path.home())
@@ -451,10 +711,10 @@ def _collect_host_sensitive_tokens() -> List[Tuple[str, str]]:
         tokens.append(("home_dir_posix", home_str.replace("\\", "/")))
     for label, env_k in (("username", "USERNAME"), ("user", "USER"), ("computername", "COMPUTERNAME"), ("hostname", "HOSTNAME")):
         v = str(os.environ.get(env_k, "") or "").strip()
-        if len(v) >= 4:
+        if len(v) >= 3:
             tokens.append((label, v))
     node_name = str(platform.node() or "").strip()
-    if len(node_name) >= 4:
+    if len(node_name) >= 3:
         tokens.append(("platform_node", node_name))
     return tokens
 
@@ -467,9 +727,8 @@ def run_privacy_self_audit(
     raw_paths_included: int = 0,
     raw_identifiers_included: int = 0,
 ) -> Dict[str, Any]:
-    """Scan serialized bundle bytes for personal paths, usernames, hostnames, and size ceiling."""
+    """Scan serialized bundle leaf values for personal paths, usernames, hostnames, and size ceiling."""
     text = payload_bytes.decode("utf-8", errors="replace")
-    low_text = text.lower()
     violations: List[str] = []
     user_or_host_hits = 0
 
@@ -483,12 +742,36 @@ def run_privacy_self_audit(
             violations.append(f"RAW_PATHS_NONZERO:{raw_paths_included}")
         if raw_identifiers_included > 0:
             violations.append(f"RAW_IDENTIFIERS_NONZERO:{raw_identifiers_included}")
-        if _WIN_DRIVE_RE.search(text):
+
+        parsed_doc: Any = None
+        json_ok = False
+        try:
+            parsed_doc = json.loads(text)
+            json_ok = True
+        except Exception:
+            json_ok = False
+
+        if json_ok:
+            leaf_entries = _collect_json_leaf_strings(parsed_doc)
+            scan_values = [val for _path, val in leaf_entries]
+            non_enum_values = [val for path, val in leaf_entries if not _is_exempt_schema_enum(path, val)]
+        else:
+            scan_values = [text]
+            non_enum_values = [text]
+
+        if any(_WIN_DRIVE_RE.search(v) for v in scan_values):
             violations.append("WINDOWS_DRIVE_PATH_DETECTED")
-        if _POSIX_HOME_RE.search(text):
+        if any(_POSIX_HOME_RE.search(v) for v in scan_values):
             violations.append("POSIX_HOME_PATH_DETECTED")
+
         for label, tok in _collect_host_sensitive_tokens():
-            if tok.lower() in low_text:
+            if label in ("home_dir", "home_dir_posix"):
+                tok_low = tok.lower()
+                matched = any(tok_low in v.lower() for v in scan_values)
+            else:
+                pat = re.compile(r"\b" + re.escape(tok) + r"\b", re.IGNORECASE)
+                matched = any(pat.search(v) for v in non_enum_values)
+            if matched:
                 user_or_host_hits += 1
                 violations.append(f"HOST_TOKEN_DETECTED:{label}")
 
@@ -510,18 +793,24 @@ def compute_bug_fingerprint(
     internal_exceptions: Sequence[Mapping[str, Any]],
 ) -> str:
     """Deterministic fingerprint over host schema, reason code, parser backend, and top frame."""
-    host = str(wire_skeletons[-1].get("detected_host_schema") or "generic") if wire_skeletons else "generic"
+    host = "generic"
+    if wire_skeletons and isinstance(wire_skeletons[-1], Mapping):
+        host = str(wire_skeletons[-1].get("detected_host_schema") or "generic")
     reason = "NONE"
     for ev in reversed(protocol_events):
+        if not isinstance(ev, Mapping):
+            continue
         rc = str(ev.get("reason_code") or "").strip()
         if rc and rc not in ("ALLOW", "SLOT_ACQUIRED", "LEASE_ACQUIRED"):
             reason = rc
             break
-    parser = str(ast_traces[-1].get("parser_backend") or "none") if ast_traces else "none"
+    parser = "none"
+    if ast_traces and isinstance(ast_traces[-1], Mapping):
+        parser = str(ast_traces[-1].get("parser_backend") or "none")
     top_frame = "none"
-    if internal_exceptions:
+    if internal_exceptions and isinstance(internal_exceptions[-1], Mapping):
         frames = internal_exceptions[-1].get("frames") or ()
-        if frames and isinstance(frames[-1], Mapping):
+        if isinstance(frames, (list, tuple)) and frames and isinstance(frames[-1], Mapping):
             f = frames[-1]
             top_frame = f"{f.get('module', '')}:{f.get('func', '')}:{f.get('line', 0)}"
     seed = f"{host}|{reason}|{parser}|{top_frame}".encode("utf-8")
@@ -651,22 +940,31 @@ def build_support_bundle(
             res_raw = str(obj.get("resource_id") or obj.get("resource_key") or "")
             res_kind = str(obj.get("resource_kind") or "file")
             res_mapped = anon.map_file(res_raw) if res_kind in ("file", "manifest") else anon.map_slot(res_raw)
-            protocol_events.append(
-                {
-                    "seq": seq,
-                    "rel_ms": round(max(0.0, (rec_ns - base_ns) / 1e6), 3),
-                    "host_schema": str(obj.get("host_schema") or "generic")[:32],
-                    "actor_id": anon.map_actor(str(obj.get("actor_id") or obj.get("owner_cid") or "")),
-                    "resource_kind": res_kind[:16],
-                    "resource_id": res_mapped or "res_00",
-                    "op": str(obj.get("op") or "claim")[:24],
-                    "fencing_token_before": int(obj.get("fencing_token_before") or 0),
-                    "fencing_token_after": int(obj.get("fencing_token_after") or 0),
-                    "decision": str(obj.get("decision") or "allow")[:16],
-                    "reason_code": str(obj.get("reason_code") or "ALLOW")[:48],
-                    "elapsed_ms": round(float(obj.get("elapsed_ms") or 0.0), 3),
-                }
-            )
+            ev_out: Dict[str, Any] = {
+                "seq": seq,
+                "rel_ms": round(max(0.0, (rec_ns - base_ns) / 1e6), 3),
+                "host_schema": str(obj.get("host_schema") or "generic")[:32],
+                "actor_id": anon.map_actor(str(obj.get("actor_id") or obj.get("owner_cid") or "")),
+                "resource_kind": res_kind[:16],
+                "resource_id": res_mapped or "res_00",
+                "op": str(obj.get("op") or "claim")[:24],
+                "fencing_token_before": int(obj.get("fencing_token_before") or 0),
+                "fencing_token_after": int(obj.get("fencing_token_after") or 0),
+                "decision": str(obj.get("decision") or "allow")[:16],
+                "reason_code": str(obj.get("reason_code") or "ALLOW")[:48],
+                "elapsed_ms": round(float(obj.get("elapsed_ms") or 0.0), 3),
+            }
+            parent_raw = str(obj.get("parent_resource_id") or "").strip()
+            if parent_raw:
+                ev_out["parent_resource_id"] = (
+                    anon.map_file(parent_raw) if res_kind in ("file", "manifest") else anon.map_slot(parent_raw)
+                )
+            if "batch_count" in obj and obj.get("batch_count") is not None:
+                try:
+                    ev_out["batch_count"] = max(0, int(obj.get("batch_count") or 0))
+                except (TypeError, ValueError):
+                    ev_out["batch_count"] = 0
+            protocol_events.append(ev_out)
 
     os_family = "windows" if sys.platform == "win32" else ("darwin" if sys.platform == "darwin" else "linux")
     py_ver = f"{sys.version_info[0]}.{sys.version_info[1]}.x"
@@ -678,7 +976,7 @@ def build_support_bundle(
         "schema": DIAG_SCHEMA_VERSION,
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "redact_mode": mode,
-        "bug_fingerprint": compute_bug_fingerprint(wire_skeletons, protocol_events, ast_traces, internal_exceptions),
+        "bug_fingerprint": "",
         "privacy_audit": {},
         "environment": {
             "conv_mesh_version": CONV_MESH_VERSION,
@@ -704,7 +1002,7 @@ def build_support_bundle(
     }
 
     # Trim oldest events if serialized payload exceeds 128 KiB ceiling
-    for _ in range(8):
+    for _ in range(16):
         raw_pass = _serialize_bundle(bundle)
         if len(raw_pass) <= MAX_BUNDLE_BYTES - 512:
             break
@@ -714,8 +1012,25 @@ def build_support_bundle(
             bundle["ast_topology_traces"] = bundle["ast_topology_traces"][len(bundle["ast_topology_traces"]) // 2 :]
         elif len(bundle["wire_skeletons"]) > 4:
             bundle["wire_skeletons"] = bundle["wire_skeletons"][len(bundle["wire_skeletons"]) // 2 :]
+        elif len(bundle["internal_exceptions"]) > 2:
+            bundle["internal_exceptions"] = bundle["internal_exceptions"][len(bundle["internal_exceptions"]) // 2 :]
+        elif len(bundle["protocol_events"]) > 1:
+            bundle["protocol_events"] = bundle["protocol_events"][len(bundle["protocol_events"]) // 2 :]
+        elif len(bundle["ast_topology_traces"]) > 0:
+            bundle["ast_topology_traces"] = bundle["ast_topology_traces"][1:]
+        elif len(bundle["wire_skeletons"]) > 0:
+            bundle["wire_skeletons"] = bundle["wire_skeletons"][1:]
+        elif len(bundle["internal_exceptions"]) > 0:
+            bundle["internal_exceptions"] = bundle["internal_exceptions"][1:]
         else:
             break
+
+    bundle["bug_fingerprint"] = compute_bug_fingerprint(
+        bundle["wire_skeletons"],
+        bundle["protocol_events"],
+        bundle["ast_topology_traces"],
+        bundle["internal_exceptions"],
+    )
 
     # Two-pass privacy self-audit so bundle_bytes reflects exact final byte count
     bundle["privacy_audit"] = {
@@ -761,7 +1076,9 @@ def format_support_bundle_header(bundle: Mapping[str, Any], saved_path: Optional
         "- **Next Step:** Inspect the plain JSON file locally before attaching to a GitHub Issue (`Diagnostic / Scrubbed AST Log` template).",
     ]
     if saved_path:
-        lines.append(f"- **Local Bundle Path:** `{str(saved_path).replace(chr(92), '/')}`")
+        bundle_name = str(saved_path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if bundle_name:
+            lines.append(f"- **Local Bundle File:** `{bundle_name}`")
     return "\n".join(lines) + "\n"
 
 
