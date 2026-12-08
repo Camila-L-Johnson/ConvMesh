@@ -689,11 +689,12 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
             "${PLUGIN_ROOT}",
             "Native IDE Worktrees",
             "python -m pip show conv-mesh",
+            "docs/demo_3beat.gif",
             "docs/demo_3beat.svg",
         ):
             self.assertIn(token, readme_txt)
 
-        # 5. Live 3-beat demo runner & deterministic SVG parity
+        # 5. Live split-pane demo runner, deterministic SVG parity, and GIF89a media audit
         demo_py = PKG_ROOT / "scripts" / "run_demo.py"
         spec = importlib.util.spec_from_file_location("_conv_mesh_run_demo_test", str(demo_py))
         self.assertIsNotNone(spec)
@@ -704,6 +705,9 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         with redirect_stdout(buf):
             rc = demo_mod.main(["--verify", "--json"])
         self.assertEqual(rc, 0, buf.getvalue())
+        demo_rep = json.loads(buf.getvalue())
+        self.assertGreater(int(demo_rep["beat1_audit"]["score_after"]), int(demo_rep["beat1_audit"]["score"]))
+        self.assertEqual(demo_rep["beat1_audit"]["grade_after"], "A")
         svg_raw = (PKG_ROOT / "docs" / "demo_3beat.svg").read_bytes()
         self.assertNotIn(b"\r", svg_raw)
         self.assertTrue(all(b in (0x09, 0x0A) or 0x20 <= b <= 0x7E for b in svg_raw))
@@ -713,8 +717,14 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         for token in ("#07090e", "#0c1017", "#131924", "#232e42", "#06b6d4", "#10b981"):
             self.assertIn(token, svg_txt)
             self.assertIn(token, logo_txt)
-        for token in ("#f43f5e", "#fb7185", "#f59e0b", "#fbbf24", "#34d399", "#38bdf8"):
+        for token in ("#f43f5e", "#fb7185", "#f59e0b", "#fbbf24", "#34d399", "#38bdf8", "Agent Tab A", "Agent Tab B", "Conv Mesh Panel"):
             self.assertIn(token, svg_txt)
+        gif_path = PKG_ROOT / "docs" / "demo_3beat.gif"
+        if gif_path.is_file():
+            gif_raw = gif_path.read_bytes()
+            self.assertTrue(gif_raw.startswith(b"GIF89a"))
+            self.assertTrue(gif_raw.endswith(b"\x3b"))
+            self.assertLessEqual(len(gif_raw), 600 * 1024)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ include SECURITY.md
 include SUPPORT.md
 recursive-include plugin_bundle *
 recursive-include docs *
+exclude docs/*.gif
 recursive-include benchmarks *.py
 recursive-include scripts *.py
 recursive-include tests *.py *.mjs

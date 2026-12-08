@@ -41,16 +41,18 @@ conv-mesh-hook doctor .                     # verify DB, trust boundary, and IDE
   expands `${PLUGIN_ROOT}`; see `docs/IDE_INTEGRATION_MATRIX.md` for full Profile A vs. B latency details.
 - **From source:** `git clone https://github.com/Camila-L-Johnson/ConvMesh.git && cd ConvMesh && python -m pip install --no-deps .`
 
-## 20-Second Live Proof (3 Beats)
+## 20-Second Live Proof (4-Beat Split-Pane Demo)
 
-![conv-mesh 3-beat proof demo](https://github.com/Camila-L-Johnson/ConvMesh/raw/main/docs/demo_3beat.svg)
+![conv-mesh split-pane live proof demo](https://github.com/Camila-L-Johnson/ConvMesh/raw/main/docs/demo_3beat.gif)
+
+*Static pure-ASCII vector twin: [docs/demo_3beat.svg](docs/demo_3beat.svg)*
 
 ```text
-Beat 1 (audit):  conv-mesh-hook audit . --markdown  -> 47/100 (Grade D), detects rust+gpu, 1 --resolve-paths setup step
+Beat 1 (audit):  conv-mesh-hook audit . --markdown  -> 47/100 (Grade D), detects rust+python+gpu -> init polyglot-ml -> 93/100 (Grade A)
 Beat 2 (OCC):    [tab-a] cargo add serde -> ALLOW   | [tab-b] cargo add tokio -> DENY HARD_EXCLUSIVE_LEASE_CONFLICT + Hint
                  [tab-a] finishes -> release        | [tab-b] cargo add tokio -> ALLOW (0 clobbered lockfile bytes)
-Beat 3 (taint):  [tab-a] VRAM leak -> TAINTED_RECOVERY | [tab-b] pytest gpu -> DENY SLOT_TAINTED_RECOVERY + clear-taint Hint
-                 clear-taint clean -> ALLOW         | status: tainted=0, split_brain=0, gossip_bytes=0
+Beat 3 (taint):  [tab-a] VRAM leak -> TAINTED_RECOVERY | [tab-b] torchrun eval.py -> DENY SLOT_TAINTED_RECOVERY + clear-taint Hint
+Beat 4 (clean):  clear-taint clean -> ALLOW         | status: tainted=0, split_brain=0, gossip_bytes=0, prefix=100%
 ```
 
 Reproduce every line locally in an isolated temp Git repo (zero network calls):
