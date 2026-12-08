@@ -528,8 +528,41 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         self.assertTrue(rep["ok"], rep["replay"]["violations"])
 
         # Post-trim bug_fingerprint consistency when >128 events exist in the ring
+        from conv_mesh.diag import _open_rw as _open_diag_rw
+
         trim_db = self.tmp / ".git" / "conv-mesh" / "trim.db"
-        for i in range(160):
+        seed_conn = _open_diag_rw(trim_db)
+        try:
+            seed_rows = [
+                (
+                    now + i,
+                    "protocol_event",
+                    json.dumps(
+                        {
+                            "actor_id": f"cid_{i}",
+                            "resource_kind": "manifest",
+                            "resource_id": "Cargo.lock",
+                            "op": "occ_check",
+                            "fencing_token_before": 0,
+                            "fencing_token_after": 0,
+                            "decision": "deny",
+                            "reason_code": "MVCC_OCC_SHA256_DRIFT",
+                        },
+                        separators=(",", ":"),
+                        ensure_ascii=True,
+                        allow_nan=False,
+                    ),
+                )
+                for i in range(154)
+            ]
+            seed_conn.executemany(
+                "INSERT INTO mesh_diag_ring (recorded_ns, event_kind, payload_json) VALUES (?, ?, ?)",
+                seed_rows,
+            )
+            seed_conn.execute("COMMIT")
+        finally:
+            seed_conn.close()
+        for i in range(154, 160):
             record_diag_event(
                 trim_db,
                 "protocol_event",
@@ -547,7 +580,7 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
                 now_ns=now + i,
             )
         trim_bundle = build_support_bundle(project_root=self.tmp, db_path=trim_db, redact_mode="strict")
-        self.assertLessEqual(len(trim_bundle["protocol_events"]), 128)
+        self.assertEqual(len(trim_bundle["protocol_events"]), 128)
         trim_rep = triage_bundle_dict(trim_bundle)
         self.assertTrue(trim_rep["fingerprint_match"])
 

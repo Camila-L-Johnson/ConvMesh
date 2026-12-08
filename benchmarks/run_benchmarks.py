@@ -131,6 +131,13 @@ def _summarize_samples(samples: Sequence[float], *, seed: int = 20260401, resamp
     }
 
 
+_SUBPROC_KWARGS: Dict[str, Any] = (
+    {"creationflags": int(subprocess.CREATE_NO_WINDOW)}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW")
+    else {}
+)
+
+
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo), "-c", "commit.gpgsign=false", *args],
@@ -139,6 +146,7 @@ def _git(repo: Path, *args: str) -> str:
         encoding="utf-8",
         errors="replace",
         check=False,
+        **_SUBPROC_KWARGS,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
@@ -151,6 +159,7 @@ def _init_temp_git_repo(repo_dir: Path) -> Path:
         ["git", "init", "--template=", "-b", "main", str(repo_dir)],
         capture_output=True,
         check=True,
+        **_SUBPROC_KWARGS,
     )
     _git(repo_dir, "config", "user.name", "Conv Mesh Bench")
     _git(repo_dir, "config", "user.email", "noreply@localhost")
@@ -331,9 +340,9 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
     backend = SqliteLocalBackend(db_path=db_path, project_root=repo)
     backend.advisory_file_touch("app.py", "bench-axis1-session", intent_summary="warmup")
 
-    n_warmup = 3 if quick else 10
-    n_spawns = 20 if quick else 200
-    n_inproc = 40 if quick else 200
+    n_warmup = 1 if quick else 10
+    n_spawns = 6 if quick else 200
+    n_inproc = 15 if quick else 200
 
     def _run_spawn_once(isolated: bool, payload_text: str) -> float:
         cmd = (
@@ -352,6 +361,7 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
             env=env,
             timeout=15,
             check=False,
+            **_SUBPROC_KWARGS,
         )
         dt_ms = (time.perf_counter_ns() - t0) / 1e6
         if proc.returncode != 0:
@@ -492,8 +502,8 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
     from conv_mesh.worktree_queue import cleanup_worktree, create_worktree
 
     ctx = multiprocessing.get_context("spawn")
-    worker_counts = (2, 4, 8) if quick else (2, 4, 8, 16, 32)
-    n_occ_waves = 2 if quick else 10
+    worker_counts = (2, 4) if quick else (2, 4, 8, 16, 32)
+    n_occ_waves = 1 if quick else 10
     scaling_rows: List[Dict[str, Any]] = []
 
     for n_workers in worker_counts:
@@ -586,6 +596,7 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        **_SUBPROC_KWARGS,
     )
     dead_pid = int(dead_proc.pid)
     dead_proc.wait(timeout=10)
