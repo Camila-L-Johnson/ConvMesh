@@ -561,6 +561,161 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         manifest_in = (PKG_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
         self.assertIn("PATRONS.md", manifest_in)
 
+    def test_09_v121_audit_dedup_denial_hints_metrics_and_demo_parity(self) -> None:
+        import importlib.util
+        from conv_mesh import __version__
+        from conv_mesh.config import load_config
+        from conv_mesh.hooks.pretool import _append_denial_recovery_hint, evaluate_payload
+        from conv_mesh.metrics import format_metrics_markdown, format_metrics_otel_json
+        from conv_mesh.paths import HealthCheckResult
+        from conv_mesh.sqlite_backend import SqliteLocalBackend
+        from conv_mesh.workspace_audit import audit_workspace, format_audit_markdown
+
+        # 1. Audit includes --resolve-paths and emits at most one deduplicated init step
+        repo = self.tmp_root / "v121_audit_repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        _git(repo, "init", "-b", "main")
+        (repo / "Cargo.toml").write_text('[package]\nname = "a"\nversion = "0.1.0"\n', encoding="utf-8")
+        (repo / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
+        rep = audit_workspace(repo, data_dir=self.tmp_root / "v121_data", gpu_probe_tool_override="nvidia-smi")
+        self.assertIn("--resolve-paths", rep["recommended_command"])
+        init_bullets = [r for r in rep["recommendations"] if "conv-mesh-hook init" in r]
+        self.assertEqual(len(init_bullets), 1, rep["recommendations"])
+        md_aud = format_audit_markdown(rep)
+        self.assertIn("--resolve-paths", md_aud)
+
+        # 2. PreToolUse hard denials attach 1-line CLI recovery hints without altering prefix codes
+        taint_once = _append_denial_recovery_hint(
+            {"decision": "deny", "reason": "SLOT_TAINTED_RECOVERY: VRAM_LEAK [gpu_train]"},
+            slot_name="demo:gpu_train",
+        )
+        self.assertTrue(taint_once["reason"].startswith("SLOT_TAINTED_RECOVERY:"))
+        self.assertIn("conv-mesh-hook clear-taint gpu_train .", taint_once["reason"])
+        taint_twice = _append_denial_recovery_hint(taint_once, slot_name="demo:gpu_train")
+        self.assertEqual(taint_twice["reason"].count("| Hint:"), 1)
+
+        busy_resp = _append_denial_recovery_hint(
+            {"decision": "deny", "reason": "COMPUTE_SLOT_BUSY: held by tab-a [gpu_train]"},
+            slot_name="gpu_train",
+        )
+        self.assertIn("conv-mesh-hook status .", busy_resp["reason"])
+
+        (repo / ".conv_mesh.toml").write_text(
+            '[node]\nid = "v121"\n\n[slots]\npolicy = "strict"\ndeclared = ["gpu_train"]\n\n'
+            '[slots.health_gated]\nslots = ["gpu_train"]\n\n[hooks]\nstrict = true\n\n'
+            '[[hooks.command_rules]]\nslot = "gpu_train"\nmode = "EXCLUSIVE"\nttl_sec = 60\n'
+            'command_names = ["pytest"]\narg_globs = ["*gpu*"]\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        cfg = load_config(repo, data_dir=self.tmp_root / "v121_data")
+        db_p = self.tmp_root / "v121_mesh.db"
+        be = SqliteLocalBackend(db_path=db_p, project_root=repo, config=cfg, default_node_id="v121")
+        a1 = evaluate_payload(
+            {"tool_name": "Bash", "tool_input": {"command": "cargo add serde"}, "conversation_id": "tab-a"},
+            project_root=repo,
+            db_path=db_p,
+            backend=be,
+            config=cfg,
+            active_wakeup_enabled=False,
+        )
+        self.assertEqual(a1.get("decision"), "allow")
+        b1 = evaluate_payload(
+            {"tool_name": "Bash", "tool_input": {"command": "cargo add tokio"}, "conversation_id": "tab-b"},
+            project_root=repo,
+            db_path=db_p,
+            backend=be,
+            config=cfg,
+            active_wakeup_enabled=False,
+        )
+        self.assertEqual(b1.get("decision"), "deny")
+        self.assertIn("HARD_EXCLUSIVE_LEASE_CONFLICT", str(b1.get("reason") or ""))
+        self.assertIn("conv-mesh-hook status .", str(b1.get("reason") or ""))
+
+        cl = be.try_claim_slot("v121:gpu_train", owner_cid="tab-a", pid=0, mode="EXCLUSIVE", ttl_sec=60.0)
+        self.assertTrue(cl.allowed)
+        be.release_slot(
+            "v121:gpu_train",
+            owner_cid="tab-a",
+            fencing_token=int(cl.fencing_token),
+            health_check=HealthCheckResult(
+                clean=False,
+                state="TAINTED_RECOVERY",
+                vram_delta_mb=2048.0,
+                ram_avail_mb=16384.0,
+                isolation_viol=0,
+                reason="VRAM_LEAK",
+                checked_ns=1_796_700_000_000_000_000,
+            ),
+        )
+        b2 = evaluate_payload(
+            {"tool_name": "Bash", "tool_input": {"command": "pytest tests/gpu.py"}, "conversation_id": "tab-b"},
+            project_root=repo,
+            db_path=db_p,
+            backend=be,
+            config=cfg,
+            active_wakeup_enabled=False,
+        )
+        self.assertEqual(b2.get("decision"), "deny")
+        self.assertIn("SLOT_TAINTED_RECOVERY", str(b2.get("reason") or ""))
+        self.assertIn("conv-mesh-hook clear-taint gpu_train .", str(b2.get("reason") or ""))
+
+        # 3. Metrics Markdown summary header & OTel service_version match __version__
+        sample_report = {
+            "profile": "minimal",
+            "token_kv_cache": {"prefix_preserved_turns_pct": 100.0},
+            "latency_and_queue": {},
+            "collisions_and_merges": {"manifest_occ_blocks": 2},
+            "hardware_resilience": {"tainted_cascades_blocked": 1, "stale_pids_reaped": 1},
+            "parallelism_and_mailbox": {},
+            "trust_and_safety": {},
+        }
+        md_met = format_metrics_markdown(sample_report)
+        self.assertIn("> Summary:", md_met)
+        self.assertIn("`2` lockfile OCC blocks", md_met)
+        otel = format_metrics_otel_json(sample_report)
+        attrs = otel["resourceMetrics"][0]["resource"]["attributes"]
+        ver_attr = next(a["value"]["stringValue"] for a in attrs if a["key"] == "service.version")
+        self.assertEqual(ver_attr, __version__)
+
+        # 4. README funnel constraints (<= 340 lines, pure ASCII LF, required markers)
+        readme_raw = (PKG_ROOT / "README.md").read_bytes()
+        self.assertNotIn(b"\r", readme_raw)
+        self.assertTrue(all(b in (0x09, 0x0A) or 0x20 <= b <= 0x7E for b in readme_raw))
+        readme_txt = readme_raw.decode("ascii")
+        self.assertLessEqual(len(readme_txt.splitlines()), 340)
+        for token in (
+            "-I -S -O",
+            "${PLUGIN_ROOT}",
+            "Native IDE Worktrees",
+            "python -m pip show conv-mesh",
+            "docs/demo_3beat.svg",
+        ):
+            self.assertIn(token, readme_txt)
+
+        # 5. Live 3-beat demo runner & deterministic SVG parity
+        demo_py = PKG_ROOT / "scripts" / "run_demo.py"
+        spec = importlib.util.spec_from_file_location("_conv_mesh_run_demo_test", str(demo_py))
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        demo_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(demo_mod)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = demo_mod.main(["--verify", "--json"])
+        self.assertEqual(rc, 0, buf.getvalue())
+        svg_raw = (PKG_ROOT / "docs" / "demo_3beat.svg").read_bytes()
+        self.assertNotIn(b"\r", svg_raw)
+        self.assertTrue(all(b in (0x09, 0x0A) or 0x20 <= b <= 0x7E for b in svg_raw))
+        self.assertTrue(svg_raw.startswith(b"<svg ") and svg_raw.rstrip().endswith(b"</svg>"))
+        svg_txt = svg_raw.decode("ascii")
+        logo_txt = (PKG_ROOT / "plugin_bundle" / "assets" / "logo.svg").read_text(encoding="ascii")
+        for token in ("#07090e", "#0c1017", "#131924", "#232e42", "#06b6d4", "#10b981"):
+            self.assertIn(token, svg_txt)
+            self.assertIn(token, logo_txt)
+        for token in ("#f43f5e", "#fb7185", "#f59e0b", "#fbbf24", "#34d399", "#38bdf8"):
+            self.assertIn(token, svg_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

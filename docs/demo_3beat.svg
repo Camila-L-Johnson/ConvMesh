@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 584" width="920" height="584" role="img" aria-label="conv-mesh 3-beat live proof demo">
+  <defs>
+    <linearGradient id="cm-accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="50%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer ground surface (--surface-ground #07090e, --border-primary #232e42) -->
+  <rect x="1" y="1" width="918" height="582" rx="10" fill="#07090e" stroke="#232e42" stroke-width="1.5"/>
+
+  <!-- Plugin Topbar (.topbar: --surface-base #0c1017, --border-primary #232e42) -->
+  <rect x="16" y="14" width="888" height="54" rx="8" fill="#0c1017" stroke="#232e42" stroke-width="1"/>
+  <!-- Inline Conv Mesh emblem -->
+  <rect x="28" y="25" width="32" height="32" rx="7" fill="#131924" stroke="#232e42" stroke-width="1"/>
+  <g stroke="url(#cm-accent)" stroke-width="1.8" stroke-linecap="round" fill="none">
+    <line x1="36" y1="34" x2="52" y2="34"/>
+    <line x1="36" y1="34" x2="44" y2="49"/>
+    <line x1="52" y1="34" x2="44" y2="49"/>
+    <line x1="44" y1="40" x2="36" y2="34"/>
+    <line x1="44" y1="40" x2="52" y2="34"/>
+    <line x1="44" y1="40" x2="44" y2="49"/>
+  </g>
+  <circle cx="36" cy="34" r="2.6" fill="#38bdf8"/>
+  <circle cx="52" cy="34" r="2.6" fill="#06b6d4"/>
+  <circle cx="44" cy="49" r="2.6" fill="#34d399"/>
+  <circle cx="44" cy="40" r="3.1" fill="#f1f5f9"/>
+  <text x="72" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Inter', sans-serif" font-size="14" font-weight="700" fill="#f1f5f9">Conv Mesh</text>
+  <rect x="156" y="24" width="54" height="19" rx="4" fill="#06b6d4" fill-opacity="0.12" stroke="#06b6d4" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="183" y="37" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" fill="#38bdf8">v1.2.1</text>
+  <text x="72" y="56" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#94a3b8">20-second live verification -- 3 beats, isolated temp Git repo</text>
+  <rect x="598" y="30" width="94" height="22" rx="4" fill="#06b6d4" fill-opacity="0.12" stroke="#06b6d4" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="645" y="45" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" fill="#38bdf8">PURE STDLIB</text>
+  <rect x="700" y="30" width="102" height="22" rx="4" fill="#10b981" fill-opacity="0.12" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="751" y="45" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" fill="#34d399">0 SPLIT-BRAIN</text>
+  <rect x="810" y="30" width="82" height="22" rx="4" fill="#10b981" fill-opacity="0.12" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="851" y="45" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" fill="#34d399">0 GOSSIP B</text>
+
+  <!-- Beat 1 Card (.card #0c1017 + .item-box #131924) -->
+  <rect x="16" y="80" width="888" height="128" rx="8" fill="#0c1017" stroke="#232e42" stroke-width="1"/>
+  <rect x="28" y="90" width="196" height="21" rx="4" fill="#06b6d4" fill-opacity="0.12" stroke="#06b6d4" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="37" y="104" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" fill="#38bdf8">BEAT 1 | READ-ONLY AUDIT</text>
+  <text x="890" y="104" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#64748b">ZERO REPO WRITES</text>
+  <rect x="28" y="118" width="864" height="78" rx="6" fill="#131924" stroke="#172030" stroke-width="1"/>
+  <text x="40" y="139" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="12" fill="#f1f5f9">$ conv-mesh-hook audit . --markdown</text>
+  <text x="40" y="161" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="12" fill="#34d399">Score: 47/100 (Grade D)  |  Stacks: rust, gpu  |  1 deduped setup step</text>
+  <text x="40" y="183" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="11.5" fill="#38bdf8">Setup: conv-mesh-hook init . --preset rust-cargo --ide claude-code,vscode --with-skills --resolve-paths</text>
+
+  <!-- Beat 2 Card (.card #0c1017 + .item-box #131924) -->
+  <rect x="16" y="220" width="888" height="150" rx="8" fill="#0c1017" stroke="#232e42" stroke-width="1"/>
+  <rect x="28" y="230" width="246" height="21" rx="4" fill="#f43f5e" fill-opacity="0.12" stroke="#f43f5e" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="37" y="244" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" fill="#fb7185">BEAT 2 | CONCURRENT LOCKFILE OCC</text>
+  <text x="890" y="244" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#64748b">2 TABS, 1 CARGO.LOCK</text>
+  <rect x="28" y="258" width="864" height="100" rx="6" fill="#131924" stroke="#172030" stroke-width="1"/>
+  <text x="40" y="279" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="12" fill="#34d399">[tab-a] $ cargo add serde   -&gt; ALLOW  (SHA-256 OCC lease acquired on Cargo.lock)</text>
+  <text x="40" y="301" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="12" fill="#fb7185">[tab-b] $ cargo add tokio   -&gt; DENY   HARD_EXCLUSIVE_LEASE_CONFLICT [Cargo.lock]</text>
+  <text x="54" y="323" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="11.5" fill="#fbbf24">Hint: wait for peer commit/release (Cargo.lock) or inspect with &#x27;conv-mesh-hook status .&#x27;</text>
+  <text x="40" y="346" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="12" fill="#38bdf8">[tab-a] finished -&gt; release -&gt; [tab-b] $ cargo add tokio -&gt; ALLOW (0 clobbered bytes)</text>
+
+  <!-- Beat 3 Card (.card #0c1017 + .item-box #131924) -->
+  <rect x="16" y="382" width="888" height="150" rx="8" fill="#0c1017" stroke="#232e42" stroke-width="1"/>
+  <rect x="28" y="392" width="276" height="21" rx="4" fill="#f59e0b" fill-opacity="0.12" stroke="#f59e0b" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="37" y="406" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" fill="#fbbf24">BEAT 3 | GPU TAINT FENCE &amp; RECOVERY</text>
+  <text x="890" y="406" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#64748b">HEALTH-GATED COMPUTE SLOT</text>
+  <rect x="28" y="420" width="864" height="100" rx="6" fill="#131924" stroke="#172030" stroke-width="1"/>
+  <text x="40" y="441" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="12" fill="#fbbf24">[tab-a] GPU job exits with +3,200 MB leaked VRAM -&gt; demo:gpu_train = TAINTED_RECOVERY</text>
+  <text x="40" y="463" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="12" fill="#fb7185">[tab-b] $ pytest tests/gpu_eval.py -&gt; DENY  SLOT_TAINTED_RECOVERY [gpu_train]</text>
+  <text x="54" y="485" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="11.5" fill="#38bdf8">Hint: inspect GPU/RAM health, then run &#x27;conv-mesh-hook clear-taint gpu_train .&#x27;</text>
+  <text x="40" y="508" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="12" fill="#34d399">[ops]   clear-taint clean -&gt; ALLOW  |  status: tainted=0  split_brain=0  gossip_bytes=0</text>
+
+  <!-- Plugin Status Bar (.status-bar: --surface-base #0c1017, --border-primary #232e42) -->
+  <rect x="16" y="544" width="888" height="28" rx="6" fill="#0c1017" stroke="#232e42" stroke-width="1"/>
+  <text x="28" y="562" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#94a3b8">Reproduce locally: python scripts/run_demo.py --verify</text>
+  <text x="892" y="562" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#64748b">zero network calls | SQLite WAL ?mode=ro</text>
+</svg>

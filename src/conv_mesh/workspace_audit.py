@@ -297,6 +297,7 @@ def audit_workspace(
 
     checks: List[Dict[str, Any]] = []
     recommendations: List[str] = []
+    init_reasons: List[str] = []
 
     # 1. Git worktree readiness (15 pts)
     if git_info.is_git_repo and git_ok:
@@ -330,12 +331,12 @@ def audit_workspace(
         c2_pts, c2_status = 8, "warn"
         c2_detail = ".conv_mesh.toml exists but defines no [[hooks.command_rules]] for heavy local commands."
         recommendations.append(
-            f"Run `conv-mesh-hook init . --preset {rec_preset} --force` or add [[hooks.command_rules]] for {detected_stacks or ['your stack']}."
+            f"Add [[hooks.command_rules]] in `.conv_mesh.toml` for {detected_stacks or ['your stack']} (or pass `--force` to `conv-mesh-hook init`)."
         )
     else:
         c2_pts, c2_status = 0, "fail"
         c2_detail = f"No .conv_mesh.toml found; recommended preset for detected stacks ({', '.join(detected_stacks) or 'generic'}): {rec_preset}."
-        recommendations.append(f"Bootstrap `.conv_mesh.toml` via `conv-mesh-hook init . --preset {rec_preset}`.")
+        init_reasons.append("bootstrap `.conv_mesh.toml`")
     checks.append(
         {
             "id": "config_and_preset_alignment",
@@ -366,7 +367,7 @@ def audit_workspace(
             recommendations.append(f"Add {uncovered} under `[manifests] extra_paths` in `.conv_mesh.toml`.")
         else:
             c3_detail = "Lockfile OCC policy exists, but zero active IDE hooks or MCP configs are wired."
-        recommendations.append("Wire IDE hooks or MCP via `conv-mesh-hook init . --ide auto --with-skills` to enforce OCC locks.")
+        init_reasons.append("enforce lockfile OCC")
     elif not uncovered:
         c3_pts, c3_status = 15, "pass"
         c3_detail = (
@@ -444,7 +445,7 @@ def audit_workspace(
     else:
         c5_pts, c5_status = 0, "warn"
         c5_detail = "No workspace IDE lifecycle hooks wired for conv-mesh yet."
-        recommendations.append("Wire non-destructive IDE hooks via `conv-mesh-hook init . --ide auto --with-skills`.")
+        init_reasons.append("wire IDE hooks")
     checks.append(
         {
             "id": "hook_startup_profile",
@@ -535,11 +536,11 @@ def audit_workspace(
         c8_detail = (
             f"Partial IDE setup (hooks={has_hook}, mcp={has_mcp}, skills={has_skills}, detected_ides={detected_ides or ['none']})."
         )
-        recommendations.append("Run `conv-mesh-hook init . --ide auto --with-skills` to install both hooks and universal skills.")
+        init_reasons.append("complete IDE wiring and universal skills")
     else:
         c8_pts, c8_status = 0, "warn"
         c8_detail = f"Universal skills not yet installed (detected IDEs: {', '.join(detected_ides) or 'none'})."
-        recommendations.append("Run `conv-mesh-hook init . --ide auto --with-skills` to install universal skills and IDE configs.")
+        init_reasons.append("install universal skills")
     checks.append(
         {
             "id": "ide_and_skill_readiness",
@@ -553,7 +554,10 @@ def audit_workspace(
     total_score = sum(int(c["score"]) for c in checks)
     max_score = sum(int(c["max_score"]) for c in checks)
     ide_flag = "auto" if detected_ides else "claude-code,vscode"
-    rec_cmd = f"conv-mesh-hook init . --preset {rec_preset} --ide {ide_flag} --with-skills"
+    rec_cmd = f"conv-mesh-hook init . --preset {rec_preset} --ide {ide_flag} --with-skills --resolve-paths"
+
+    if init_reasons:
+        recommendations.insert(0, f"Run `{rec_cmd}` to {', '.join(init_reasons)}.")
 
     # Deduplicate recommendations while preserving order
     dedup_recs: List[str] = []

@@ -3,7 +3,7 @@
   "description": "Zero-dependency Python 3.11+ local and multi-node concurrency control plane for parallel coding agents across heterogeneous IDEs and foundation models.",
   "upload_type": "software",
   "license": "Apache-2.0",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "publication_date": "2026-12-08",
   "creators": [
     {

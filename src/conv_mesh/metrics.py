@@ -562,6 +562,13 @@ def format_metrics_markdown(report: Mapping[str, Any]) -> str:
     lines = [
         f"### conv-mesh Optimization Metrics (profile=`{report.get('profile', 'minimal')}`, local-only)",
         "",
+        (
+            f"> Summary: `{tk.get('prefix_preserved_turns_pct', 100.0)}%` prefix-preserved turns | "
+            f"`{cm.get('manifest_occ_blocks', 0)}` lockfile OCC blocks | "
+            f"`{hw.get('tainted_cascades_blocked', 0)}` taint cascades blocked | "
+            f"`{hw.get('stale_pids_reaped', 0)}` stale PIDs reaped"
+        ),
+        "",
         "| Metric Family | Key Indicators |",
         "| :--- | :--- |",
         (
@@ -650,7 +657,7 @@ def format_metrics_prometheus(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_metrics_otel_json(report: Mapping[str, Any], *, service_version: str = "1.2.0") -> Dict[str, Any]:
+def format_metrics_otel_json(report: Mapping[str, Any], *, service_version: str = "1.2.1") -> Dict[str, Any]:
     """Build an OpenTelemetry OTLP/JSON resourceMetrics envelope using pure stdlib."""
     now_ns_str = str(time.time_ns())
     tk = report.get("token_kv_cache", {})

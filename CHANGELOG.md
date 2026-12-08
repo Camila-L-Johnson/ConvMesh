@@ -2,6 +2,16 @@
 
 All notable changes to `conv-mesh` are documented in this file.
 
+## 1.2.1
+
+### Added
+- **Reproducible 20-Second 3-Beat Proof Demo & Dark-Mode SVG**: Added pure-stdlib `scripts/run_demo.py` (with `--out-svg` and `--verify` deterministic byte-for-byte parity) and `docs/demo_3beat.svg` proving live workspace auditing, concurrent `cargo add` SHA-256 lockfile OCC blocking/unblocking, and `TAINTED_RECOVERY` GPU fault containment with zero gossip bytes.
+- **Outcome-First README Funnel & Native IDE Worktrees Comparison**: Reordered `README.md` to put Profile B (`pipx`/`uv`/`pip`) + read-only `conv-mesh-hook audit .` above the fold, upgraded the comparison matrix against Native IDE Worktrees (`Claude Code`, `Cursor`, `Codex`), added an honest KV-cache/parallelism framing and 3-command zero-trust self-audit, and moved detailed Profile A/B startup latency notes into `docs/IDE_INTEGRATION_MATRIX.md`.
+- **Actionable Day-1 CLI Recovery Hints & Metrics Summary**: Appended concise 1-line CLI recovery hints (`conv-mesh-hook status .` / `clear-taint <slot> .`) to hard `PreToolUse` slot, taint, and manifest denials (preserving exact machine-readable prefix codes and leaving core backends unchanged), and added a 1-line executive takeaway header to `conv-mesh-hook metrics --format markdown`.
+
+### Fixed
+- **Workspace Audit Setup Command & Deduplication**: Added `--resolve-paths` to `audit_workspace()` `recommended_command` and consolidated redundant `conv-mesh-hook init` next-step bullets into one deduplicated setup step.
+
 ## 1.2.0
 
 ### Added

@@ -1072,6 +1072,44 @@ def _resolve_hook_ttl(rule_ttl: float) -> float:
     return float(rule_ttl)
 
 
+def _append_denial_recovery_hint(
+    resp: Dict[str, Any],
+    *,
+    slot_name: str = "",
+    manifest_rel: str = "",
+) -> Dict[str, Any]:
+    """Attach a concise 1-line CLI recovery hint to hard PreToolUse denials."""
+    if str(resp.get("decision") or "").strip().lower() != "deny":
+        return resp
+    reason = str(resp.get("reason") or "").strip()
+    if not reason or "| Hint:" in reason:
+        return resp
+    upper = reason.upper()
+    slot_arg = str(slot_name or "").strip().split(":")[-1] or "<slot>"
+    if "TAINTED" in upper:
+        hint = f"inspect GPU/RAM health, then run 'conv-mesh-hook clear-taint {slot_arg} .'"
+    elif any(
+        tok in upper
+        for tok in (
+            "COMPUTE_SLOT_",
+            "SLOT_EXCLUSIVE",
+            "DRAIN_IN_PROGRESS",
+            "PARENT_DRAIN",
+            "CHILDREN_ACTIVE",
+            "COMPUTE_LEASE_ERROR",
+        )
+    ):
+        hint = "inspect active holder with 'conv-mesh-hook status .' or wait for release"
+    elif any(tok in upper for tok in ("HARD_EXCLUSIVE_LEASE", "MVCC_OCC_", "MANIFEST", "LOCKED")):
+        target_label = f" ({manifest_rel})" if manifest_rel else ""
+        hint = f"wait for peer commit/release{target_label} or inspect with 'conv-mesh-hook status .'"
+    else:
+        return resp
+    out = dict(resp)
+    out["reason"] = f"{reason} | Hint: {hint}"
+    return out
+
+
 def _rollback_slots(backend: Any, slots: Sequence[Any], cid: str) -> None:
     if not slots:
         return
@@ -1434,6 +1472,7 @@ def evaluate_payload(
                     resp = dec.to_hook_response()
                     if slot_name not in str(resp.get("reason") or ""):
                         resp["reason"] = f"{resp.get('reason', '')} [{slot_name}]"
+                    resp = _append_denial_recovery_hint(resp, slot_name=slot_name)
                     return _finish_pretool(resp, eff_db_p=eff_db, target_rel=norm_slot)
                 if str(dec.reason or "") in ("SLOT_ACQUIRED", "SLOT_DELEGATED"):
                     acq_key = dec.resource_key or norm_slot
@@ -1474,7 +1513,8 @@ def evaluate_payload(
                 if not m_dec.allowed:
                     _rollback_files(eff_backend, newly_acquired_manifests, cid)
                     _rollback_slots(eff_backend, newly_acquired, cid)
-                    return _finish_pretool(m_dec.to_hook_response(), eff_db_p=eff_db, target_rel=rel_m)
+                    resp_m = _append_denial_recovery_hint(m_dec.to_hook_response(), manifest_rel=rel_m)
+                    return _finish_pretool(resp_m, eff_db_p=eff_db, target_rel=rel_m)
                 if str(m_dec.reason or "") in ("LEASE_ACQUIRED", "MANIFEST_LEASE_ACQUIRED", "LEASE_DELEGATED"):
                     newly_acquired_manifests.append(
                         (
@@ -1639,8 +1679,9 @@ def evaluate_payload(
                         )
                     if not dec.allowed:
                         _rollback_files(eff_backend, newly_acquired_files, cid)
+                        resp_f = _append_denial_recovery_hint(dec.to_hook_response(), manifest_rel=rel_path)
                         return _finish_pretool(
-                            dec.to_hook_response(),
+                            resp_f,
                             eff_db_p=eff_db,
                             target_rel=rel_path,
                             target_abs=_resolve_contained_file(tf),

@@ -1,7 +1,7 @@
 {
   "name": "conv-mesh",
   "displayName": "Conv Mesh",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Zero-dependency cross-conversation coordination core, lifecycle hook harness, Git worktree merge queue, async peer mailbox, and 4-panel MCP App side pane.",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/Camila-L-Johnson/ConvMesh",

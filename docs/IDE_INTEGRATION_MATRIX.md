@@ -51,3 +51,30 @@ re-runs update cleanly without overwriting user instructions.
   `a2a://conv-mesh/agent-card.json` as an MCP resource, emit live Agent Cards
   via `conv-mesh-hook a2a-card .`, and translate peer mailbox entries to/from
   A2A Task envelopes without opening network sockets or leaking local paths.
+
+## Distribution Profiles & Startup Latency
+
+`conv-mesh` ships in two distribution profiles from the same pure-stdlib codebase:
+
+- **Profile A (OS-Targeted Vendored Plugin Bundles, `-I -S -O`, `< 75 ms` target):**
+  `conv-mesh-plugin-win.zip` and `conv-mesh-plugin-unix.zip` invoke Python directly
+  with `-I -S -O`:
+  - Windows hooks (`hooks.json`): `py -3 -I -S -O "./hooks/run_hook.py" pretool`
+  - Unix/macOS hooks (`hooks.json`): `python3 -I -S -O "./hooks/run_hook.py" pretool`
+  - MCP server (`mcp_config.json`): `py -3 -I -S -O "${PLUGIN_ROOT}/mcp/run_server.py"`
+    (Windows) or `python3 -I -S -O "${PLUGIN_ROOT}/mcp/run_server.py"` (Unix).
+  Hooks use relative `./hooks/run_hook.py` because plugin hosts execute hook
+  commands from the plugin root without interpolating `${PLUGIN_ROOT}` inside
+  shell strings, while `mcp_config.json` expands `${PLUGIN_ROOT}` in `args`.
+  Skipping `site.py` (`-S`) and assertions (`-O`) avoids `console_scripts`
+  wrapper hops, measuring `58.751 ms` RO P50 (`66.543 ms` P95 / `71.017 ms` P99;
+  `9.2%` faster than `64.706 ms` default Python) on Windows AMD64. On Windows
+  without `py -3`, replace `py -3` with `python`.
+- **Profile B (Standard Python Package via `pip` / `pipx` / `uv tool`):**
+  Exposes `conv-mesh-mcp`, `conv-mesh-hook`, and `conv-mesh-triage`.
+  1. **Windows `console_scripts` latency:** `.exe` wrappers initialize `site.py`
+     and add a launcher hop (`~78-80 ms` P50 under `cmd /c`, slower than Profile A).
+  2. **GUI `PATH` isolation:** Desktop hosts launched outside a login shell often
+     omit `~/.local/bin` or virtualenv `Scripts/`. Pass `--resolve-paths` to
+     `conv-mesh-hook init` to bake absolute entrypoints (or `-I -S -O`
+     `sys.executable` module fallbacks), or use Profile A plugin ZIPs.

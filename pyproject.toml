@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "conv-mesh"
-version = "1.2.0"
+version = "1.2.1"
 description = "Zero-dependency cross-IDE, model-agnostic multi-agent coordination core, lifecycle hooks, and MCP server"
 readme = "README.md"
 license = "Apache-2.0"
