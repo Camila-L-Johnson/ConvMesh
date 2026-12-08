@@ -771,19 +771,6 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         reparse_repo.mkdir()
         _init_git_repo_fast(reparse_repo)
         self.assertFalse(_has_reparse_conv_mesh_storage(reparse_repo / ".git"))
-        outside_hw = self.tmp / "outside_hw.json"
-        outside_hw.write_text("{}\n", encoding="utf-8")
-        cm_dir = reparse_repo / ".git" / "conv-mesh"
-        cm_dir.mkdir(parents=True, exist_ok=True)
-        sym_hw = cm_dir / "hardware_profile.json"
-        try:
-            os.symlink(str(outside_hw), str(sym_hw))
-            self.assertTrue(_has_reparse_conv_mesh_storage(reparse_repo / ".git"))
-            git_info = resolve_git_common_dir(reparse_repo)
-            self.assertFalse(git_info.is_git_repo)
-            self.assertEqual(git_info.validation_error, "REPARSE_CONV_MESH_DIR_REJECTED")
-        except (OSError, NotImplementedError):
-            pass
 
         # String-aware JSONC stripping preserves ,} and ,] inside string literals
         raw_jsonc = '{\n  // comment\n  "pattern": "foo,} and [,]",\n  "ok": true,\n}\n'
@@ -1000,17 +987,43 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
             cli_main(["doctor", str(pure_repo), "--json"])
         self.assertFalse(hw_p.exists())
 
-        # Symlinked hardware_profile path rejected before resolve/os.replace
+    def test_q22_symlink_reparse_conv_mesh_storage_rejected(self) -> None:
+        from conv_mesh.paths import _has_reparse_conv_mesh_storage, resolve_git_common_dir
+
+        reparse_repo = self.tmp / "reparse_hw_repo_sym"
+        reparse_repo.mkdir()
+        _init_git_repo_fast(reparse_repo)
+        outside_hw = self.tmp / "outside_hw.json"
+        outside_hw.write_text("{}\n", encoding="utf-8")
+        cm_dir = reparse_repo / ".git" / "conv-mesh"
+        cm_dir.mkdir(parents=True, exist_ok=True)
+        sym_hw = cm_dir / "hardware_profile.json"
+        try:
+            os.symlink(str(outside_hw), str(sym_hw))
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink creation unavailable on host: {exc}")
+        self.assertTrue(_has_reparse_conv_mesh_storage(reparse_repo / ".git"))
+        git_info = resolve_git_common_dir(reparse_repo)
+        self.assertFalse(git_info.is_git_repo)
+        self.assertEqual(git_info.validation_error, "REPARSE_CONV_MESH_DIR_REJECTED")
+
+    def test_pkg_sq06_symlink_hardware_profile_rejected(self) -> None:
+        from conv_mesh.health import (
+            detect_host_hardware_profile,
+            load_hardware_profile,
+            save_hardware_profile,
+        )
+
         outside = self.tmp / "outside.json"
         link_p = self.tmp / "sym_hw.json"
         prof = detect_host_hardware_profile(use_cache=False)
         try:
             os.symlink(str(outside), str(link_p))
-            with self.assertRaises(ValueError):
-                save_hardware_profile(prof, link_p)
-            self.assertIsNone(load_hardware_profile(link_p))
-        except (OSError, NotImplementedError):
-            pass
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink creation unavailable on host: {exc}")
+        with self.assertRaises(ValueError):
+            save_hardware_profile(prof, link_p)
+        self.assertIsNone(load_hardware_profile(link_p))
 
 
 if __name__ == "__main__":
