@@ -55,10 +55,37 @@ Beat 3 (taint):  [tab-a] VRAM leak -> TAINTED_RECOVERY | [tab-b] torchrun eval.p
 Beat 4 (clean):  clear-taint clean -> ALLOW         | status: tainted=0, split_brain=0, gossip_bytes=0, prefix=100%
 ```
 
-Reproduce every line locally in an isolated temp Git repo (zero network calls):
+Reproduce every line locally in an isolated temporary 3-file Git repo (never
+scans or modifies your workspace; zero network calls):
 
 ```sh
+python scripts/run_demo.py --verify              # guided 8-check Pre/Post walkthrough + SVG check
+python scripts/run_demo.py --verify --markdown   # copy-paste Markdown Pre/Post table
+python scripts/run_demo.py --verify --compact    # terse 5-line CI summary (or --json)
+```
+
+- **Why the sandbox stops at `93/100` (Grade A) instead of `100/100`:** The 7
+  remaining points are optional upgrades, not errors -- `-3` because `init`
+  wires Profile B CLI hooks (Profile A `-I -S -O` plugin ZIP adds `+3`), and
+  `-4` because `CONV_MESH_GPU_PROBE=auto` is unset in the sandbox. Your own
+  repo's baseline varies by host tier and hardware (CPU-only repos start at
+  `55/100`; MCP-only IDEs such as VS Code or Codex score `10/10` on Hook Speed
+  via MCP alone and can reach `100/100`).
+- **PowerShell Quick Reference (Windows PowerShell 5.1+ / `pwsh`):**
+
+```powershell
+# 1. Full guided demo + SVG verify (safe temp sandbox)
 python scripts/run_demo.py --verify
+# 2. Copy-paste Markdown Pre/Post table
+python scripts/run_demo.py --verify --markdown
+# 3. Short 5-line CI summary (or raw JSON via --json)
+python scripts/run_demo.py --verify --compact
+# 4. Score your own repo safely (read-only + beginner glossary)
+conv-mesh-hook audit . --markdown --explain
+# 5. One-line Pre/Post diff on your own repo (PowerShell 5.1 safe ';')
+conv-mesh-hook audit . --json --out before.json; conv-mesh-hook init . --preset auto --ide auto --with-skills --resolve-paths; conv-mesh-hook audit . --compare before.json --markdown
+# 6. Enable optional live GPU leak check in this PowerShell session
+$env:CONV_MESH_GPU_PROBE = "auto"; conv-mesh-hook audit . --markdown
 ```
 
 ## Why Not Just Native IDE Worktrees?

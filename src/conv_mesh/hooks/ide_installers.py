@@ -82,7 +82,7 @@ def detect_present_ides(repo_root: Path) -> List[str]:
     root = Path(repo_root).expanduser().resolve()
     detected: List[str] = []
     markers = (
-        ("antigravity", (".agents",)),
+        ("antigravity", (".agents/hooks.json", ".agents/plugins", ".agents/rules", ".agents/workflows")),
         ("claude-code", (".claude", "CLAUDE.md")),
         ("gemini-cli", (".gemini",)),
         ("cursor", (".cursor", ".cursorrules")),

@@ -27,7 +27,7 @@
   <text x="68" y="35" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Inter', sans-serif" font-size="14" font-weight="700" fill="#f1f5f9">Conv Mesh</text>
   <rect x="150" y="21" width="52" height="19" rx="4" fill="#06b6d4" fill-opacity="0.12" stroke="#06b6d4" stroke-opacity="0.4" stroke-width="1"/>
   <text x="176" y="34" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10" font-weight="600" fill="#38bdf8">v1.2.1</text>
-  <text x="68" y="52" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10" fill="#94a3b8">Multi-agent coordination proof -- live SQLite WAL execution</text>
+  <text x="68" y="52" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10" fill="#94a3b8">Sandbox demo (3-file temp Git repo) -- live SQLite WAL execution</text>
   <rect x="646" y="27" width="92" height="22" rx="4" fill="#06b6d4" fill-opacity="0.12" stroke="#06b6d4" stroke-opacity="0.4" stroke-width="1"/>
   <text x="692" y="41" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10" font-weight="600" fill="#38bdf8">PURE STDLIB</text>
   <rect x="746" y="27" width="102" height="22" rx="4" fill="#10b981" fill-opacity="0.12" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>
@@ -40,13 +40,13 @@
   <circle cx="30" cy="92" r="4" fill="#06b6d4"/>
   <text x="40" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Inter', sans-serif" font-size="12" font-weight="700" fill="#f1f5f9">Agent Tab A</text>
   <text x="118" y="96" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10" fill="#64748b">Claude Code / Cursor</text>
-  <rect x="466" y="81" width="132" height="20" rx="4" fill="#10b981" fill-opacity="0.12" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>
-  <text x="532" y="94" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="9.5" font-weight="600" fill="#34d399">AUDIT 47 -&gt; 93 A</text>
+  <rect x="454" y="81" width="144" height="20" rx="4" fill="#10b981" fill-opacity="0.12" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="526" y="94" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="9.5" font-weight="600" fill="#34d399">PRE 47 D -&gt; POST 93 A</text>
   <rect x="24" y="108" width="576" height="162" rx="6" fill="#131924" stroke="#172030" stroke-width="1"/>
   <text x="34" y="126" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#f1f5f9">$ conv-mesh-hook audit . --markdown</text>
-  <text x="34" y="144" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#fbbf24">-&gt; 47/100 (Grade D) | stacks: rust, python, gpu</text>
+  <text x="34" y="144" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#fbbf24">-&gt; Pre-test: 47/100 (Grade D) | stacks: rust, python, gpu</text>
   <text x="34" y="162" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#38bdf8">$ conv-mesh-hook init . --preset polyglot-ml --with-skills --resolve-paths</text>
-  <text x="34" y="180" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#34d399">-&gt; re-audit: 93/100 (Grade A) | hooks + 6 skills wired</text>
+  <text x="34" y="180" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#34d399">-&gt; Post-test: 93/100 (Grade A, +46) | hooks + 6 skills</text>
   <line x1="34" y1="189" x2="590" y2="189" stroke="#232e42" stroke-width="1"/>
   <text x="34" y="206" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#f1f5f9">$ cargo add serde</text>
   <text x="34" y="224" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#34d399">-&gt; ALLOW  Cargo.lock SHA-256 OCC lease (ee01e6df...) -&gt; release</text>
@@ -84,8 +84,8 @@
   <text x="642" y="125" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="9.5" font-weight="600" fill="#64748b">WORKSPACE READINESS</text>
   <rect x="822" y="114" width="102" height="19" rx="4" fill="#10b981" fill-opacity="0.12" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>
   <text x="873" y="127" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="9.5" font-weight="600" fill="#34d399">47 D -&gt; 93 A</text>
-  <text x="642" y="148" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#f1f5f9">preset: polyglot-ml</text>
-  <text x="642" y="167" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10" fill="#94a3b8">stacks: rust, python, gpu</text>
+  <text x="642" y="148" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="10.5" fill="#f1f5f9">preset: polyglot-ml (+46 pts)</text>
+  <text x="642" y="167" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace" font-size="9.5" fill="#94a3b8">optional -7: -3 CLI hook, -4 GPU env</text>
 
   <!-- Side Pane Card 2: Manifest Leases -->
   <rect x="632" y="192" width="302" height="84" rx="6" fill="#131924" stroke="#172030" stroke-width="1"/>

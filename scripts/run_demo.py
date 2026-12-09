@@ -70,7 +70,7 @@ def run_three_beat_demo() -> Dict[str, Any]:
     from conv_mesh.hooks.pretool import evaluate_payload
     from conv_mesh.paths import HealthCheckResult
     from conv_mesh.sqlite_backend import SqliteLocalBackend
-    from conv_mesh.workspace_audit import audit_workspace
+    from conv_mesh.workspace_audit import audit_workspace, compare_workspace_audits
 
     with tempfile.TemporaryDirectory(prefix="conv_mesh_demo_") as td:
         base = Path(td).resolve()
@@ -314,19 +314,43 @@ def run_three_beat_demo() -> Dict[str, Any]:
         if gossip_bytes != 0:
             raise AssertionError(f"Expected 0 gossip bytes on clean turns, got {gossip_bytes}")
 
+        comparison = compare_workspace_audits(audit_before, audit_after)
+        init_cmd_executed = (
+            f"conv-mesh-hook init . --preset {preset} --ide claude-code,vscode --with-skills --no-hw-sync"
+        )
+
         return {
             "ok": True,
             "version": str(__version__),
+            "sandbox": {
+                "isolated_temp_repo": True,
+                "host_repo_modified": False,
+                "synthetic_files": ["Cargo.toml", "Cargo.lock", "pyproject.toml"],
+                "simulated_gpu_probe": "nvidia-smi",
+                "init_command_executed": init_cmd_executed,
+                "score_your_own_repo_command": "conv-mesh-hook audit . --markdown --explain",
+            },
             "beat1_audit": {
                 "score": int(audit_before["score"]),
                 "max_score": int(audit_before["max_score"]),
                 "grade": str(audit_before["grade"]),
                 "score_after": int(audit_after["score"]),
                 "grade_after": str(audit_after["grade"]),
+                "score_delta": int(comparison["score_delta"]),
+                "grade_before_summary": str(comparison["grade_before_summary"]),
+                "grade_after_summary": str(comparison["grade_after_summary"]),
+                "host_tier_before": dict(comparison["host_tier_before"]),
+                "host_tier_after": dict(comparison["host_tier_after"]),
+                "detected_ides_before": list(comparison["detected_ides_before"]),
+                "detected_ides_after": list(comparison["detected_ides_after"]),
                 "recommended_preset": preset,
                 "detected_stacks": list(audit_before["detected_stacks"]),
                 "recommended_command": str(audit_before["recommended_command"]),
                 "init_recommendation_count": init_rec_count,
+                "checks_before": list(audit_before["checks"]),
+                "checks_after": list(audit_after["checks"]),
+                "check_deltas": list(comparison["check_deltas"]),
+                "remaining_gaps": list(comparison["remaining_gaps"]),
             },
             "beat2_occ": {
                 "cargo_lock_sha8": cargo_lock_sha8,
@@ -372,9 +396,9 @@ def render_demo_svg(result: Dict[str, Any]) -> str:
     mono = "ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace"
 
     a_line1 = "$ conv-mesh-hook audit . --markdown"
-    a_line2 = f"-> {b1['score']}/{b1['max_score']} (Grade {b1['grade']}) | stacks: {stacks_str}"
+    a_line2 = f"-> Pre-test: {b1['score']}/{b1['max_score']} (Grade {b1['grade']}) | stacks: {stacks_str}"
     a_line3 = f"$ conv-mesh-hook init . --preset {preset} --with-skills --resolve-paths"
-    a_line4 = f"-> re-audit: {b1['score_after']}/{b1['max_score']} (Grade {b1['grade_after']}) | hooks + 6 skills wired"
+    a_line4 = f"-> Post-test: {b1['score_after']}/{b1['max_score']} (Grade {b1['grade_after']}, +{b1['score_delta']}) | hooks + 6 skills"
     a_line5 = "$ cargo add serde"
     a_line6 = f"-> ALLOW  Cargo.lock SHA-256 OCC lease ({sha8}...) -> release"
     a_line7 = "$ torchrun train.py  (exits +3,200 MB leaked VRAM)"
@@ -388,6 +412,13 @@ def render_demo_svg(result: Dict[str, Any]) -> str:
     b_line6 = "-> DENY   SLOT_TAINTED_RECOVERY [gpu_train]"
     b_line7 = _clip(f"Hint: {b3_hint}", 94)
     b_line8 = "-> retry after clear-taint: ALLOW (0 split-brain, 0 gossip B)"
+
+    rem_total = int(b1["max_score"]) - int(b1["score_after"])
+    side_gap_line = (
+        f"optional -{rem_total}: -3 CLI hook, -4 GPU env"
+        if rem_total == 7
+        else f"stacks: {stacks_str}"
+    )
 
     lines: List[str] = [
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" role="img" aria-label="conv-mesh split-pane live proof demo">',
@@ -419,7 +450,7 @@ def render_demo_svg(result: Dict[str, Any]) -> str:
         f'  <text x="68" y="35" font-family="{sans}" font-size="14" font-weight="700" fill="#f1f5f9">Conv Mesh</text>',
         '  <rect x="150" y="21" width="52" height="19" rx="4" fill="#06b6d4" fill-opacity="0.12" stroke="#06b6d4" stroke-opacity="0.4" stroke-width="1"/>',
         f'  <text x="176" y="34" text-anchor="middle" font-family="{mono}" font-size="10" font-weight="600" fill="#38bdf8">v{_esc(ver)}</text>',
-        f'  <text x="68" y="52" font-family="{mono}" font-size="10" fill="#94a3b8">Multi-agent coordination proof -- live SQLite WAL execution</text>',
+        f'  <text x="68" y="52" font-family="{mono}" font-size="10" fill="#94a3b8">Sandbox demo (3-file temp Git repo) -- live SQLite WAL execution</text>',
         '  <rect x="646" y="27" width="92" height="22" rx="4" fill="#06b6d4" fill-opacity="0.12" stroke="#06b6d4" stroke-opacity="0.4" stroke-width="1"/>',
         f'  <text x="692" y="41" text-anchor="middle" font-family="{mono}" font-size="10" font-weight="600" fill="#38bdf8">PURE STDLIB</text>',
         '  <rect x="746" y="27" width="102" height="22" rx="4" fill="#10b981" fill-opacity="0.12" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>',
@@ -432,8 +463,8 @@ def render_demo_svg(result: Dict[str, Any]) -> str:
         '  <circle cx="30" cy="92" r="4" fill="#06b6d4"/>',
         f'  <text x="40" y="96" font-family="{sans}" font-size="12" font-weight="700" fill="#f1f5f9">Agent Tab A</text>',
         f'  <text x="118" y="96" font-family="{mono}" font-size="10" fill="#64748b">Claude Code / Cursor</text>',
-        '  <rect x="466" y="81" width="132" height="20" rx="4" fill="#10b981" fill-opacity="0.12" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>',
-        f'  <text x="532" y="94" text-anchor="middle" font-family="{mono}" font-size="9.5" font-weight="600" fill="#34d399">AUDIT 47 -&gt; 93 A</text>',
+        '  <rect x="454" y="81" width="144" height="20" rx="4" fill="#10b981" fill-opacity="0.12" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>',
+        f'  <text x="526" y="94" text-anchor="middle" font-family="{mono}" font-size="9.5" font-weight="600" fill="#34d399">PRE {b1["score"]} {b1["grade"]} -&gt; POST {b1["score_after"]} {b1["grade_after"]}</text>',
         '  <rect x="24" y="108" width="576" height="162" rx="6" fill="#131924" stroke="#172030" stroke-width="1"/>',
         f'  <text x="34" y="126" font-family="{mono}" font-size="10.5" fill="#f1f5f9">{_esc(a_line1)}</text>',
         f'  <text x="34" y="144" font-family="{mono}" font-size="10.5" fill="#fbbf24">{_esc(a_line2)}</text>',
@@ -476,8 +507,8 @@ def render_demo_svg(result: Dict[str, Any]) -> str:
         f'  <text x="642" y="125" font-family="{mono}" font-size="9.5" font-weight="600" fill="#64748b">WORKSPACE READINESS</text>',
         '  <rect x="822" y="114" width="102" height="19" rx="4" fill="#10b981" fill-opacity="0.12" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>',
         f'  <text x="873" y="127" text-anchor="middle" font-family="{mono}" font-size="9.5" font-weight="600" fill="#34d399">{b1["score"]} D -&gt; {b1["score_after"]} {b1["grade_after"]}</text>',
-        f'  <text x="642" y="148" font-family="{mono}" font-size="10.5" fill="#f1f5f9">preset: {_esc(preset)}</text>',
-        f'  <text x="642" y="167" font-family="{mono}" font-size="10" fill="#94a3b8">stacks: {_esc(stacks_str)}</text>',
+        f'  <text x="642" y="148" font-family="{mono}" font-size="10.5" fill="#f1f5f9">preset: {_esc(preset)} (+{b1["score_delta"]} pts)</text>',
+        f'  <text x="642" y="167" font-family="{mono}" font-size="9.5" fill="#94a3b8">{_esc(side_gap_line)}</text>',
         "",
         "  <!-- Side Pane Card 2: Manifest Leases -->",
         '  <rect x="632" y="192" width="302" height="84" rx="6" fill="#131924" stroke="#172030" stroke-width="1"/>',
@@ -517,6 +548,235 @@ def render_demo_svg(result: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+_POWERSHELL_QUICK_REF: Sequence[tuple[str, str]] = (
+    ("Full guided demo + SVG verify", "python scripts/run_demo.py --verify"),
+    ("Copy-paste Markdown Pre/Post table", "python scripts/run_demo.py --verify --markdown"),
+    ("Short 5-line CI summary (or raw JSON via --json)", "python scripts/run_demo.py --verify --compact"),
+    ("Score your own repo safely (read-only + glossary)", "conv-mesh-hook audit . --markdown --explain"),
+    (
+        "One-line Pre/Post diff on your own repo (PS 5.1 safe ';')",
+        "conv-mesh-hook audit . --json --out before.json; conv-mesh-hook init . --preset auto --ide auto --with-skills --resolve-paths; conv-mesh-hook audit . --compare before.json --markdown",
+    ),
+    (
+        "Enable optional live GPU leak check in this PowerShell session",
+        '$env:CONV_MESH_GPU_PROBE = "auto"; conv-mesh-hook audit . --markdown',
+    ),
+)
+
+
+def format_powershell_reference(*, fmt: str = "text") -> str:
+    """Format the curated 6-command PowerShell 5.1-safe demo and audit reference."""
+    if str(fmt or "text").strip().lower() == "markdown":
+        lines = [
+            "#### PowerShell Quick Reference (Windows PowerShell 5.1+ / pwsh)",
+            "",
+            "```powershell",
+        ]
+        for label, cmd in _POWERSHELL_QUICK_REF:
+            lines.append(f"# {label}")
+            lines.append(cmd)
+        lines.append("```")
+        return "\n".join(lines) + "\n"
+
+    lines = [
+        "-" * 80,
+        "POWERSHELL QUICK REFERENCE (Windows PowerShell 5.1+ / pwsh)",
+        "-" * 80,
+    ]
+    for idx, (label, cmd) in enumerate(_POWERSHELL_QUICK_REF, start=1):
+        lines.append(f"  {idx}. {label}:")
+        lines.append(f"       {cmd}")
+    return "\n".join(lines) + "\n"
+
+
+def format_demo_report(
+    result: Dict[str, Any],
+    *,
+    fmt: str = "text",
+    compact: bool = False,
+    explain: bool = False,
+    verified: bool = False,
+    include_ps_ref: bool | None = None,
+) -> str:
+    """Render the live proof demo report for both IDE beginners and experienced developers."""
+    from conv_mesh.workspace_audit import format_audit_comparison
+
+    b1 = result["beat1_audit"]
+    b2 = result["beat2_occ"]
+    b3 = result["beat3_taint"]
+    sb = result.get("sandbox") or {}
+    show_ps = (sys.platform == "win32") if include_ps_ref is None else bool(include_ps_ref)
+
+    b2_hint = str(b2["tab_b_blocked_reason"]).split("| Hint:", 1)[-1].strip()
+    b3_hint = str(b3["tab_b_blocked_reason"]).split("| Hint:", 1)[-1].strip()
+    synth_files = ", ".join(sb.get("synthetic_files") or ("Cargo.toml", "Cargo.lock", "pyproject.toml"))
+    sim_gpu = str(sb.get("simulated_gpu_probe") or "nvidia-smi")
+    init_cmd = str(
+        sb.get("init_command_executed")
+        or f"conv-mesh-hook init . --preset {b1['recommended_preset']} --ide claude-code,vscode --with-skills --no-hw-sync"
+    )
+
+    if compact:
+        lines = [
+            f"Sandbox: isolated temp Git repo ({synth_files}, mock {sim_gpu}; "
+            "run 'conv-mesh-hook audit . --markdown' to score your own repo)",
+            f"Beat 1 (audit): {b1['score']}/{b1['max_score']} Grade {b1['grade']} -> "
+            f"{b1['score_after']}/{b1['max_score']} Grade {b1['grade_after']} ({b1['recommended_preset']})",
+            f"Beat 2 (OCC):   tab-a={b2['tab_a_decision']} -> "
+            f"tab-b={b2['tab_b_blocked_decision']} -> unblock={b2['tab_b_after_release_decision']}",
+            f"Beat 3 (taint): state={b3['post_leak_state']} -> "
+            f"block={b3['tab_b_blocked_decision']} -> clear={b3['cleared_ok']} -> "
+            f"gossip={b3['gossip_bytes_injected']}B",
+        ]
+        if verified:
+            lines.append(f"SVG verify: ok={result['ok']}")
+        out = "\n".join(lines) + "\n"
+        if include_ps_ref is True:
+            out += "\n" + format_powershell_reference(fmt="text")
+        return out
+
+    cmp_payload = {
+        "score_before": b1["score"],
+        "score_after": b1["score_after"],
+        "score_delta": b1["score_delta"],
+        "max_score": b1["max_score"],
+        "grade_before": b1["grade"],
+        "grade_after": b1["grade_after"],
+        "grade_before_summary": b1.get("grade_before_summary", ""),
+        "grade_after_summary": b1.get("grade_after_summary", ""),
+        "host_tier_before": b1.get("host_tier_before") or {},
+        "host_tier_after": b1.get("host_tier_after") or {},
+        "detected_stacks": b1.get("detected_stacks") or [],
+        "detected_ides_before": b1.get("detected_ides_before") or [],
+        "detected_ides_after": b1.get("detected_ides_after") or [],
+        "recommended_preset": b1.get("recommended_preset", ""),
+        "check_deltas": b1.get("check_deltas") or [],
+        "remaining_gaps": b1.get("remaining_gaps") or [],
+    }
+
+    if str(fmt or "text").strip().lower() == "markdown":
+        lines = [
+            f"## conv-mesh Live Proof Demo (v{result['version']}) -- Safe Isolated Sandbox",
+            "",
+            f"- **Sandbox:** isolated temp Git repo (`{synth_files}`, mock `{sim_gpu}`).",
+            "- **Your files:** untouched -- nothing in your workspace or IDE was scanned or modified.",
+            f"- **Setup executed in sandbox:** `{init_cmd}`",
+            "",
+            format_audit_comparison(cmp_payload, fmt="markdown", explain=explain).rstrip(),
+            "",
+            "> **Note on your own repo:** Baselines vary by host tier and hardware (CPU-only repos start at `55/100`; MCP-only IDEs like VS Code or Codex score `10/10` on Hook Speed via MCP alone and can reach `100/100`).",
+            "",
+            "### Beat 2: Lockfile Collision Guard (2 AI Tabs Running `cargo add` Together)",
+            "",
+            f"- **Tab A** runs `cargo add serde` -> `ALLOW` (acquires SHA-256 lock on `Cargo.lock`, `{b2['cargo_lock_sha8']}...`).",
+            f"- **Tab B** runs `cargo add tokio` -> `DENY` (`HARD_EXCLUSIVE_LEASE_CONFLICT` -- stopped before corrupting `Cargo.lock`).",
+            f"  - Recovery hint: `{b2_hint}`",
+            "- **Tab A** finishes and releases `Cargo.lock` -> **Tab B** retries -> `ALLOW` (`0` clobbered lockfile bytes).",
+            "",
+            "### Beat 3: GPU Crash Containment & Zero Prompt Bloat",
+            "",
+            f"- **Tab A** GPU run exits with `+3,200 MB` leaked VRAM -> `demo:gpu_train` fenced to `{b3['post_leak_state']}` (parent `compute_host` guarded as `{b3['parent_tainted_state']}`).",
+            f"- **Tab B** runs `{b3['gpu_command']}` -> `DENY` (`SLOT_TAINTED_RECOVERY` -- blocks cascading OOM crash).",
+            f"  - Recovery hint: `{b3_hint}`",
+            "- **Recovery:** GPU memory reclaimed -> `clear-taint` verifies healthy GPU -> `CLEAN_FREE` -> **Tab B** retries -> `ALLOW`.",
+            f"- **Prompt hygiene:** `{b3['gossip_bytes_injected']} B` injected on normal turns (`{b3['prefix_preserved_pct']}%` prompt prefix cache preserved, `{b3['split_brain_count']}` split-brain events).",
+            "",
+            "### Try This On Your Own Repository",
+            "",
+        ]
+        if verified:
+            status_txt = "PASS (docs/demo_3beat.svg matches live run byte-for-byte)" if result["ok"] else f"FAIL ({result.get('error', '')})"
+            lines.append(f"- **SVG parity check:** `{status_txt}`")
+            lines.append("")
+        lines.extend(
+            [
+                "1. Score your own repo safely (read-only, changes 0 files): `conv-mesh-hook audit . --markdown --explain`",
+                "2. Preview setup changes before modifying files: `conv-mesh-hook init . --preset auto --ide auto --with-skills --dry-run`",
+                "3. Apply setup and re-check: `conv-mesh-hook init . --preset auto --ide auto --with-skills --resolve-paths` then `conv-mesh-hook audit . --markdown`",
+                "4. Pro tip (exact Pre/Post diff on your own repo): `conv-mesh-hook audit . --json --out before.json` then after `init`: `conv-mesh-hook audit . --compare before.json --markdown`",
+            ]
+        )
+        out = "\n".join(lines) + "\n"
+        if show_ps:
+            out += "\n" + format_powershell_reference(fmt="markdown")
+        return out
+
+    # Default: IDE-pane-safe 88-col pure 7-bit ASCII guided walkthrough
+    bar = "=" * 80
+    sep = "-" * 80
+    lines = [
+        bar,
+        f"conv-mesh Live Proof Demo (v{result['version']}) -- Safe Isolated Sandbox",
+        bar,
+        f"Sandbox: isolated temp Git repo ({synth_files}, mock {sim_gpu})",
+        "Your files: UNTOUCHED -- nothing in your current directory or IDE was modified.",
+        "",
+        sep,
+        f"BEAT 1: PRE-TEST vs POST-TEST READINESS ({b1['score']}/{b1['max_score']} Grade {b1['grade']} -> "
+        f"{b1['score_after']}/{b1['max_score']} Grade {b1['grade_after']}, +{b1['score_delta']})",
+        sep,
+        "  Pre-test:  conv-mesh-hook audit . (read-only on unconfigured 3-file repo)",
+        f"  Setup:     {init_cmd}",
+        "  Post-test: conv-mesh-hook audit . (verifies new guardrails)",
+        "",
+        format_audit_comparison(cmp_payload, fmt="text", explain=explain, width=86).rstrip(),
+        "  Note on your own repo: baselines vary by host tier and hardware (CPU-only repos",
+        "  start at 55/100; MCP-only IDEs like VS Code/Codex score 10/10 on Hook Speed via",
+        "  MCP alone and can reach 100/100).",
+        "",
+        sep,
+        "BEAT 2: LOCKFILE COLLISION GUARD (2 AI Tabs Running 'cargo add' Together)",
+        sep,
+        f"  [Tab A] cargo add serde -> ALLOW (locked Cargo.lock, SHA-256: {b2['cargo_lock_sha8']}...)",
+        "  [Tab B] cargo add tokio -> DENY  [HARD_EXCLUSIVE_LEASE_CONFLICT]",
+        "          Stopped before corrupting Cargo.lock while Tab A is writing it.",
+        f"          Hint: {b2_hint}",
+        "  [Tab A] finishes and releases Cargo.lock",
+        "  [Tab B] retries cargo add tokio -> ALLOW (0 clobbered lockfile bytes)",
+        "",
+        sep,
+        "BEAT 3: GPU CRASH CONTAINMENT & ZERO PROMPT BLOAT",
+        sep,
+        "  [Tab A] torchrun train.py exits with +3,200 MB leaked VRAM",
+        f"          -> demo:gpu_train fenced to {b3['post_leak_state']} (parent compute_host guarded)",
+        f"  [Tab B] {b3['gpu_command']} -> DENY [SLOT_TAINTED_RECOVERY]",
+        "          Blocked to stop a cascading out-of-memory crash on the leaked GPU.",
+        f"          Hint: {b3_hint}",
+        "  [Fix]   GPU memory reclaimed -> clear-taint verifies healthy GPU -> CLEAN_FREE",
+        f"  [Tab B] retries {b3['gpu_command']} -> ALLOW ({b3['split_brain_count']} split-brain events)",
+        f"  Prompt hygiene: {b3['gossip_bytes_injected']} extra bytes injected on normal turns "
+        f"({b3['prefix_preserved_pct']}% prefix cache kept)",
+        "",
+        sep,
+        "VERIFICATION & TRY THIS ON YOUR OWN REPOSITORY",
+        sep,
+    ]
+    if verified:
+        if result["ok"]:
+            lines.append("  SVG parity: PASS (docs/demo_3beat.svg matches live run byte-for-byte)")
+        else:
+            lines.append(f"  SVG parity: FAIL ({result.get('error', 'MISMATCH')})")
+        lines.append("")
+    lines.extend(
+        [
+            "  1. Check your own repo safely (read-only, changes 0 files):",
+            "       conv-mesh-hook audit . --markdown --explain",
+            "  2. Preview what setup will write before modifying files:",
+            "       conv-mesh-hook init . --preset auto --ide auto --with-skills --dry-run",
+            "  3. Apply setup and re-check your readiness score:",
+            "       conv-mesh-hook init . --preset auto --ide auto --with-skills --resolve-paths",
+            "       conv-mesh-hook audit . --markdown",
+            "  Pro tip (exact Pre/Post diff on your own repo):",
+            "       conv-mesh-hook audit . --json --out before.json",
+            "       conv-mesh-hook audit . --compare before.json --markdown",
+        ]
+    )
+    out = "\n".join(lines) + "\n"
+    if show_ps:
+        out += "\n" + format_powershell_reference(fmt="text")
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run live conv-mesh proof demo and verify/emit SVG.")
     parser.add_argument(
@@ -530,6 +790,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Verify generated SVG matches docs/demo_3beat.svg (or --out-svg) byte-for-byte.",
     )
     parser.add_argument("--json", action="store_true", help="Print JSON summary.")
+    parser.add_argument("--markdown", action="store_true", help="Print copy-paste Markdown Pre/Post walkthrough.")
+    parser.add_argument("--compact", action="store_true", help="Print terse 5-line CI summary.")
+    parser.add_argument(
+        "--explain",
+        action="store_true",
+        help="Include per-check plain-English descriptions, Host Tier table, and beginner glossary.",
+    )
+    parser.add_argument(
+        "--ps-ref",
+        action="store_true",
+        help="Always include the 6-command PowerShell quick reference (shown automatically on Windows).",
+    )
     ns = parser.parse_args(list(argv) if argv is not None else None)
 
     result = run_three_beat_demo()
@@ -559,28 +831,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if ns.json:
         print(json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False))
     else:
-        b1 = result["beat1_audit"]
-        print(
-            "Sandbox: isolated temp Git repo (Cargo.toml, Cargo.lock, pyproject.toml, mock nvidia-smi; "
-            "run 'conv-mesh-hook audit . --markdown' to score your own repo)"
+        fmt = "markdown" if ns.markdown else "text"
+        include_ps = True if ns.ps_ref else None
+        sys.stdout.write(
+            format_demo_report(
+                result,
+                fmt=fmt,
+                compact=bool(ns.compact),
+                explain=bool(ns.explain),
+                verified=bool(ns.verify),
+                include_ps_ref=include_ps,
+            )
         )
-        print(
-            f"Beat 1 (audit): {b1['score']}/{b1['max_score']} Grade {b1['grade']} -> "
-            f"{b1['score_after']}/{b1['max_score']} Grade {b1['grade_after']} ({b1['recommended_preset']})"
-        )
-        print(
-            f"Beat 2 (OCC):   tab-a={result['beat2_occ']['tab_a_decision']} -> "
-            f"tab-b={result['beat2_occ']['tab_b_blocked_decision']} -> "
-            f"unblock={result['beat2_occ']['tab_b_after_release_decision']}"
-        )
-        print(
-            f"Beat 3 (taint): state={result['beat3_taint']['post_leak_state']} -> "
-            f"block={result['beat3_taint']['tab_b_blocked_decision']} -> "
-            f"clear={result['beat3_taint']['cleared_ok']} -> "
-            f"gossip={result['beat3_taint']['gossip_bytes_injected']}B"
-        )
-        if ns.verify:
-            print(f"SVG verify: ok={result['ok']}")
     return 0 if result["ok"] else 1
 
 

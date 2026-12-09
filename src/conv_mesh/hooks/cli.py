@@ -1129,22 +1129,91 @@ def _cmd_a2a_card(argv: Sequence[str]) -> int:
     return 0
 
 
+def _read_json_file_bom_safe(path: Path) -> Any:
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16")
+    else:
+        text = raw.decode("utf-8-sig")
+    return json.loads(text)
+
+
 def _cmd_audit(argv: Sequence[str]) -> int:
     import argparse
     from pathlib import Path
-    from conv_mesh.workspace_audit import audit_workspace, format_audit_markdown
+    from conv_mesh.workspace_audit import (
+        audit_workspace,
+        compare_workspace_audits,
+        format_audit_comparison,
+        format_audit_markdown,
+    )
 
     parser = argparse.ArgumentParser(prog="conv-mesh-hook audit")
     parser.add_argument("repo", nargs="?", default=".")
     parser.add_argument("--data-dir", default="")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print JSON readiness scorecard")
     parser.add_argument("--markdown", action="store_true", help="Print Markdown readiness scorecard")
+    parser.add_argument(
+        "--explain",
+        action="store_true",
+        help="Include plain-English check explanations, Host Tier table, and beginner glossary",
+    )
+    parser.add_argument(
+        "--compare",
+        default="",
+        help="Compare current audit against a saved pre-test audit JSON file (supports UTF-8 and PowerShell UTF-16 BOM)",
+    )
+    parser.add_argument(
+        "--out",
+        default="",
+        help="Optional path to save the current audit report as UTF-8 JSON for later --compare use",
+    )
     parser.add_argument("--min-score", type=int, default=0, help="CI gate: fail with exit code 1 if score < N")
     ns = parser.parse_args(list(argv))
 
     report = audit_workspace(Path(ns.repo).expanduser().resolve(), data_dir=ns.data_dir or None)
-    if ns.markdown and not ns.as_json:
-        sys.stdout.write(format_audit_markdown(report))
+    if ns.out:
+        out_path = Path(ns.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    if ns.compare:
+        cmp_path = Path(ns.compare).expanduser().resolve()
+        try:
+            before_report = _read_json_file_bom_safe(cmp_path)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(
+                json.dumps(
+                    {"ok": False, "error": f"Failed to read --compare baseline '{cmp_path.name}': {exc}"},
+                    indent=2,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                )
+            )
+            return 2
+        if not isinstance(before_report, dict) or not isinstance(before_report.get("checks"), list):
+            print(
+                json.dumps(
+                    {"ok": False, "error": f"Invalid audit baseline JSON in '{cmp_path.name}': missing 'checks' list"},
+                    indent=2,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                )
+            )
+            return 2
+        cmp_report = compare_workspace_audits(before_report, report)
+        if ns.as_json:
+            print(json.dumps(cmp_report, indent=2, ensure_ascii=True, allow_nan=False))
+        elif ns.markdown:
+            sys.stdout.write(format_audit_comparison(cmp_report, fmt="markdown", explain=bool(ns.explain)))
+        else:
+            sys.stdout.write(format_audit_comparison(cmp_report, fmt="text", explain=bool(ns.explain)))
+    elif ns.markdown and not ns.as_json:
+        sys.stdout.write(format_audit_markdown(report, explain=bool(ns.explain)))
     else:
         print(json.dumps(report, indent=2, allow_nan=False))
     if ns.min_score > 0 and int(report.get("score", 0)) < int(ns.min_score):

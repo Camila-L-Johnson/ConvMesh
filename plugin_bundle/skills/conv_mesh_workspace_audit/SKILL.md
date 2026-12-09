@@ -16,12 +16,15 @@ hardware contention.
 Execute the read-only workspace audit (never modifies repository files):
 
 ```sh
-conv-mesh-hook audit . --markdown
+conv-mesh-hook audit . --markdown --explain
 ```
 
-For CI pipelines, enforce a minimum readiness score:
+Save a baseline and compare Pre-Test vs. Post-Test after setup (or enforce a CI
+gate with `--min-score 75`):
 
 ```sh
+conv-mesh-hook audit . --json --out before.json
+conv-mesh-hook audit . --compare before.json --markdown
 conv-mesh-hook audit . --min-score 75
 ```
 
@@ -33,10 +36,12 @@ conv-mesh-hook audit . --min-score 75
 | `config_and_preset_alignment` | Missing `.conv_mesh.toml` or rules missing detected stacks | Run `conv-mesh-hook init . --preset <recommended>`. |
 | `lockfile_occ_coverage` | Repo lockfiles or generated manifests unprotected | Add custom manifests under `[manifests] extra_paths`. |
 | `instruction_prompt_budget` | Always-loaded rule files `> 8 KB` (or `> 24 KB` truncation risk) | Move long reference guides into progressive-disclosure `SKILL.md` files. |
-| `hook_startup_profile` | Hooks missing or running slow wrappers instead of `-I -S -O` | Wire Profile A `-I -S -O` or `conv-mesh-hook init . --ide auto`. |
-| `hardware_gpu_guard` | Local GPU CLI detected without `health_gated` GPU slot | Add GPU slot to `[slots.health_gated]` and set `CONV_MESH_GPU_PROBE=auto`. |
+| `hook_startup_profile` | Hooks missing or Profile B CLI (`7/10`) vs. Profile A `-I -S -O` (`10/10`); N/A (`10/10`) on Tier 2 MCP-only IDEs | Wire `init . --ide auto` or Profile A ZIP (`+3` optional). |
+| `hardware_gpu_guard` | GPU CLI without `health_gated` (`2/10`) or unset `CONV_MESH_GPU_PROBE` (`6/10`) | Add `[slots.health_gated]` and set `CONV_MESH_GPU_PROBE=auto` (`+4` optional). |
 | `trust_boundary_posture` | Untrusted ignored Tier-B keys or active tainted slots | Run `conv-mesh-hook trust add .` after reviewing `.conv_mesh.toml`. |
 | `ide_and_skill_readiness` | Detected IDEs missing hook/MCP configs or universal skills | Run `conv-mesh-hook init . --ide auto --with-skills`. |
+
+Note: `audit` is strictly repo-hermetic (Goose global `~/.config/goose/config.yaml` is outside the repo). On Tier 3 terminal-only repos, `conv-mesh-hook` shares `.git/conv-mesh/mesh.db` manually while auto-guards need Tier 1 hooks or Tier 2 MCP.
 
 ## 3. Apply Recommended Setup Safely
 

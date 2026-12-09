@@ -808,8 +808,8 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         saved_env = {k: os.environ.pop(k, None) for k in mcp_srv.SESSION_ENV_VARS}
         saved_legacy = os.environ.pop("CONV_MESH_LEGACY_PPID_CID", None)
         saved_data_dir = os.environ.get("CONV_MESH_DATA_DIR")
-        os.environ["CONV_MESH_DATA_DIR"] = str(repo / ".cm_mcp_data")
         try:
+            os.environ["CONV_MESH_DATA_DIR"] = str(repo / ".cm_mcp_data")
             sess = mcp_srv.McpSession()
             sess.active_workspace = repo
             w_fb, w_err = mcp_srv._handle_wait_slot(
@@ -862,6 +862,186 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
                 os.environ.pop("CONV_MESH_DATA_DIR", None)
             else:
                 os.environ["CONV_MESH_DATA_DIR"] = saved_data_dir
+
+    def test_10_pre_post_demo_and_audit_dual_audience_ux(self) -> None:
+        import importlib.util
+        from conv_mesh.hooks import cli as hook_cli
+        from conv_mesh.hooks.ide_installers import detect_present_ides
+        from conv_mesh.workspace_audit import (
+            audit_workspace,
+            compare_workspace_audits,
+            format_audit_comparison,
+            format_audit_markdown,
+        )
+
+        # 1. Load live demo module and verify additive JSON + arithmetic identities
+        demo_py = PKG_ROOT / "scripts" / "run_demo.py"
+        spec = importlib.util.spec_from_file_location("_conv_mesh_run_demo_ux", str(demo_py))
+        assert spec is not None and spec.loader is not None
+        demo_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(demo_mod)
+
+        jbuf = io.StringIO()
+        with redirect_stdout(jbuf):
+            self.assertEqual(demo_mod.main(["--verify", "--json"]), 0)
+        demo_rep = json.loads(jbuf.getvalue())
+        self.assertTrue(demo_rep["sandbox"]["isolated_temp_repo"])
+        self.assertFalse(demo_rep["sandbox"]["host_repo_modified"])
+        b1 = demo_rep["beat1_audit"]
+        self.assertEqual(b1["score_delta"], b1["score_after"] - b1["score"])
+        self.assertEqual(sum(int(d["delta"]) for d in b1["check_deltas"]), b1["score_delta"])
+        self.assertEqual(
+            b1["score_after"] + sum(int(g["missing_points"]) for g in b1["remaining_gaps"]),
+            b1["max_score"],
+        )
+        self.assertEqual(len(b1["checks_before"]), 8)
+        self.assertEqual(len(b1["checks_after"]), 8)
+
+        # 2. Default guided mode, --markdown, --compact, --explain, --ps-ref
+        tbuf = io.StringIO()
+        with redirect_stdout(tbuf):
+            self.assertEqual(demo_mod.main(["--verify", "--ps-ref"]), 0)
+        guided_txt = tbuf.getvalue()
+        for tok in (
+            "Sandbox: isolated temp Git repo",
+            "Your files: UNTOUCHED",
+            "47/100",
+            "93/100",
+            "+46",
+            "Why 93/100 instead of 100/100?",
+            "hook_startup_profile",
+            "hardware_gpu_guard",
+            "Profile A",
+            "CONV_MESH_GPU_PROBE=auto",
+            "conv-mesh-hook audit . --markdown --explain",
+            "POWERSHELL QUICK REFERENCE",
+            '$env:CONV_MESH_GPU_PROBE = "auto"',
+            "--out before.json",
+            "--compare before.json --markdown",
+        ):
+            self.assertIn(tok, guided_txt)
+        ps_section = guided_txt.split("POWERSHELL QUICK REFERENCE", 1)[1]
+        self.assertNotIn("&&", ps_section)
+
+        mbuf = io.StringIO()
+        with redirect_stdout(mbuf):
+            self.assertEqual(demo_mod.main(["--verify", "--markdown", "--explain", "--ps-ref"]), 0)
+        md_txt = mbuf.getvalue()
+        self.assertIn("| Check (Plain Name / ID) | Before | After | Delta |", md_txt)
+        self.assertIn("Host Tier Scoring Reference", md_txt)
+        self.assertIn("Key Terms (Beginner Guide)", md_txt)
+        self.assertIn("```powershell", md_txt)
+        for ln in md_txt.splitlines():
+            if ln.startswith("| **") and "(`" in ln:
+                # 7 columns -> exactly 8 unescaped '|' characters (no unescaped pipe inside tag/detail cells)
+                unescaped_pipes = len(re.findall(r"(?<!\\)\|", ln))
+                self.assertEqual(unescaped_pipes, 8, f"Broken GFM table row: {ln}")
+
+        cbuf = io.StringIO()
+        with redirect_stdout(cbuf):
+            self.assertEqual(demo_mod.main(["--verify", "--compact"]), 0)
+        compact_lines = [ln for ln in cbuf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(compact_lines), 5)
+        self.assertTrue(compact_lines[0].startswith("Sandbox: isolated temp Git repo"))
+
+        # 3. Fix .agents/skills false positive on codex & generic (Tier 2 MCP-only scores 10/10 on Check 5 & 8)
+        for ide_name in ("codex", "generic"):
+            r_t2 = _init_git_repo(self.tmp_root / f"repo_t2_{ide_name}")
+            d_t2 = self.tmp_root / f"data_t2_{ide_name}"
+            buf_init = io.StringIO()
+            with redirect_stdout(buf_init):
+                rc_i = hook_cli.main(
+                    ["init", str(r_t2), "--preset", "rust-cargo", "--ide", ide_name, "--with-skills", "--no-hw-sync"]
+                )
+            self.assertEqual(rc_i, 0, buf_init.getvalue())
+            det = detect_present_ides(r_t2)
+            self.assertNotIn("antigravity", det, f".agents/skills falsely triggered `antigravity` for {ide_name}: {det}")
+            rep_t2 = audit_workspace(r_t2, data_dir=d_t2, gpu_probe_tool_override="")
+            self.assertEqual(rep_t2["host_tier"]["tier"], "tier2_mcp_only")
+            c5 = next(c for c in rep_t2["checks"] if c["id"] == "hook_startup_profile")
+            c8 = next(c for c in rep_t2["checks"] if c["id"] == "ide_and_skill_readiness")
+            self.assertEqual(c5["score"], 10, c5)
+            self.assertEqual(c8["score"], 10, c8)
+            self.assertEqual(rep_t2["score"], 100, rep_t2)
+
+        # 4. Repo-hermetic Goose guidance & Tier 3 CLI-only detection
+        r_cli = _init_git_repo(self.tmp_root / "repo_tier3_cli")
+        rep_cli = audit_workspace(r_cli, data_dir=self.tmp_root / "data_t3", gpu_probe_tool_override="")
+        self.assertEqual(rep_cli["host_tier"]["tier"], "tier3_cli_unwired")
+
+        r_goose = _init_git_repo(self.tmp_root / "repo_goose")
+        buf_g = io.StringIO()
+        with redirect_stdout(buf_g):
+            self.assertEqual(
+                hook_cli.main(["init", str(r_goose), "--preset", "rust-cargo", "--ide", "goose", "--with-skills", "--no-hw-sync"]),
+                0,
+            )
+        rep_goose = audit_workspace(r_goose, data_dir=self.tmp_root / "data_g", gpu_probe_tool_override="")
+        self.assertEqual(rep_goose["host_tier"]["tier"], "tier2_mcp_global")
+        c5_g = next(c for c in rep_goose["checks"] if c["id"] == "hook_startup_profile")
+        self.assertIn("~/.config/goose/config.yaml", c5_g["detail"])
+
+        # 5. Post-init GPU recommendation accuracy + audit --out / --compare (UTF-8 and PowerShell UTF-16LE BOM)
+        r_cmp = _init_git_repo(self.tmp_root / "repo_cmp")
+        d_cmp = self.tmp_root / "data_cmp"
+        before_json = self.tmp_root / "before_utf8.json"
+        with mock.patch.dict(os.environ, {"CONV_MESH_GPU_PROBE": ""}, clear=False):
+            b_aud = audit_workspace(r_cmp, data_dir=d_cmp, gpu_probe_tool_override="nvidia-smi")
+            before_json.write_text(json.dumps(b_aud, indent=2, ensure_ascii=True), encoding="utf-8", newline="\n")
+            before_utf16 = self.tmp_root / "before_ps51_utf16.json"
+            before_utf16.write_bytes(json.dumps(b_aud, indent=2, ensure_ascii=True).encode("utf-16"))
+
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    hook_cli.main(
+                        ["init", str(r_cmp), "--preset", "rust-cargo", "--ide", "claude-code", "--with-skills", "--no-hw-sync"]
+                    ),
+                    0,
+                )
+            # Enable health_gated gpu_train to verify post-init 6/10 recommendation does NOT ask for [slots.health_gated] again
+            toml_p = r_cmp / ".conv_mesh.toml"
+            toml_p.write_text(
+                toml_p.read_text(encoding="utf-8").replace("slots = []", 'slots = ["gpu_train"]'),
+                encoding="utf-8",
+                newline="\n",
+            )
+            a_aud = audit_workspace(r_cmp, data_dir=d_cmp, gpu_probe_tool_override="nvidia-smi")
+            self.assertTrue(a_aud["setup_complete"])
+            gpu_recs = [r for r in a_aud["recommendations"] if "CONV_MESH_GPU_PROBE" in r]
+            self.assertTrue(gpu_recs)
+            self.assertNotIn("Enable both", gpu_recs[0])
+            md_after = format_audit_markdown(a_aud, explain=True)
+            self.assertIn("Setup status: Initialized", md_after)
+            self.assertIn("Optional Upgrades", md_after)
+            self.assertIn("What It Protects", md_after)
+            self.assertIn("Key Terms (Beginner Guide)", md_after)
+
+            cmp_obj = compare_workspace_audits(b_aud, a_aud)
+            self.assertEqual(sum(int(r["delta"]) for r in cmp_obj["check_deltas"]), cmp_obj["score_delta"])
+            self.assertIn("TOTAL:", format_audit_comparison(cmp_obj, fmt="text"))
+
+            # CLI --out and --compare on UTF-8 and PowerShell UTF-16LE BOM files
+            out_saved = self.tmp_root / "saved_after.json"
+            for baseline_p in (before_json, before_utf16):
+                cb = io.StringIO()
+                with redirect_stdout(cb):
+                    rc_c = hook_cli.main(
+                        [
+                            "audit",
+                            str(r_cmp),
+                            "--data-dir",
+                            str(d_cmp),
+                            "--out",
+                            str(out_saved),
+                            "--compare",
+                            str(baseline_p),
+                            "--markdown",
+                            "--explain",
+                        ]
+                    )
+                self.assertEqual(rc_c, 0, cb.getvalue())
+                self.assertIn("Pre-Test vs. Post-Test Readiness", cb.getvalue())
+                self.assertTrue(out_saved.is_file())
 
 
 if __name__ == "__main__":
