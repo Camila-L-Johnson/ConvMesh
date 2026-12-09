@@ -1129,13 +1129,17 @@ def _cmd_a2a_card(argv: Sequence[str]) -> int:
     return 0
 
 
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 def _read_json_file_bom_safe(path: Path) -> Any:
     raw = path.read_bytes()
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         text = raw.decode("utf-16")
     else:
         text = raw.decode("utf-8-sig")
-    return json.loads(text)
+    return json.loads(text, parse_constant=_reject_nonfinite_json)
 
 
 def _cmd_audit(argv: Sequence[str]) -> int:
@@ -1172,15 +1176,7 @@ def _cmd_audit(argv: Sequence[str]) -> int:
     ns = parser.parse_args(list(argv))
 
     report = audit_workspace(Path(ns.repo).expanduser().resolve(), data_dir=ns.data_dir or None)
-    if ns.out:
-        out_path = Path(ns.out).expanduser().resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-
+    cmp_report: Optional[Dict[str, Any]] = None
     if ns.compare:
         cmp_path = Path(ns.compare).expanduser().resolve()
         try:
@@ -1205,7 +1201,29 @@ def _cmd_audit(argv: Sequence[str]) -> int:
                 )
             )
             return 2
-        cmp_report = compare_workspace_audits(before_report, report)
+        try:
+            cmp_report = compare_workspace_audits(before_report, report)
+        except (ValueError, TypeError) as exc:
+            print(
+                json.dumps(
+                    {"ok": False, "error": f"Invalid audit baseline values in '{cmp_path.name}': {exc}"},
+                    indent=2,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                )
+            )
+            return 2
+
+    if ns.out:
+        out_path = Path(ns.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    if cmp_report is not None:
         if ns.as_json:
             print(json.dumps(cmp_report, indent=2, ensure_ascii=True, allow_nan=False))
         elif ns.markdown:

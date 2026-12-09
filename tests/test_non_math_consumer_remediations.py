@@ -1043,6 +1043,61 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
                 self.assertIn("Pre-Test vs. Post-Test Readiness", cb.getvalue())
                 self.assertTrue(out_saved.is_file())
 
+        # 6. Adversarial remediations: run_demo env isolation, --out/--compare same-path safety, and NaN/bad-type rejection
+        polluted_env = {
+            "CONV_MESH_GPU_PROBE": "auto",
+            "CONV_MESH_TRANSPORT": "nats",
+            "CONV_MESH_METRICS_PROFILE": "full",
+            "CONV_MESH_ENABLE_SYMBOL_ADVISORY": "1",
+        }
+        with mock.patch.dict(os.environ, polluted_env, clear=False):
+            pbuf = io.StringIO()
+            with redirect_stdout(pbuf):
+                self.assertEqual(demo_mod.main(["--verify", "--json"]), 0, pbuf.getvalue())
+            p_rep = json.loads(pbuf.getvalue())
+            self.assertEqual(p_rep["beat1_audit"]["score"], 47)
+            self.assertEqual(p_rep["beat1_audit"]["score_after"], 93)
+            self.assertTrue(p_rep["svg_verified"])
+            for k, v in polluted_env.items():
+                self.assertEqual(os.environ.get(k), v)
+
+        same_p = self.tmp_root / "same_before_after.json"
+        same_p.write_text(
+            json.dumps(
+                {
+                    "score": 10,
+                    "max_score": 100,
+                    "grade": "D",
+                    "checks": [{"id": "git_worktree_readiness", "score": 0, "max_score": 15}],
+                },
+                ensure_ascii=True,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        sbuf = io.StringIO()
+        with redirect_stdout(sbuf):
+            self.assertEqual(
+                hook_cli.main(["audit", str(r_cmp), "--data-dir", str(d_cmp), "--out", str(same_p), "--compare", str(same_p), "--json"]),
+                0,
+            )
+        same_cmp = json.loads(sbuf.getvalue())
+        self.assertEqual(same_cmp["score_before"], 10)
+        self.assertGreater(same_cmp["score_after"], 10)
+        self.assertEqual(json.loads(same_p.read_text(encoding="utf-8"))["score"], same_cmp["score_after"])
+
+        for fname, raw_bad in (
+            ("nan_baseline.json", '{"score": NaN, "checks": [{"id": "git_worktree_readiness", "score": NaN, "max_score": 15}]}'),
+            ("bad_type_baseline.json", '{"score": "oops", "checks": [{"id": "git_worktree_readiness", "score": "oops", "max_score": 15}]}'),
+        ):
+            bp = self.tmp_root / fname
+            bp.write_text(raw_bad, encoding="utf-8", newline="\n")
+            ebuf = io.StringIO()
+            with redirect_stdout(ebuf):
+                rc_err = hook_cli.main(["audit", str(r_cmp), "--data-dir", str(d_cmp), "--compare", str(bp)])
+            self.assertEqual(rc_err, 2)
+            self.assertFalse(json.loads(ebuf.getvalue())["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

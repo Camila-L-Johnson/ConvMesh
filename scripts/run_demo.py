@@ -103,14 +103,17 @@ def run_three_beat_demo() -> Dict[str, Any]:
 
         cargo_lock_sha8 = hashlib.sha256(cargo_lock_text.encode("utf-8")).hexdigest()[:8]
 
-        saved_env = {
+        saved_env: Dict[str, str | None] = {
             "CONV_MESH_DATA_DIR": os.environ.get("CONV_MESH_DATA_DIR"),
             "PLUGIN_DATA": os.environ.get("PLUGIN_DATA"),
             "CONV_MESH_DB_PATH": os.environ.get("CONV_MESH_DB_PATH"),
         }
+        for env_key in list(os.environ.keys()):
+            if env_key.startswith("CONV_MESH_"):
+                saved_env[env_key] = os.environ.get(env_key)
+                os.environ.pop(env_key, None)
         os.environ["CONV_MESH_DATA_DIR"] = str(data_dir)
         os.environ["PLUGIN_DATA"] = str(data_dir)
-        os.environ.pop("CONV_MESH_DB_PATH", None)
         try:
             # Beat 1a: Read-only audit before init (deterministic probe override)
             audit_before = audit_workspace(
