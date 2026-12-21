@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import sys
-from urllib.parse import unquote as _url_unquote, urlparse as _urlparse
 
 _FLAT_ARG_KEYS = (
     "command",
@@ -52,6 +51,8 @@ def _decode_file_uri_local(raw: str) -> str:
     s = str(raw or "").strip()
     if not s.lower().startswith("file://"):
         return s
+    from urllib.parse import unquote as _url_unquote, urlparse as _urlparse
+
     parsed = _urlparse(s)
     if parsed.netloc and parsed.netloc.lower() != "localhost":
         return ""

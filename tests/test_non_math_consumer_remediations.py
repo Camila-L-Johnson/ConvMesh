@@ -107,7 +107,7 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         for k in ("CLAUDE_SESSION_ID", "CURSOR_COMPOSER_ID", "GEMINI_CLI_SESSION_ID", "CODEX_SESSION_ID"):
             self.assertIn(k, SESSION_ENV_VARS)
 
-        repo = _init_git_repo(self.tmp_root / "repo_q01")
+        repo = _init_git_repo(self.tmp_root / "repo_cid_align")
         db_path = repo / ".git" / "conv-mesh" / "mesh.db"
         clean_env = {k: "" for k in SESSION_ENV_VARS}
         clean_env["CLAUDE_SESSION_ID"] = "sess-claude-777"
@@ -161,7 +161,7 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
             self.assertNotEqual(c1, c2)
             res_fb, _ = _handle_claim_manifest(
                 s1,
-                {"manifest_path": "Cargo.lock", "project_root": str(repo), "db_path": str(repo / ".git" / "conv-mesh" / "q01_fb.db")},
+                {"manifest_path": "Cargo.lock", "project_root": str(repo), "db_path": str(repo / ".git" / "conv-mesh" / "cid_fb.db")},
             )
             self.assertTrue(bool(res_fb.get("identity_hint")))
 
@@ -171,8 +171,8 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         from conv_mesh.hooks.posttool import handle_post_tool_use
         from conv_mesh.sqlite_backend import SqliteLocalBackend
 
-        repo = _init_git_repo(self.tmp_root / "repo_q02")
-        db_path = self.tmp_root / "q02.db"
+        repo = _init_git_repo(self.tmp_root / "repo_gpu_health")
+        db_path = self.tmp_root / "gpu_health.db"
         cfg_auto = ConvMeshConfig(
             node_id="gpu0",
             trusted=True,
@@ -223,15 +223,15 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
             self.assertTrue(_is_hard_exclusive_manifest("cargo.lock", DEFAULT_MANIFEST_NAMES))
             self.assertTrue(_is_hard_exclusive_manifest("crates/a/cargo.lock", DEFAULT_MANIFEST_NAMES))
 
-        repo = _init_git_repo(self.tmp_root / "repo_q03")
+        repo = _init_git_repo(self.tmp_root / "repo_nested_lock")
         (repo / ".conv_mesh.toml").write_text(INIT_PRESETS["rust-cargo"], encoding="utf-8")
-        cfg_rust = load_config(repo, data_dir=self.tmp_root / "data_q03")
+        cfg_rust = load_config(repo, data_dir=self.tmp_root / "data_nested_lock")
         matched = match_command_rules("cargo add serde", cfg_rust.command_rules)
         self.assertTrue(len(matched) >= 1)
         self.assertEqual(infer_command_manifests("cargo add serde", matched, repo), ["Cargo.lock"])
 
         # Shell-vs-file manifest interlocking: Tab A edits Cargo.lock -> Tab B running `cargo add serde` is DENIED
-        db_path = self.tmp_root / "q03.db"
+        db_path = self.tmp_root / "nested_lock.db"
         res_a = evaluate_payload(
             {"conversationId": "tab-a", "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "Cargo.lock")}}},
             project_root=repo,
@@ -289,7 +289,7 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
                         self.assertEqual(matcher, "")
                         re.compile(matcher)
 
-        repo = _init_git_repo(self.tmp_root / "repo_q10")
+        repo = _init_git_repo(self.tmp_root / "repo_audit_cli")
         sub = repo / "packages" / "frontend"
         sub.mkdir(parents=True)
         (sub / "package.json").write_text('{"name":"web"}\n', encoding="utf-8")
@@ -306,7 +306,7 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         self.assertIn("node", detect_repo_stacks(repo))
 
         # Unprotected repo must NOT get 15/15 PASS on lockfile_occ_coverage
-        rep_unprot = audit_workspace(repo, data_dir=self.tmp_root / "d_q10", gpu_probe_tool_override="")
+        rep_unprot = audit_workspace(repo, data_dir=self.tmp_root / "data_audit_cli", gpu_probe_tool_override="")
         c3 = [c for c in rep_unprot["checks"] if c["id"] == "lockfile_occ_coverage"][0]
         self.assertLessEqual(c3["score"], 5)
         self.assertEqual(c3["status"], "warn")
@@ -320,7 +320,7 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         cmd_val = str(vscode_mcp["servers"]["conv-mesh"]["command"])
         self.assertTrue(Path(cmd_val).is_absolute() or cmd_val == sys.executable)
 
-        rep_vscode = audit_workspace(repo, data_dir=self.tmp_root / "d_q10", gpu_probe_tool_override="")
+        rep_vscode = audit_workspace(repo, data_dir=self.tmp_root / "data_audit_cli", gpu_probe_tool_override="")
         c5 = [c for c in rep_vscode["checks"] if c["id"] == "hook_startup_profile"][0]
         c8 = [c for c in rep_vscode["checks"] if c["id"] == "ide_and_skill_readiness"][0]
         self.assertEqual(c5["score"], 10)
@@ -384,14 +384,14 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         self.assertIn("data-worktree-id", html)
         self.assertIn("supportsAuxPaneOpenFile", html)
 
-        repo = _init_git_repo(self.tmp_root / "repo_q12")
+        repo = _init_git_repo(self.tmp_root / "repo_wt_release")
         (repo / ".env").write_text("API_PORT=3000\n", encoding="utf-8")
         (repo / ".worktreeinclude").write_text(".env\n../escape.txt\n", encoding="utf-8")
         (repo / ".conv_mesh.toml").write_text(
             'schema_version = 1\n[worktree]\nbase_branch = "main"\ncopy_files = [".env"]\nport_offset_base = 200\nport_offset_stride = 20\n',
             encoding="utf-8",
         )
-        wt_root = self.tmp_root / "wts_q12"
+        wt_root = self.tmp_root / "wts_release"
         wt = create_worktree("r1", "feat/bootstrap-test", project_root=repo, worktree_root=wt_root)
         wt_p = Path(wt.worktree_path)
         self.assertTrue((wt_p / ".env").is_file())
@@ -496,7 +496,7 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
                 exp_sha, fname = ln.split("  ", 1)
                 self.assertEqual(hashlib.sha256((zip_out / fname).read_bytes()).hexdigest(), exp_sha)
 
-    def test_08_exp075_wire_cursor_macos_iokit_and_publish_workflow_guards(self) -> None:
+    def test_08_wire_cursor_macos_iokit_and_publish_workflow_guards(self) -> None:
         from conv_mesh.health import (
             AutoGpuHealthProvider,
             _parse_darwin_iokit_vram_output,
@@ -504,7 +504,7 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         )
         from conv_mesh.hooks.wire_adapter import SESSION_ENV_VARS, adapt_hook_output
 
-        # Q09: CLAUDE_CODE_SESSION_ID in SESSION_ENV_VARS and dual snake/camel Cursor schema
+        # Wire adapter: CLAUDE_CODE_SESSION_ID in SESSION_ENV_VARS and dual snake/camel Cursor schema
         self.assertIn("CLAUDE_CODE_SESSION_ID", SESSION_ENV_VARS)
         cur_out = adapt_hook_output(
             {"hook_event_name": "preToolUse", "conversation_id": "cur-1", "cursor_version": "1.0"},
@@ -523,7 +523,7 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         self.assertEqual(cur_post.get("agent_message"), "note")
         self.assertEqual(cur_post.get("agentMessage"), "note")
 
-        # Q12: macOS IOKit parser + honest UNSUPPORTED_VRAM_TELEMETRY on headless VMs
+        # macOS IOKit parser + honest UNSUPPORTED_VRAM_TELEMETRY on headless VMs
         parsed = _parse_darwin_iokit_vram_output(
             '  "PerformanceStatistics" = {"inUseSystemMemory"=536870912,"allocSystemMemory"=1073741824}\n'
         )
@@ -550,7 +550,7 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
             self.assertFalse(res_leak.clean)
             self.assertEqual(res_leak.state, "TAINTED_RECOVERY")
 
-        # Q02: publish-pypi.yml attach-release-assets uploads all 4 dists with --repo and SOURCE_DATE_EPOCH
+        # Release workflow: publish-pypi.yml attach-release-assets uploads all 4 dists with --repo and SOURCE_DATE_EPOCH
         pub_yml = (PKG_ROOT / ".github" / "workflows" / "publish-pypi.yml").read_text(encoding="utf-8")
         self.assertIn("SOURCE_DATE_EPOCH", pub_yml)
         attach = pub_yml.split("attach-release-assets:")[1]

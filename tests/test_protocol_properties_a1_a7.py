@@ -516,9 +516,12 @@ class TestFormalPropertiesA1A7(unittest.TestCase):
         self.assertFalse(rel["ok"])
         self.assertEqual(rel["health_state"], "TAINTED_RECOVERY")
 
-        pt_doc, pt_seq = fake.kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, "pending_taint.win0.vm_host")
+        pt_doc, pt_seq = fake.kv_get(
+            KV_LEASES_STREAM, KV_LEASES_PREFIX, "pending_taint.win0.vm_host.win0.gpu_worker"
+        )
         self.assertIsNotNone(pt_doc)
         self.assertGreater(pt_seq, 0)
+        self.assertEqual(len(backend._list_pending_taints_for_parent("win0:vm_host")), 1)
 
         fake.block_puts_for_keys.add("slot.win0.vm_host")
         drain_blocked = backend.try_claim_slot(
@@ -551,8 +554,11 @@ class TestFormalPropertiesA1A7(unittest.TestCase):
         self.assertEqual(drain_reconciled.health_state, "TAINTED_RECOVERY")
         self.assertIn("SLOT_TAINTED_RECOVERY", drain_reconciled.reason)
 
-        pt_after, _ = fake.kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, "pending_taint.win0.vm_host")
+        pt_after, _ = fake.kv_get(
+            KV_LEASES_STREAM, KV_LEASES_PREFIX, "pending_taint.win0.vm_host.win0.gpu_worker"
+        )
         self.assertIsNone(pt_after)
+        self.assertEqual(backend._list_pending_taints_for_parent("win0:vm_host"), [])
 
         self.assertEqual(backend._can_fallback_local_slot("win0:vm_host"), (False, True))
         self.assertEqual(backend._can_fallback_local_slot("win0:gpu_worker"), (False, True))
@@ -907,6 +913,108 @@ class TestFormalPropertiesA1A7(unittest.TestCase):
         self.assertEqual(cfg_untrusted.policy_provider, "")
         self.assertEqual(cfg_untrusted.posttool_provider, "")
         self.assertEqual(cfg_untrusted.verifier_provider, "")
+
+    def test_a8_writeahead_eviction_and_child_taint_barrier(self) -> None:
+        from conv_mesh.config import ConvMeshConfig
+        from conv_mesh.health import NeutralHealthProvider
+        from conv_mesh.nats_backend import KV_LEASES_PREFIX, KV_LEASES_STREAM, NatsJetStreamBackend
+        from conv_mesh.sqlite_backend import SqliteLocalBackend
+
+        cfg = ConvMeshConfig(
+            node_id="win0",
+            hierarchies={"vm_host": ("gpu_worker", "build_worker")},
+            child_to_parent={"gpu_worker": "vm_host", "build_worker": "vm_host"},
+            health_gated_slots=frozenset({"gpu_worker", "build_worker", "vm_host"}),
+        )
+        fake = _FakeNatsKvBackend()
+        backend = NatsJetStreamBackend(
+            nats_url="nats://127.0.0.1:4222",
+            db_path=self.db_path,
+            project_root=self.repo_dir,
+            default_node_id="win0",
+            config=cfg,
+            health_provider=NeutralHealthProvider(config=cfg),
+            allow_local_fallback=False,
+            allow_unsafe_single_node_fallback=False,
+        )
+        backend._ensure_streams = fake.ensure_streams  # type: ignore[method-assign]
+        backend._kv_get = fake.kv_get  # type: ignore[method-assign]
+        backend._kv_put = fake.kv_put  # type: ignore[method-assign]
+        backend._kv_delete = fake.kv_delete  # type: ignore[method-assign]
+        backend._kv_list = fake.kv_list  # type: ignore[method-assign]
+        backend._emit_event = fake.emit_event  # type: ignore[method-assign]
+
+        now = time.time_ns()
+        live_pid = os.getpid()
+        c_exp = backend.try_claim_slot("win0:gpu_worker", "cid-exp", pid=live_pid, ttl_sec=0.05, now_ns=now)
+        self.assertTrue(c_exp.allowed)
+
+        # Write-ahead guard: transient CAS conflict on child eviction must not drop parent taint or admit drain
+        fake.cas_fail_remaining["slot.win0.gpu_worker"] = 1
+        drain_dec = backend.try_claim_slot(
+            "win0:vm_host",
+            "cid-drain",
+            mode="EXCLUSIVE_DRAIN",
+            pid=live_pid,
+            ttl_sec=30.0,
+            now_ns=now + 10_000_000_000,
+        )
+        self.assertFalse(drain_dec.allowed)
+        p_doc, _ = fake.kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, "slot.win0.vm_host")
+        self.assertIsNotNone(p_doc)
+        self.assertEqual((p_doc or {}).get("health_state"), "TAINTED_RECOVERY")
+
+        # Parent clear barrier (NATS): direct parent clear blocked while child remains TAINTED_RECOVERY
+        clean_hc = self._make_hc(clean=True, reason="OK")
+        clr_blocked = backend.clear_tainted_slot("win0:vm_host", "admin", health_check=clean_hc, now_ns=now + 10_000_000_001)
+        self.assertFalse(clr_blocked["ok"])
+        self.assertEqual(clr_blocked["reason"], "TAINTED_CHILDREN_PRESENT")
+        sib_denied = backend.try_claim_slot("win0:build_worker", "cid-sib", pid=live_pid, ttl_sec=60.0, now_ns=now + 10_000_000_002)
+        self.assertFalse(sib_denied.allowed)
+        clr_child = backend.clear_tainted_slot("win0:gpu_worker", "admin", health_check=clean_hc, now_ns=now + 10_000_000_003)
+        self.assertTrue(clr_child["ok"])
+
+        # Fenced write-ahead abort: stale evict marker against live renewed child aborts cleanly without taint
+        c_live = backend.try_claim_slot("win0:gpu_worker", "cid-live", pid=live_pid, ttl_sec=60.0, now_ns=now + 10_000_000_004)
+        self.assertTrue(c_live.allowed)
+        backend._stage_pending_child_taint(
+            "win0:vm_host",
+            "win0:gpu_worker",
+            "STALE_EVICT",
+            now + 10_000_000_005,
+            expected_owner_cid="cid-live",
+            expected_fencing_token=c_live.fencing_token,
+            intent_kind="evict",
+        )
+        self.assertTrue(backend._reconcile_pending_parent_taint("win0:vm_host", now + 10_000_000_006))
+        self.assertEqual(backend._list_pending_taints_for_parent("win0:vm_host"), [])
+        c_live_doc, _ = fake.kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, "slot.win0.gpu_worker")
+        self.assertEqual((c_live_doc or {}).get("owner_cid"), "cid-live")
+
+        # Sole-child dirty release transitions parent to EXCLUSIVE with 0 holders
+        bad_hc = self._make_hc(clean=False, reason="VRAM_LEAK", vram_delta_mb=256.0)
+        backend.release_slot("win0:gpu_worker", "cid-live", fencing_token=c_live.fencing_token, health_check=bad_hc, now_ns=now + 10_000_000_007)
+        p_after, _ = fake.kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, "slot.win0.vm_host")
+        self.assertEqual((p_after or {}).get("mode"), "EXCLUSIVE")
+        self.assertEqual((p_after or {}).get("owner_cid"), "")
+        self.assertEqual(fake.kv_list(KV_LEASES_STREAM, KV_LEASES_PREFIX, "holder.win0.vm_host.>"), [])
+
+        # Parent clear barrier (SQLite): direct parent clear blocked while child remains TAINTED_RECOVERY
+        sq = SqliteLocalBackend(
+            db_path=self.work_dir / "parent_clear_sqlite.db",
+            project_root=self.repo_dir,
+            default_node_id="win0",
+            config=cfg,
+            health_provider=NeutralHealthProvider(config=cfg),
+        )
+        sc = sq.try_claim_slot("win0:gpu_worker", "cid-sq", pid=live_pid, ttl_sec=60.0, now_ns=now)
+        self.assertTrue(sc.allowed)
+        sq.release_slot("win0:gpu_worker", "cid-sq", fencing_token=sc.fencing_token, health_check=bad_hc, now_ns=now + 1)
+        sq_blocked = sq.clear_tainted_slot("win0:vm_host", "admin", health_check=clean_hc, now_ns=now + 2)
+        self.assertFalse(sq_blocked["ok"])
+        self.assertEqual(sq_blocked["reason"], "TAINTED_CHILDREN_PRESENT")
+        sq_child_clr = sq.clear_tainted_slot("win0:gpu_worker", "admin", health_check=clean_hc, now_ns=now + 3)
+        self.assertTrue(sq_child_clr["ok"])
 
 
 if __name__ == "__main__":

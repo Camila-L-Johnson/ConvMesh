@@ -127,11 +127,15 @@ jobs:
           print("NATS_JETSTREAM_READY")
           PY
 
-      - name: Run live NATS JetStream wire-protocol smoke suite
+      - name: Run live NATS JetStream wire-protocol smoke and coupled hardening suites
         env:
           CONV_MESH_LIVE_NATS_URL: nats://127.0.0.1:4222
           PYTHONPATH: src
-        run: python -m unittest discover -s tests -p "test_nats_live_smoke.py" -v
+        run: |
+          python -m unittest discover -s tests -p "test_nats_live_smoke.py" -v
+          python -O -m unittest discover -s tests -p "test_nats_live_smoke.py" -v
+          python -m unittest discover -s tests -p "test_fencing_skew_coupling_hardening.py" -v
+          python -O -m unittest discover -s tests -p "test_fencing_skew_coupling_hardening.py" -v
 
       - name: Stop nats-server container
         if: always()

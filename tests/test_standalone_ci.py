@@ -373,7 +373,7 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
     def tearDown(self) -> None:
         _rmtree_safe(self.tmp)
 
-    def test_q11_q12_sq05_sq08_sqlite_lease_taint_baseline_and_diag(self) -> None:
+    def test_sqlite_lease_taint_baseline_and_diag(self) -> None:
         from conv_mesh.config import (
             ConvMeshConfig,
             TrustRecord,
@@ -514,8 +514,13 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
                 db_path=db_path,
                 active_wakeup_enabled=True,
             )
-            clr = backend.clear_tainted_slot("n0:gpu_pool", "admin", health_check=clean_hc, now_ns=now + 20)
+            clr_tainted_child = backend.clear_tainted_slot("n0:gpu_pool", "admin", health_check=clean_hc, now_ns=now + 19)
+            self.assertFalse(clr_tainted_child["ok"])
+            self.assertEqual(clr_tainted_child["action"], "children_tainted")
+            self.assertEqual(clr_tainted_child["reason"], "TAINTED_CHILDREN_PRESENT")
+            clr = backend.clear_tainted_slot("n0:gpu_worker", "admin", health_check=clean_hc, now_ns=now + 20)
             self.assertTrue(clr["ok"])
+            self.assertEqual(backend.get_slot_status("n0:gpu_pool")["slot"]["health_state"], "CLEAN_FREE")
             backend.reap_expired(now_ns=now + 200_000_000_000)
 
         bundle = build_support_bundle(project_root=self.tmp, db_path=db_path, redact_mode="strict")
@@ -678,7 +683,7 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         self.assertEqual(cas_be.get_slot_status("n0:gpu_pool")["slot"]["health_state"], "CLEAN_FREE")
         self.assertTrue(cas_be.try_claim_slot("n0:gpu_worker", "cid_w4", pid=live_pid, ttl_sec=60.0, now_ns=t_cas + 23).allowed)
 
-    def test_q03_q21_q25_q27_diag_triage_and_a2a(self) -> None:
+    def test_diag_triage_and_a2a(self) -> None:
         import conv_mesh
         from conv_mesh.a2a_bridge import build_local_agent_card
         from conv_mesh.diag import build_support_bundle, format_support_bundle_header, run_privacy_self_audit
@@ -751,7 +756,7 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         self.assertIn("extensions", card["capabilities"])
         self.assertIn("conv_mesh", card["capabilities"]["extensions"])
 
-    def test_q22_q26_sq02_sq03_sq04_hooks_installers_and_mcp(self) -> None:
+    def test_hooks_installers_and_mcp(self) -> None:
         from conv_mesh.config import CommandRule
         from conv_mesh.hooks.cli import INIT_PRESETS, main as cli_main
         from conv_mesh.hooks.ide_installers import _strip_jsonc, apply_ide_configs
@@ -942,7 +947,7 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         )
         self.assertTrue("error" in write_resp or bool((write_resp.get("result") or {}).get("isError")))
 
-    def test_q18_benchmark_axis1_quick(self) -> None:
+    def test_benchmark_axis1_quick(self) -> None:
         bench_dir = PKG_ROOT / "benchmarks"
         if str(bench_dir) not in sys.path:
             sys.path.insert(0, str(bench_dir))
@@ -953,7 +958,7 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         self.assertTrue(ax1["interleaved"])
         self.assertGreater(ax1["profile_a_s_o_ms"]["p50"], 0.0)
 
-    def test_pkg_q05_q26_sq06_hardware_safety_guards(self) -> None:
+    def test_pkg_hardware_safety_guards(self) -> None:
         from conv_mesh.health import (
             _extract_amd_static_total_vram_mb,
             detect_host_hardware_profile,
@@ -987,7 +992,7 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
             cli_main(["doctor", str(pure_repo), "--json"])
         self.assertFalse(hw_p.exists())
 
-    def test_q22_symlink_reparse_conv_mesh_storage_rejected(self) -> None:
+    def test_symlink_reparse_conv_mesh_storage_rejected(self) -> None:
         from conv_mesh.paths import _has_reparse_conv_mesh_storage, resolve_git_common_dir
 
         reparse_repo = self.tmp / "reparse_hw_repo_sym"
@@ -1007,7 +1012,7 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         self.assertFalse(git_info.is_git_repo)
         self.assertEqual(git_info.validation_error, "REPARSE_CONV_MESH_DIR_REJECTED")
 
-    def test_pkg_sq06_symlink_hardware_profile_rejected(self) -> None:
+    def test_pkg_symlink_hardware_profile_rejected(self) -> None:
         from conv_mesh.health import (
             detect_host_hardware_profile,
             load_hardware_profile,
@@ -1024,6 +1029,27 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         with self.assertRaises(ValueError):
             save_hardware_profile(prof, link_p)
         self.assertIsNone(load_hardware_profile(link_p))
+
+
+class TestOpsecIdentifierGuard(unittest.TestCase):
+    def test_no_internal_qa_identifiers_in_package(self) -> None:
+        exts = {".py", ".md", ".toml", ".yml", ".cff", ".json"}
+        # Build regex tokens dynamically so this guard definition does not self-match.
+        pat = re.compile(
+            r"(?:" + "e" + r"xp\d{3}|(?<![a-z0-9])" + r"(?:s?q)" + r"\d{2}(?![a-z0-9]))",
+            re.IGNORECASE,
+        )
+        hits: List[str] = []
+        for path in sorted(PKG_ROOT.rglob("*")):
+            if not path.is_file() or path.suffix not in exts:
+                continue
+            if any(part in (".git", "__pycache__", ".pytest_cache") for part in path.parts):
+                continue
+            rel = path.relative_to(PKG_ROOT).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+                if pat.search(line):
+                    hits.append(f"{rel}:{lineno}: {line.strip()[:120]}")
+        self.assertEqual(hits, [], "Internal QA/experiment identifier leak(s) found:\n" + "\n".join(hits))
 
 
 if __name__ == "__main__":

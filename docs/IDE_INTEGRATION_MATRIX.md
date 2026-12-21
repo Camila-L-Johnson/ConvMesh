@@ -67,8 +67,8 @@ re-runs update cleanly without overwriting user instructions.
   commands from the plugin root without interpolating `${PLUGIN_ROOT}` inside
   shell strings, while `mcp_config.json` expands `${PLUGIN_ROOT}` in `args`.
   Skipping `site.py` (`-S`) and assertions (`-O`) avoids `console_scripts`
-  wrapper hops, measuring `58.751 ms` RO P50 (`66.543 ms` P95 / `71.017 ms` P99;
-  `9.2%` faster than `64.706 ms` default Python) on Windows AMD64. On Windows
+  wrapper hops, measuring `63.870 ms` RO P50 (`68.025 ms` P95 / `70.150 ms` P99;
+  `8.75%` faster than `69.993 ms` default Python) on Windows AMD64. On Windows
   without `py -3`, replace `py -3` with `python`.
 - **Profile B (Standard Python Package via `pip` / `pipx` / `uv tool`):**
   Exposes `conv-mesh-mcp`, `conv-mesh-hook`, and `conv-mesh-triage`.

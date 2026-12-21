@@ -7,6 +7,7 @@ import contextlib
 import ctypes
 import hashlib
 import json
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 import math
 import os
 import random
@@ -81,6 +82,26 @@ _INHERITED_ENV_LOCK = threading.Lock()
 _GUARD_THREAD_LOCAL = threading.local()
 _KERNEL32: Any = None
 _KERNEL32_LOCK = threading.Lock()
+_SCHEMA_CACHE_LOCK = threading.Lock()
+_SCHEMA_READY_FILES: Set[Tuple[int, int, str]] = set()
+_SQLITE_NO_CKPT_ON_CLOSE = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
+_SQLITE_HAS_RETURNING = getattr(sqlite3, "sqlite_version_info", (0, 0, 0)) >= (3, 35, 0)
+_SCHEMA_USER_VERSION_TAG = 0x434D0300  # "CM" + schema v3 tag (bits 8..30); lower 8 bits = prefix mask
+
+
+def _schema_prefix_bit(table_prefix: str) -> int:
+    if table_prefix == "mesh_":
+        return 0x01
+    digest = hashlib.sha256(table_prefix.encode("ascii", "ignore")).digest()[0]
+    return 1 << (1 + (digest % 7))
+
+
+def _apply_fast_wal_config(conn: sqlite3.Connection, *, ckpt_on_close: bool = False) -> None:
+    if not ckpt_on_close and _SQLITE_NO_CKPT_ON_CLOSE is not None and hasattr(conn, "setconfig"):
+        try:
+            conn.setconfig(_SQLITE_NO_CKPT_ON_CLOSE, True)
+        except Exception:
+            pass
 
 
 def _invoke_health_probe(
@@ -175,6 +196,7 @@ def _build_schema_statements(table_prefix: str) -> Tuple[str, ...]:
             worktree_id TEXT NOT NULL DEFAULT 'main',
             canonical_rel_path TEXT NOT NULL,
             owner_cid TEXT NOT NULL,
+            owner_pid INTEGER NOT NULL DEFAULT 0,
             parent_run_id TEXT NOT NULL DEFAULT '',
             file_sha256 TEXT NOT NULL DEFAULT '',
             intent_summary TEXT NOT NULL DEFAULT '',
@@ -393,7 +415,32 @@ def cleanup_isolated_test_db(path: Path | str) -> bool:
     return removed
 
 
-def _validate_ttl_ns(ttl_sec: Any) -> Tuple[bool, int, str]:
+def _sec_to_ns_exact(val: float, *, ceil: bool = False) -> int:
+    try:
+        d = Decimal(str(val)) * Decimal(1_000_000_000)
+        return int(d.to_integral_value(rounding=ROUND_CEILING if ceil else ROUND_FLOOR))
+    except (InvalidOperation, ValueError):
+        return int(math.ceil(val * 1_000_000_000)) if ceil else int(val * 1_000_000_000)
+
+
+def _parse_nonneg_finite_sec(raw: Any, label: str) -> Tuple[bool, float, str]:
+    if isinstance(raw, bool):
+        return False, 0.0, f"INVALID_{label}: boolean {label.lower()} is not allowed"
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return False, 0.0, f"INVALID_{label}: non-numeric {label.lower()}={raw!r}"
+    if not math.isfinite(val) or val < 0.0:
+        return False, 0.0, f"INVALID_{label}: {label.lower()}={raw!r} must be finite >= 0"
+    return True, val, ""
+
+
+def _validate_ttl_ns(
+    ttl_sec: Any,
+    *,
+    max_clock_skew_sec: Any = 0.0,
+    min_ttl_sec: Any = 0.0,
+) -> Tuple[bool, int, str]:
     if isinstance(ttl_sec, bool):
         return False, 0, "INVALID_TTL: boolean ttl_sec is not allowed"
     try:
@@ -402,17 +449,80 @@ def _validate_ttl_ns(ttl_sec: Any) -> Tuple[bool, int, str]:
         return False, 0, f"INVALID_TTL: non-numeric ttl_sec={ttl_sec!r}"
     if not math.isfinite(val) or val <= 0.0 or val > MAX_TTL_SEC:
         return False, 0, f"INVALID_TTL: ttl_sec={ttl_sec!r} must be finite and in (0, {MAX_TTL_SEC}]"
-    return True, max(1, int(val * 1_000_000_000)), ""
+    raw_ns = _sec_to_ns_exact(val, ceil=False)
+    if raw_ns < 1:
+        return False, 0, f"INVALID_TTL: sub-nanosecond ttl_sec={ttl_sec!r} quantizes below 1 ns"
+    ok_sk, skew_s, err_sk = _parse_nonneg_finite_sec(max_clock_skew_sec, "CLOCK_SKEW")
+    if not ok_sk:
+        return False, 0, err_sk
+    skew_ns = _sec_to_ns_exact(skew_s, ceil=True) if skew_s > 0.0 else 0
+    if skew_ns > 0 and raw_ns <= 2 * skew_ns:
+        return (
+            False,
+            0,
+            f"TTL_BELOW_CLOCK_SKEW_FLOOR: ttl_ns={raw_ns} must strictly exceed 2*delta_clk={2 * skew_ns}",
+        )
+    ok_mn, min_s, err_mn = _parse_nonneg_finite_sec(min_ttl_sec, "MIN_TTL")
+    if not ok_mn or min_s > MAX_TTL_SEC:
+        return False, 0, (err_mn or f"INVALID_MIN_TTL: min_ttl_sec={min_ttl_sec!r} exceeds MAX_TTL_SEC")
+    if min_s > 0.0:
+        min_ns = _sec_to_ns_exact(min_s, ceil=True)
+        if raw_ns < min_ns:
+            return False, 0, f"TTL_BELOW_MIN_FLOOR: ttl_ns={raw_ns} < min_ttl_ns={min_ns}"
+    return True, raw_ns, ""
+
+
+def compute_safe_stop_ns(expires_ns: int, max_clock_skew_sec: Any) -> int:
+    """Local-clock stop-use threshold guarding against 2*delta_clk peer skew (strict denial on invalid input)."""
+    if isinstance(expires_ns, bool) or not isinstance(expires_ns, int) or expires_ns <= 0:
+        return 0
+    ok_sk, skew_s, _ = _parse_nonneg_finite_sec(max_clock_skew_sec, "CLOCK_SKEW")
+    if not ok_sk:
+        return 0
+    if skew_s == 0.0:
+        return expires_ns
+    skew_ns = _sec_to_ns_exact(skew_s, ceil=True)
+    return max(0, expires_ns - 2 * skew_ns)
+
+
+def check_heartbeat_skew_headroom(
+    *,
+    ttl_sec: Any,
+    heartbeat_period_sec: Any,
+    rpc_latency_sec: Any,
+    max_clock_skew_sec: Any,
+) -> Tuple[bool, int]:
+    """Exact integer-ns heartbeat liveness check: P_hb + L_rpc + 2*delta_clk < ttl_ns."""
+    ok_ttl, ttl_ns, _ = _validate_ttl_ns(ttl_sec, max_clock_skew_sec=max_clock_skew_sec)
+    if not ok_ttl:
+        return False, 0
+    ok_hb, hb_s, _ = _parse_nonneg_finite_sec(heartbeat_period_sec, "HEARTBEAT")
+    ok_rpc, rpc_s, _ = _parse_nonneg_finite_sec(rpc_latency_sec, "RPC_LATENCY")
+    ok_sk, sk_s, _ = _parse_nonneg_finite_sec(max_clock_skew_sec, "CLOCK_SKEW")
+    if not (ok_hb and ok_rpc and ok_sk):
+        return False, 0
+    hb_ns = _sec_to_ns_exact(hb_s, ceil=True)
+    rpc_ns = _sec_to_ns_exact(rpc_s, ceil=True)
+    skew_ns = _sec_to_ns_exact(sk_s, ceil=True)
+    margin_ns = ttl_ns - (hb_ns + rpc_ns + 2 * skew_ns)
+    return margin_ns > 0, margin_ns
 
 
 def _parse_fencing_token(raw: Any) -> Tuple[bool, int]:
     if raw is None:
         return True, 0
-    if isinstance(raw, bool):
+    if isinstance(raw, (bool, float)):
+        return False, 0
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or not s.isdigit():
+            return False, 0
+        raw = s
+    elif not isinstance(raw, int):
         return False, 0
     try:
         val = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False, 0
     if val < 0:
         return False, 0
@@ -448,47 +558,10 @@ def _revalidate_health_check(
     )
 
 
-def _compute_file_sha256(path: Optional[Path]) -> str:
-    if path is None:
-        return ""
-    try:
-        if not path.is_file():
-            return ""
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                h.update(chunk)
-        return h.hexdigest()
-    except OSError:
-        return ""
-
-
-def _resolve_disk_target(
-    raw_path: str | Path,
-    rel_path: str,
-    project_root: Path,
-    *,
-    enforce_root: bool = False,
-) -> Optional[Path]:
-    root_res = Path(project_root).resolve()
-    p = Path(raw_path)
-    if p.is_absolute():
-        cand = p
-    else:
-        direct = root_res / p
-        cand = direct if direct.exists() else (root_res / rel_path)
-    if enforce_root:
-        try:
-            res = cand.resolve()
-            if not res.is_relative_to(root_res):
-                return None
-            return res
-        except OSError:
-            return None
-    return cand
+from conv_mesh.paths import (
+    compute_file_sha256 as _compute_file_sha256,
+    resolve_disk_target as _resolve_disk_target,
+)
 
 
 class SqliteLocalBackend:
@@ -566,6 +639,7 @@ class SqliteLocalBackend:
         self._legacy_busy_fn = legacy_busy_fn
         self._lineage_delegation_fn = lineage_delegation_fn or is_lineage_delegation_enabled
         self._schema_ready = False
+        self._schema_file_id: Optional[Tuple[int, int]] = None
         self._lock = threading.Lock()
 
     @staticmethod
@@ -584,6 +658,7 @@ class SqliteLocalBackend:
                 worktree_id TEXT NOT NULL DEFAULT 'main',
                 canonical_rel_path TEXT NOT NULL,
                 owner_cid TEXT NOT NULL,
+                owner_pid INTEGER NOT NULL DEFAULT 0,
                 parent_run_id TEXT NOT NULL DEFAULT '',
                 file_sha256 TEXT NOT NULL DEFAULT '',
                 intent_summary TEXT NOT NULL DEFAULT '',
@@ -600,16 +675,18 @@ class SqliteLocalBackend:
         has_ft = "fencing_token" in col_names
         has_le = "last_edit_ns" in col_names
         has_del = "delegated_to_cid" in col_names
+        has_pid = "owner_pid" in col_names
         ft_expr = "fencing_token" if has_ft else "1"
         le_expr = "last_edit_ns" if has_le else "0"
         del_expr = "delegated_to_cid" if has_del else "''"
+        pid_expr = "owner_pid" if has_pid else "0"
         conn.execute(
             f"""
             INSERT INTO file_leases (
-                worktree_id, canonical_rel_path, owner_cid, parent_run_id, file_sha256,
+                worktree_id, canonical_rel_path, owner_cid, owner_pid, parent_run_id, file_sha256,
                 intent_summary, acquired_ns, expires_ns, version, fencing_token, last_edit_ns, delegated_to_cid
             )
-            SELECT 'main', canonical_rel_path, owner_cid, parent_run_id, file_sha256,
+            SELECT 'main', canonical_rel_path, owner_cid, {pid_expr}, parent_run_id, file_sha256,
                    intent_summary, acquired_ns, expires_ns, version, {ft_expr}, {le_expr}, {del_expr}
               FROM _file_leases_legacy_tmp
             """
@@ -623,6 +700,8 @@ class SqliteLocalBackend:
             cols = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
             if cols and "delegated_to_cid" not in cols:
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN delegated_to_cid TEXT NOT NULL DEFAULT ''")
+            if tbl == "file_leases" and cols and "owner_pid" not in cols:
+                conn.execute("ALTER TABLE file_leases ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0")
             if tbl == self._slots_tbl and cols and "baseline_vram_mb" not in cols:
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN baseline_vram_mb REAL")
         w_cols = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info({self._waiters_tbl})").fetchall()}
@@ -669,7 +748,32 @@ class SqliteLocalBackend:
         except Exception:
             pass
 
+    def _get_db_file_id(self) -> Optional[Tuple[int, int]]:
+        try:
+            st = self.db_path.stat()
+            return (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            return None
+
+    def _is_schema_cached_for_file(self, fid: Tuple[int, int]) -> bool:
+        with _SCHEMA_CACHE_LOCK:
+            return (fid[0], fid[1], self._table_prefix) in _SCHEMA_READY_FILES
+
+    def _invalidate_schema_cache(self) -> None:
+        fid = self._schema_file_id or self._get_db_file_id()
+        self._schema_ready = False
+        self._schema_file_id = None
+        if fid is not None:
+            with _SCHEMA_CACHE_LOCK:
+                _SCHEMA_READY_FILES.discard((fid[0], fid[1], self._table_prefix))
+
     def _ensure_tables_in_tx(self, conn: sqlite3.Connection) -> None:
+        fid = self._schema_file_id or self._get_db_file_id()
+        if fid is not None:
+            with _SCHEMA_CACHE_LOCK:
+                if (fid[0], fid[1], self._table_prefix) in _SCHEMA_READY_FILES:
+                    self._schema_file_id = fid
+                    return
         tables = {
             str(r[0])
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -688,8 +792,36 @@ class SqliteLocalBackend:
         self._migrate_file_leases_if_legacy(conn)
         self._ensure_delegation_columns_in_tx(conn)
         conn.execute("INSERT OR IGNORE INTO mesh_fencing_seq (seq_key, next_token) VALUES ('global', 1)")
+        prefix_bit = _schema_prefix_bit(self._table_prefix)
+        if prefix_bit != 0:
+            try:
+                uv_row = conn.execute("PRAGMA user_version;").fetchone()
+                cur_uv = int(uv_row[0] or 0) if uv_row is not None else 0
+                if (cur_uv & ~0xFF) == _SCHEMA_USER_VERSION_TAG:
+                    new_uv = cur_uv | prefix_bit
+                else:
+                    new_uv = _SCHEMA_USER_VERSION_TAG | prefix_bit
+                if new_uv != cur_uv:
+                    conn.execute(f"PRAGMA user_version = {int(new_uv)};")
+            except sqlite3.Error:
+                pass
+        if fid is None:
+            fid = self._get_db_file_id()
+        if fid is not None:
+            self._schema_file_id = fid
+            with _SCHEMA_CACHE_LOCK:
+                if len(_SCHEMA_READY_FILES) >= 512:
+                    _SCHEMA_READY_FILES.clear()
+                _SCHEMA_READY_FILES.add((fid[0], fid[1], self._table_prefix))
 
     def _next_fencing_token_in_tx(self, conn: sqlite3.Connection) -> int:
+        if _SQLITE_HAS_RETURNING:
+            row_ret = conn.execute(
+                "UPDATE mesh_fencing_seq SET next_token = MAX(1, next_token) + 1 "
+                "WHERE seq_key = 'global' RETURNING next_token - 1"
+            ).fetchone()
+            if row_ret is not None:
+                return max(1, int(row_ret[0] or 1))
         row = conn.execute("SELECT next_token FROM mesh_fencing_seq WHERE seq_key = 'global'").fetchone()
         if row is None:
             m1 = conn.execute("SELECT COALESCE(MAX(fencing_token), 0) FROM file_leases").fetchone()[0]
@@ -702,44 +834,80 @@ class SqliteLocalBackend:
         return tok
 
     @contextlib.contextmanager
-    def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def _connect(
+        self,
+        *,
+        write: bool = False,
+        force_schema_check: bool = False,
+        ckpt_on_close: bool = False,
+    ) -> Iterator[sqlite3.Connection]:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         db_key = str(self.db_path)
+        prefix_bit = _schema_prefix_bit(self._table_prefix)
+        base_ensure = type(self)._ensure_tables_in_tx is SqliteLocalBackend._ensure_tables_in_tx
         with self._lock:
+            cur_fid: Optional[Tuple[int, int]] = None
             try:
-                if not self.db_path.is_file() or self.db_path.stat().st_size < 4096:
-                    self._schema_ready = False
+                st = self.db_path.stat()
+                if st.st_size < 4096:
+                    self._invalidate_schema_cache()
+                else:
+                    cur_fid = (int(st.st_dev), int(st.st_ino))
+                    if self._schema_file_id != cur_fid:
+                        self._schema_file_id = cur_fid
+                        self._schema_ready = False if force_schema_check else self._is_schema_cached_for_file(cur_fid)
             except OSError:
-                self._schema_ready = False
+                self._invalidate_schema_cache()
             conn: Optional[sqlite3.Connection] = None
+            pending_schema_ready = False
             for attempt in range(_MAX_SQLITE_BUSY_RETRIES):
                 candidate: Optional[sqlite3.Connection] = None
+                pending_schema_ready = False
                 try:
                     candidate = sqlite3.connect(db_key, timeout=SQLITE_TIMEOUT_SEC, isolation_level=None)
+                    _apply_fast_wal_config(candidate, ckpt_on_close=ckpt_on_close)
                     candidate.row_factory = sqlite3.Row
                     candidate.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
-                    if not self._schema_ready:
-                        mode_row = candidate.execute("PRAGMA journal_mode;").fetchone()
-                        cur_mode = str(mode_row[0]).strip().lower() if mode_row and mode_row[0] is not None else ""
-                        if cur_mode != "wal":
-                            candidate.execute("PRAGMA journal_mode=WAL;")
-                        candidate.execute("PRAGMA wal_autocheckpoint=1000;")
                     candidate.execute("PRAGMA synchronous=NORMAL;")
+                    candidate.execute("PRAGMA temp_store=MEMORY;")
                     candidate.execute("PRAGMA foreign_keys=ON;")
+                    uv_matched = False
+                    if not self._schema_ready and not force_schema_check and cur_fid is not None and prefix_bit != 0:
+                        uv_row = candidate.execute("PRAGMA user_version;").fetchone()
+                        cur_uv = int(uv_row[0] or 0) if uv_row is not None else 0
+                        if (cur_uv & ~0xFF) == _SCHEMA_USER_VERSION_TAG and (cur_uv & prefix_bit) != 0:
+                            uv_matched = True
+                            self._schema_file_id = cur_fid
+                            with _SCHEMA_CACHE_LOCK:
+                                if len(_SCHEMA_READY_FILES) >= 512:
+                                    _SCHEMA_READY_FILES.clear()
+                                _SCHEMA_READY_FILES.add((cur_fid[0], cur_fid[1], self._table_prefix))
+                            if base_ensure:
+                                self._schema_ready = True
                     if not self._schema_ready:
+                        if not uv_matched:
+                            mode_row = candidate.execute("PRAGMA journal_mode;").fetchone()
+                            cur_mode = str(mode_row[0]).strip().lower() if mode_row and mode_row[0] is not None else ""
+                            if cur_mode != "wal":
+                                candidate.execute("PRAGMA journal_mode=WAL;")
+                            candidate.execute("PRAGMA wal_autocheckpoint=1000;")
                         candidate.execute("BEGIN IMMEDIATE")
                         try:
                             self._ensure_tables_in_tx(candidate)
-                            candidate.execute("COMMIT")
+                            if write:
+                                pending_schema_ready = True
+                            else:
+                                candidate.execute("COMMIT")
+                                self._schema_ready = True
                         except Exception:
+                            self._invalidate_schema_cache()
                             if candidate.in_transaction:
                                 try:
                                     candidate.execute("ROLLBACK")
                                 except Exception:
                                     pass
                             raise
-                        self._schema_ready = True
-                    if write:
+                    elif write:
                         candidate.execute("BEGIN IMMEDIATE")
                     conn = candidate
                     candidate = None
@@ -758,7 +926,7 @@ class SqliteLocalBackend:
                         candidate = None
                     if not isinstance(exc, sqlite3.OperationalError) or not _is_sqlite_busy_error(exc) or attempt >= _MAX_SQLITE_BUSY_RETRIES - 1:
                         raise
-                    self._schema_ready = False
+                    self._invalidate_schema_cache()
                     time.sleep(min(0.2, 0.01 * (1.5 ** min(attempt, 8))) + random.uniform(0.002, 0.015))
                 except Exception:
                     if candidate is not None:
@@ -786,7 +954,11 @@ class SqliteLocalBackend:
                             if not _is_sqlite_busy_error(exc) or c_attempt >= 7:
                                 raise
                             time.sleep(0.01 + random.uniform(0.002, 0.015))
+                if pending_schema_ready:
+                    self._schema_ready = True
             except Exception:
+                if pending_schema_ready:
+                    self._invalidate_schema_cache()
                 if write and conn.in_transaction:
                     try:
                         conn.execute("ROLLBACK")
@@ -821,7 +993,16 @@ class SqliteLocalBackend:
                     pass
 
     def ensure_schema(self) -> Path:
-        self._run_with_retry(lambda _conn: None, write=False)
+        self._invalidate_schema_cache()
+        for attempt in range(_MAX_SQLITE_BUSY_RETRIES):
+            try:
+                with self._connect(write=False, force_schema_check=True, ckpt_on_close=True):
+                    return self.db_path
+            except sqlite3.OperationalError as exc:
+                self._invalidate_schema_cache()
+                if not _is_sqlite_busy_error(exc) or attempt >= _MAX_SQLITE_BUSY_RETRIES - 1:
+                    raise
+                time.sleep(min(0.2, 0.01 * (1.5 ** min(attempt, 8))) + random.uniform(0.002, 0.015))
         return self.db_path
 
     def _run_with_retry(
@@ -830,14 +1011,19 @@ class SqliteLocalBackend:
         *,
         write: bool = True,
     ) -> Any:
+        schema_retried = False
         for attempt in range(_MAX_SQLITE_BUSY_RETRIES):
             try:
                 with self._connect(write=write) as conn:
                     return fn(conn)
             except sqlite3.OperationalError as exc:
+                self._invalidate_schema_cache()
+                msg = str(exc).lower()
+                if not schema_retried and ("no such table" in msg or "no such column" in msg):
+                    schema_retried = True
+                    continue
                 if not _is_sqlite_busy_error(exc) or attempt >= _MAX_SQLITE_BUSY_RETRIES - 1:
                     raise
-                self._schema_ready = False
                 time.sleep(min(0.2, 0.01 * (1.5 ** min(attempt, 8))) + random.uniform(0.002, 0.015))
         raise RuntimeError("Unreachable SQLite retry loop termination")
 
@@ -998,27 +1184,38 @@ class SqliteLocalBackend:
             else getattr(self, "_tx_evicted_records_out", None)
         )
 
-        if eff_records_out is not None:
-            exp_fl_rows = conn.execute(
-                "SELECT canonical_rel_path, owner_cid, fencing_token FROM file_leases WHERE expires_ns <= ?",
-                (cur_ns,),
-            ).fetchall()
-            for fl_r in exp_fl_rows:
-                fl_tok = int(fl_r["fencing_token"] or 0)
-                eff_records_out.append(
-                    {
-                        "actor_id": str(fl_r["owner_cid"] or ""),
-                        "resource_kind": "manifest",
-                        "resource_id": str(fl_r["canonical_rel_path"] or ""),
-                        "op": "reap",
-                        "fencing_token_before": fl_tok,
-                        "fencing_token_after": fl_tok,
-                        "decision": "allow",
-                        "reason_code": "LEASE_EXPIRED_REAPED",
-                    }
-                )
-        cur_fl = conn.execute("DELETE FROM file_leases WHERE expires_ns <= ?", (cur_ns,))
-        counts["file_leases_evicted"] = int(cur_fl.rowcount or 0)
+        all_fl_rows = conn.execute(
+            "SELECT worktree_id, canonical_rel_path, owner_cid, owner_pid, expires_ns, fencing_token "
+            "FROM file_leases WHERE expires_ns <= ? OR owner_pid > 0",
+            (cur_ns,),
+        ).fetchall()
+        stale_fl_keys: List[Tuple[str, str]] = []
+        for fl_r in all_fl_rows:
+            fl_exp = int(fl_r["expires_ns"] or 0) <= cur_ns
+            fl_pid = int(fl_r["owner_pid"] or 0)
+            fl_dead_pid = fl_pid > 0 and not self._is_pid_alive(fl_pid)
+            if fl_exp or fl_dead_pid:
+                stale_fl_keys.append((str(fl_r["worktree_id"]), str(fl_r["canonical_rel_path"])))
+                if eff_records_out is not None:
+                    fl_tok = int(fl_r["fencing_token"] or 0)
+                    eff_records_out.append(
+                        {
+                            "actor_id": str(fl_r["owner_cid"] or ""),
+                            "resource_kind": "manifest",
+                            "resource_id": str(fl_r["canonical_rel_path"] or ""),
+                            "op": "reap",
+                            "fencing_token_before": fl_tok,
+                            "fencing_token_after": fl_tok,
+                            "decision": "allow",
+                            "reason_code": "LEASE_EXPIRED_REAPED" if fl_exp else "LEASE_DEAD_PID_REAPED",
+                        }
+                    )
+        if stale_fl_keys:
+            conn.executemany(
+                "DELETE FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",
+                stale_fl_keys,
+            )
+        counts["file_leases_evicted"] = len(stale_fl_keys)
 
         waiter_rows = conn.execute(f"SELECT waiter_id, pid, expires_ns FROM {self._waiters_tbl}").fetchall()
         dead_waiters: List[Tuple[str]] = []
@@ -1372,11 +1569,12 @@ class SqliteLocalBackend:
                 or (bool(parent_run_id) and exact_cid_equal(parent_run_id, r_owner_inh))
                 or (bool(root_conversation_id) and exact_cid_equal(root_conversation_id, r_owner_inh))
             )
+            inh_skew_s = getattr(self.config, "max_clock_skew_sec", 0.0) if self.config is not None else 0.0
             if (
                 same_or_lineage
                 and r_health == "HELD"
                 and r_tok == inh_tok
-                and r_exp > cur_ns
+                and compute_safe_stop_ns(r_exp, inh_skew_s) > cur_ns
                 and (r_pid == 0 or self._is_pid_alive(r_pid))
             ):
                 return SlotDecision(
@@ -1505,6 +1703,23 @@ class SqliteLocalBackend:
             "EXCLUSIVE_DRAIN",
             "EXCLUSIVE",
         ):
+            tainted_children = conn.execute(
+                f"SELECT slot_key FROM {self._slots_tbl} WHERE parent_slot = ? AND health_state = 'TAINTED_RECOVERY'",
+                (norm_slot,),
+            ).fetchall()
+            if tainted_children:
+                t_names = [str(r["slot_key"]) for r in tainted_children]
+                return SlotDecision(
+                    allowed=False,
+                    decision="deny",
+                    resource_kind="compute",
+                    resource_key=norm_slot,
+                    mode=mode,
+                    owner_cid=clean_cid,
+                    health_state="TAINTED_RECOVERY",
+                    reason=f"PARENT_CHILDREN_TAINTED: {', '.join(sorted(set(t_names)))}",
+                    additional_context=f"Cannot acquire {mode} on '{norm_slot}' while child slots are tainted.",
+                )
             active_holders = conn.execute(
                 f"SELECT child_slot, owner_cid FROM {self._holders_tbl} WHERE parent_slot = ? AND expires_ns > ?",
                 (norm_slot, cur_ns),
@@ -1665,7 +1880,11 @@ class SqliteLocalBackend:
             meta_out["parent_resource_id"] = parent_slot or ""
         prev_ver = int(row["version"] or 0) if row is not None else 0
         new_ver = prev_ver + 1
-        eff_parent_run = parent_run_id if parent_run_id else (str(row["parent_run_id"] or "") if row is not None else "")
+        clean_root = str(root_conversation_id or "").strip()
+        inferred_parent = parent_run_id or (
+            clean_root if (clean_root and not exact_cid_equal(clean_root, clean_cid)) else ""
+        )
+        eff_parent_run = inferred_parent if inferred_parent else (str(row["parent_run_id"] or "") if row is not None else "")
         existing_intent = str(row["intent_summary"] or "") if row is not None else ""
         preserve_existing = is_upgrade or is_renew or is_delegated
         if preserve_existing and existing_intent and (
@@ -1880,7 +2099,11 @@ class SqliteLocalBackend:
                 owner_cid=clean_cid,
                 reason=f"INVALID_SLOT_MODE: {eff_mode!r}",
             )
-        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(ttl_sec)
+        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(
+            ttl_sec,
+            max_clock_skew_sec=getattr(self.config, 'max_clock_skew_sec', 0.0),
+            min_ttl_sec=getattr(self.config, 'min_ttl_sec', 0.0),
+        )
         if not ttl_ok:
             return SlotDecision(
                 allowed=False,
@@ -1918,32 +2141,27 @@ class SqliteLocalBackend:
                 root_conversation_id=str(root_conversation_id or ""),
                 meta_out=claim_meta,
             )
+            evicted_all_count = len(evicted)
+            claim_updates: Dict[str, float] = {}
+            if evicted_all_count > 0:
+                claim_updates["stale_pids_reaped"] = float(evicted_all_count)
+            if dec.allowed and str(dec.reason or "") in ("SLOT_ACQUIRED", "SLOT_DELEGATED"):
+                claim_updates["slot_claims_total"] = 1.0
+            elif not dec.allowed:
+                claim_updates["slot_denials_total"] = 1.0
+                if str(dec.health_state or "") == "TAINTED_RECOVERY":
+                    claim_updates["tainted_cascades_blocked"] = 1.0
+            if claim_updates:
+                self._record_backend_metrics_in_tx_safe(conn, updates=claim_updates, now_ns=cur_ns)
             return dec, evicted, ev_records
 
         dec, evicted, ev_records = self._run_with_retry(_do_claim)
         if dec.allowed:
             self._commit_post_acquire_baseline(norm_slot, clean_cid, dec)
-        evicted_all_count = len(evicted)
         if dec.allowed:
             evicted = [s for s in evicted if s != norm_slot]
         if evicted:
             self._signal_win32_slot_events(evicted)
-        self._record_backend_metrics_safe(
-            updates={
-                **({"stale_pids_reaped": float(evicted_all_count)} if evicted_all_count > 0 else {}),
-                **(
-                    {"slot_claims_total": 1.0}
-                    if (dec.allowed and str(dec.reason or "") in ("SLOT_ACQUIRED", "SLOT_DELEGATED"))
-                    else {}
-                ),
-                **({"slot_denials_total": 1.0} if not dec.allowed else {}),
-                **(
-                    {"tainted_cascades_blocked": 1.0}
-                    if (not dec.allowed and str(dec.health_state or "") == "TAINTED_RECOVERY")
-                    else {}
-                ),
-            }
-        )
         diag_on = os.environ.get("CONV_MESH_DIAG_CAPTURE", "0").strip().lower() in ("1", "true", "yes", "on")
         self._emit_slot_claim_diag_safe(norm_slot, clean_cid, eff_mode, dec, claim_meta, ev_records, diag_on=diag_on)
         return dec
@@ -2033,7 +2251,11 @@ class SqliteLocalBackend:
                 owner_cid=clean_cid,
                 reason=f"INVALID_SLOT_MODE: {eff_mode!r}",
             )
-        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(ttl_sec)
+        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(
+            ttl_sec,
+            max_clock_skew_sec=getattr(self.config, 'max_clock_skew_sec', 0.0),
+            min_ttl_sec=getattr(self.config, 'min_ttl_sec', 0.0),
+        )
         if not ttl_ok:
             return SlotDecision(
                 allowed=False,
@@ -2244,6 +2466,7 @@ class SqliteLocalBackend:
         pid: int = 0,
         ttl_sec: float = DEFAULT_SLOT_TTL_SEC,
         now_ns: Optional[int] = None,
+        require_fencing_token: bool = False,
     ) -> Dict[str, Any]:
         norm_slot = try_normalize_slot_key(slot_key, default_node_id=self.default_node_id, config=self.config)
         clean_cid = str(owner_cid or "").strip()
@@ -2251,12 +2474,18 @@ class SqliteLocalBackend:
             return {"ok": False, "action": "unknown_slot", "reason": f"UNKNOWN_COMPUTE_SLOT: {slot_key!r}"}
         if not clean_cid:
             return {"ok": False, "action": "invalid_owner_cid", "reason": "INVALID_OWNER_CID"}
-        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(ttl_sec)
+        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(
+            ttl_sec,
+            max_clock_skew_sec=getattr(self.config, 'max_clock_skew_sec', 0.0),
+            min_ttl_sec=getattr(self.config, 'min_ttl_sec', 0.0),
+        )
         if not ttl_ok:
             return {"ok": False, "action": "invalid_ttl", "reason": ttl_err}
         tok_ok, req_fencing_tok = _parse_fencing_token(fencing_token)
         if not tok_ok:
             return {"ok": False, "action": "invalid_fencing_token", "slot_key": norm_slot, "reason": "INVALID_FENCING_TOKEN"}
+        if require_fencing_token and req_fencing_tok <= 0:
+            return {"ok": False, "action": "fencing_token_required", "slot_key": norm_slot, "reason": "FENCING_TOKEN_REQUIRED"}
 
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
         exp_ns = min(_SQLITE_INT64_MAX, cur_ns + eff_ttl_ns)
@@ -2377,6 +2606,7 @@ class SqliteLocalBackend:
         require_force_for_live_foreign_pid: bool = False,
         protect_same_pid: bool = False,
         now_ns: Optional[int] = None,
+        require_fencing_token: bool = False,
     ) -> Dict[str, Any]:
         norm_slot = try_normalize_slot_key(slot_key, default_node_id=self.default_node_id, config=self.config)
         clean_cid = str(owner_cid or "").strip()
@@ -2390,6 +2620,8 @@ class SqliteLocalBackend:
         tok_ok, eff_fencing_token = _parse_fencing_token(fencing_token)
         if not tok_ok:
             return {"ok": False, "action": "invalid_fencing_token", "slot_key": norm_slot, "reason": "INVALID_FENCING_TOKEN"}
+        if require_fencing_token and eff_fencing_token <= 0:
+            return {"ok": False, "action": "fencing_token_required", "slot_key": norm_slot, "reason": "FENCING_TOKEN_REQUIRED"}
         resolved_hc: Optional[HealthCheckResult] = None
         eff_probe = health_probe
         if health_check is None and not forced and eff_probe is None and self.health_provider is not None:
@@ -2397,7 +2629,9 @@ class SqliteLocalBackend:
                 _n, rel_short = split_slot_key(norm_slot, default_node_id=self.default_node_id)
             except ValueError:
                 rel_short = ""
-            if rel_short in self.health_gated_slots:
+            rel_gated_attr = getattr(self, "release_health_gated_slots", None)
+            eff_rel_gated = rel_gated_attr if rel_gated_attr is not None else self.health_gated_slots
+            if rel_short in eff_rel_gated:
                 hp_ref = self.health_provider
 
                 def _auto_release_probe(
@@ -2524,6 +2758,11 @@ class SqliteLocalBackend:
                     and self._is_pid_alive(r_pid_pre)
                 )
                 if pid_is_protected_pre and not force_live_pid:
+                    self._record_backend_metrics_in_tx_safe(
+                        conn,
+                        updates={"live_pid_blocks_total": 1.0},
+                        now_ns=cur_ns,
+                    )
                     return (
                         {
                             "ok": False,
@@ -2608,6 +2847,32 @@ class SqliteLocalBackend:
 
         def _do_rel(conn: sqlite3.Connection) -> Tuple[Dict[str, Any], List[str]]:
             signaled: List[str] = []
+
+            def _finalize_rel(res_dict: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+                rel_updates: Dict[str, float] = {}
+                rel_max: Dict[str, float] = {}
+                rel_min: Dict[str, float] = {}
+                if str(res_dict.get("action") or "") == "tainted":
+                    rel_updates["tainted_events_total"] = 1.0
+                elif str(res_dict.get("reason") or "") == "LIVE_PID_HOLDER_PROTECTED":
+                    rel_updates["live_pid_blocks_total"] = 1.0
+                if resolved_hc is not None:
+                    v_delta = float(getattr(resolved_hc, "vram_delta_mb", 0.0) or 0.0)
+                    r_avail = float(getattr(resolved_hc, "ram_avail_mb", 0.0) or 0.0)
+                    if v_delta > 0.0:
+                        rel_max["peak_vram_delta_mb"] = v_delta
+                    if r_avail > 0.0:
+                        rel_min["min_ram_avail_mb"] = r_avail
+                if rel_updates or rel_max or rel_min:
+                    self._record_backend_metrics_in_tx_safe(
+                        conn,
+                        updates=rel_updates,
+                        max_updates=rel_max,
+                        min_updates=rel_min,
+                        now_ns=cur_ns,
+                    )
+                return res_dict, signaled
+
             self._evict_expired_and_dead_in_tx(
                 conn,
                 cur_ns,
@@ -2618,46 +2883,46 @@ class SqliteLocalBackend:
             if row is None or str(row["health_state"]) == "CLEAN_FREE":
                 if self._legacy_sync_fn is not None:
                     self._legacy_sync_fn(conn, norm_slot, None)
-                return {
+                return _finalize_rel({
                     "ok": True,
                     "action": "already_free",
                     "status": "ALREADY_FREE",
                     "slot_key": norm_slot,
                     "owner_cid": clean_cid,
                     "health_state": "CLEAN_FREE",
-                }, signaled
+                })
             if str(row["health_state"]) == "TAINTED_RECOVERY":
-                return {
+                return _finalize_rel({
                     "ok": False,
                     "action": "tainted",
                     "status": "TAINTED_RECOVERY",
                     "slot_key": norm_slot,
                     "health_state": "TAINTED_RECOVERY",
                     "reason": str(row["taint_reason"] or "SLOT_TAINTED_RECOVERY"),
-                }, signaled
+                })
 
             r_owner = str(row["owner_cid"] or "")
             if r_owner != clean_cid:
-                return {
+                return _finalize_rel({
                     "ok": False,
                     "action": "not_owner",
                     "slot_key": norm_slot,
                     "owner_cid": clean_cid,
                     "holder_cid": r_owner,
                     "reason": "NOT_SLOT_OWNER",
-                }, signaled
+                })
 
             cur_tok = int(row["fencing_token"] or 0)
             row_acq_ns = int(row["acquired_ns"] or 0)
             if eff_fencing_token > 0 and cur_tok != eff_fencing_token:
-                return {
+                return _finalize_rel({
                     "ok": False,
                     "action": "fencing_mismatch",
                     "slot_key": norm_slot,
                     "expected_fencing_token": cur_tok,
                     "provided_fencing_token": eff_fencing_token,
                     "reason": "FENCING_TOKEN_MISMATCH",
-                }, signaled
+                })
             r_pid = int(row["pid"] or 0)
             pid_is_protected = (
                 require_force_for_live_foreign_pid
@@ -2666,7 +2931,7 @@ class SqliteLocalBackend:
                 and self._is_pid_alive(r_pid)
             )
             if pid_is_protected and not force_live_pid:
-                return {
+                return _finalize_rel({
                     "ok": False,
                     "action": "live_pid_protected",
                     "status": "HELD",
@@ -2676,9 +2941,9 @@ class SqliteLocalBackend:
                     "holder_pid": r_pid,
                     "fencing_token": cur_tok,
                     "reason": "LIVE_PID_HOLDER_PROTECTED",
-                }, signaled
+                })
             if pid_is_protected and force_live_pid and eff_fencing_token <= 0:
-                return {
+                return _finalize_rel({
                     "ok": False,
                     "action": "fencing_token_required",
                     "status": "HELD",
@@ -2688,7 +2953,7 @@ class SqliteLocalBackend:
                     "holder_pid": r_pid,
                     "expected_fencing_token": cur_tok,
                     "reason": "FENCING_TOKEN_REQUIRED_FOR_FORCE_RELEASE",
-                }, signaled
+                })
 
             eff_hc = resolved_hc
             is_clean = True if eff_hc is None else bool(eff_hc.clean)
@@ -2812,7 +3077,7 @@ class SqliteLocalBackend:
                     (cur_ns, new_ver, norm_slot),
                 )
                 signaled.append(norm_slot)
-                return {
+                return _finalize_rel({
                     "ok": True,
                     "action": "released",
                     "status": "CLEAN_FREE",
@@ -2822,7 +3087,7 @@ class SqliteLocalBackend:
                     "acquired_ns": row_acq_ns,
                     "version": new_ver,
                     "health_state": "CLEAN_FREE",
-                }, signaled
+                })
 
             t_reason = (eff_hc.reason if eff_hc is not None else "") or "HEALTH_CHECK_FAILED"
             conn.execute(
@@ -2845,7 +3110,7 @@ class SqliteLocalBackend:
                 (t_reason, cur_ns, new_ver, norm_slot),
             )
             signaled.append(norm_slot)
-            return {
+            return _finalize_rel({
                 "ok": False,
                 "action": "tainted",
                 "status": "TAINTED_RECOVERY",
@@ -2856,27 +3121,11 @@ class SqliteLocalBackend:
                 "version": new_ver,
                 "health_state": "TAINTED_RECOVERY",
                 "reason": t_reason,
-            }, signaled
+            })
 
         res, signaled = self._run_with_retry(_do_rel)
         if signaled:
             self._signal_win32_slot_events(signaled)
-        rel_updates: Dict[str, float] = {}
-        rel_max: Dict[str, float] = {}
-        rel_min: Dict[str, float] = {}
-        if str(res.get("action") or "") == "tainted":
-            rel_updates["tainted_events_total"] = 1.0
-        elif str(res.get("reason") or "") == "LIVE_PID_HOLDER_PROTECTED":
-            rel_updates["live_pid_blocks_total"] = 1.0
-        if resolved_hc is not None:
-            v_delta = float(getattr(resolved_hc, "vram_delta_mb", 0.0) or 0.0)
-            r_avail = float(getattr(resolved_hc, "ram_avail_mb", 0.0) or 0.0)
-            if v_delta > 0.0:
-                rel_max["peak_vram_delta_mb"] = v_delta
-            if r_avail > 0.0:
-                rel_min["min_ram_avail_mb"] = r_avail
-        if rel_updates or rel_max or rel_min:
-            self._record_backend_metrics_safe(updates=rel_updates, max_updates=rel_max, min_updates=rel_min)
         diag_on = os.environ.get("CONV_MESH_DIAG_CAPTURE", "0").strip().lower() in ("1", "true", "yes", "on")
         if str(res.get("action") or "") == "tainted" or str(res.get("reason") or "") == "LIVE_PID_HOLDER_PROTECTED" or diag_on:
             self._record_diag_event_safe(
@@ -2914,9 +3163,10 @@ class SqliteLocalBackend:
         current_owner_cid: str,
         restore_parent_cid: str,
         *,
-        fencing_token: int = 0,
+        fencing_token: Optional[int] = None,
         parent_snapshot: Optional[Mapping[str, Any]] = None,
         now_ns: Optional[int] = None,
+        require_fencing_token: bool = False,
     ) -> Dict[str, Any]:
         norm_slot = try_normalize_slot_key(slot_key, default_node_id=self.default_node_id, config=self.config)
         clean_cid = str(current_owner_cid or "").strip()
@@ -2928,6 +3178,8 @@ class SqliteLocalBackend:
         tok_ok, req_tok = _parse_fencing_token(fencing_token)
         if not tok_ok:
             return {"ok": False, "action": "invalid_fencing_token", "slot_key": norm_slot, "reason": "INVALID_FENCING_TOKEN"}
+        if (fencing_token is not None or require_fencing_token) and req_tok <= 0:
+            return {"ok": False, "action": "fencing_token_required", "slot_key": norm_slot, "reason": "FENCING_TOKEN_REQUIRED"}
 
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
         max_exp_ns = min(_SQLITE_INT64_MAX, cur_ns + int(MAX_TTL_SEC * 1_000_000_000))
@@ -2980,6 +3232,12 @@ class SqliteLocalBackend:
             restored_exp_ns = int(raw_exp) if (raw_exp is not None and not isinstance(raw_exp, bool) and int(raw_exp) > 0) else int(row["expires_ns"] or cur_ns)
             if restored_exp_ns <= cur_ns:
                 return {"ok": False, "action": "expired", "slot_key": norm_slot, "reason": "RESTORE_SNAPSHOT_EXPIRED"}
+            _ok_sk, _sk_s, _ = _parse_nonneg_finite_sec(getattr(self.config, "max_clock_skew_sec", 0.0), "CLOCK_SKEW")
+            if not _ok_sk:
+                return {"ok": False, "action": "invalid_clock_skew", "slot_key": norm_slot, "reason": "INVALID_CLOCK_SKEW"}
+            _sk_ns = _sec_to_ns_exact(_sk_s, ceil=True) if _sk_s > 0.0 else 0
+            if _sk_ns > 0 and (restored_exp_ns - cur_ns) <= 2 * _sk_ns:
+                return {"ok": False, "action": "skew_expired", "slot_key": norm_slot, "reason": "RESTORE_SNAPSHOT_BELOW_CLOCK_SKEW_FLOOR"}
             restored_exp_ns = min(restored_exp_ns, max_exp_ns)
             conn.execute(
                 f"""
@@ -3173,6 +3431,32 @@ class SqliteLocalBackend:
                     "active_children": int(active_children),
                     "reason": "ACTIVE_CHILDREN_PRESENT",
                 }, signaled, ev_records
+            held_child_rows = conn.execute(
+                f"SELECT slot_key FROM {self._slots_tbl} WHERE parent_slot = ? AND health_state = 'HELD' ORDER BY slot_key ASC",
+                (norm_slot,),
+            ).fetchall()
+            if held_child_rows:
+                return {
+                    "ok": False,
+                    "action": "children_active",
+                    "slot_key": norm_slot,
+                    "health_state": str(row["health_state"]),
+                    "active_children": len(held_child_rows),
+                    "reason": "ACTIVE_CHILDREN_PRESENT",
+                }, signaled, ev_records
+            tainted_child_rows = conn.execute(
+                f"SELECT slot_key FROM {self._slots_tbl} WHERE parent_slot = ? AND health_state = 'TAINTED_RECOVERY' ORDER BY slot_key ASC",
+                (norm_slot,),
+            ).fetchall()
+            if tainted_child_rows:
+                return {
+                    "ok": False,
+                    "action": "children_tainted",
+                    "slot_key": norm_slot,
+                    "health_state": str(row["health_state"]),
+                    "tainted_children": [str(r["slot_key"]) for r in tainted_child_rows],
+                    "reason": "TAINTED_CHILDREN_PRESENT",
+                }, signaled, ev_records
             new_ver = int(row["version"] or 0) + 1
             conn.execute(
                 f"""
@@ -3307,11 +3591,14 @@ class SqliteLocalBackend:
         *,
         file_sha256: str = "",
         parent_run_id: str = "",
+        root_conversation_id: str = "",
         intent_summary: str = "",
         ttl_sec: float = DEFAULT_MANIFEST_TTL_SEC,
         strict: bool = True,
         now_ns: Optional[int] = None,
         delegated_to_cid: Optional[str] = None,
+        pid: Optional[int] = None,
+        require_sha256: bool = False,
     ) -> SlotDecision:
         _ = strict
         rel_path = _normalize_canonical_rel_path(manifest_path, self.project_root)
@@ -3338,7 +3625,22 @@ class SqliteLocalBackend:
                 is_hard_exclusive=True,
                 reason="EMPTY_RESOURCE_PATH",
             )
-        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(ttl_sec)
+        if require_sha256 and not str(file_sha256 or "").strip():
+            return SlotDecision(
+                allowed=False,
+                decision="deny",
+                resource_kind="manifest",
+                resource_key=rel_path,
+                mode="EXCLUSIVE",
+                owner_cid=clean_cid,
+                is_hard_exclusive=True,
+                reason="EMPTY_SHA256_REJECTED",
+            )
+        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(
+            ttl_sec,
+            max_clock_skew_sec=getattr(self.config, 'max_clock_skew_sec', 0.0),
+            min_ttl_sec=getattr(self.config, 'min_ttl_sec', 0.0),
+        )
         if not ttl_ok:
             return SlotDecision(
                 allowed=False,
@@ -3355,30 +3657,43 @@ class SqliteLocalBackend:
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
         exp_ns = min(_SQLITE_INT64_MAX, cur_ns + eff_ttl_ns)
         wt_id = self.worktree_id
+        eff_owner_pid = int(pid) if (pid is not None and not isinstance(pid, bool) and int(pid) > 0) else 0
 
         man_meta: Dict[str, Any] = {"fencing_token_before": 0}
 
         def _do_claim_manifest(conn: sqlite3.Connection) -> SlotDecision:
             self._ensure_tables_in_tx(conn)
-            exp_rows = conn.execute(
-                "SELECT canonical_rel_path, owner_cid, fencing_token FROM file_leases WHERE expires_ns <= ?",
+            all_rows = conn.execute(
+                "SELECT worktree_id, canonical_rel_path, owner_cid, owner_pid, expires_ns, fencing_token "
+                "FROM file_leases WHERE expires_ns <= ? OR owner_pid > 0",
                 (cur_ns,),
             ).fetchall()
-            if exp_rows:
-                man_meta["evicted_leases"] = [
-                    {
-                        "actor_id": str(r["owner_cid"] or ""),
-                        "resource_kind": "manifest",
-                        "resource_id": str(r["canonical_rel_path"] or ""),
-                        "op": "reap",
-                        "fencing_token_before": int(r["fencing_token"] or 0),
-                        "fencing_token_after": int(r["fencing_token"] or 0),
-                        "decision": "allow",
-                        "reason_code": "LEASE_EXPIRED_REAPED",
-                    }
-                    for r in exp_rows
-                ]
-                conn.execute("DELETE FROM file_leases WHERE expires_ns <= ?", (cur_ns,))
+            stale_keys: List[Tuple[str, str]] = []
+            evicted_list: List[Dict[str, Any]] = []
+            for r in all_rows:
+                is_exp = int(r["expires_ns"] or 0) <= cur_ns
+                r_pid = int(r["owner_pid"] or 0)
+                is_dead_pid = r_pid > 0 and not self._is_pid_alive(r_pid)
+                if is_exp or is_dead_pid:
+                    stale_keys.append((str(r["worktree_id"]), str(r["canonical_rel_path"])))
+                    evicted_list.append(
+                        {
+                            "actor_id": str(r["owner_cid"] or ""),
+                            "resource_kind": "manifest",
+                            "resource_id": str(r["canonical_rel_path"] or ""),
+                            "op": "reap",
+                            "fencing_token_before": int(r["fencing_token"] or 0),
+                            "fencing_token_after": int(r["fencing_token"] or 0),
+                            "decision": "allow",
+                            "reason_code": "LEASE_EXPIRED_REAPED" if is_exp else "LEASE_DEAD_PID_REAPED",
+                        }
+                    )
+            if stale_keys:
+                man_meta["evicted_leases"] = evicted_list
+                conn.executemany(
+                    "DELETE FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",
+                    stale_keys,
+                )
             disk_sha = _compute_file_sha256(disk_target) if disk_target is not None else ""
             row = conn.execute(
                 "SELECT * FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",
@@ -3505,7 +3820,11 @@ class SqliteLocalBackend:
             else:
                 new_tok = self._next_fencing_token_in_tx(conn)
             eff_sha = file_sha256 or disk_sha or row_sha
-            eff_parent = parent_run_id or (str(row["parent_run_id"]) if row is not None else "")
+            clean_root = str(root_conversation_id or "").strip()
+            inferred_parent = parent_run_id or (
+                clean_root if (clean_root and not exact_cid_equal(clean_root, clean_cid)) else ""
+            )
+            eff_parent = inferred_parent or (str(row["parent_run_id"]) if row is not None else "")
             eff_intent = intent_summary or (str(row["intent_summary"]) if row is not None else "")
             eff_exp_ns = max(exp_ns, int(row["expires_ns"] or 0)) if row is not None else exp_ns
             delegation_on = bool(self._lineage_delegation_fn())
@@ -3523,6 +3842,7 @@ class SqliteLocalBackend:
                     """
                     UPDATE file_leases
                        SET owner_cid = ?,
+                           owner_pid = ?,
                            parent_run_id = ?,
                            file_sha256 = ?,
                            intent_summary = ?,
@@ -3536,6 +3856,7 @@ class SqliteLocalBackend:
                     """,
                     (
                         clean_cid,
+                        eff_owner_pid,
                         eff_parent,
                         eff_sha,
                         eff_intent,
@@ -3554,14 +3875,15 @@ class SqliteLocalBackend:
                 conn.execute(
                     """
                     INSERT INTO file_leases (
-                        worktree_id, canonical_rel_path, owner_cid, parent_run_id, file_sha256,
+                        worktree_id, canonical_rel_path, owner_cid, owner_pid, parent_run_id, file_sha256,
                         intent_summary, acquired_ns, expires_ns, version, fencing_token, last_edit_ns, delegated_to_cid
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         wt_id,
                         rel_path,
                         clean_cid,
+                        eff_owner_pid,
                         eff_parent,
                         eff_sha,
                         eff_intent,
@@ -3629,6 +3951,48 @@ class SqliteLocalBackend:
         except Exception:
             pass
 
+    def _is_metrics_enabled(self) -> bool:
+        env_mp = os.environ.get("CONV_MESH_METRICS_PROFILE", "").strip().lower()
+        cfg_mp = (
+            str(getattr(self.config, "metrics_profile", "minimal") or "minimal").strip().lower()
+            if self.config is not None
+            else "minimal"
+        )
+        return (env_mp or cfg_mp) != "off"
+
+    def _metrics_db_key(self) -> str:
+        fid = self._schema_file_id
+        if fid is not None:
+            return f"{self.db_path.as_posix().lower()}|{fid[0]}:{fid[1]}"
+        return self.db_path.as_posix().lower()
+
+    def _record_backend_metrics_in_tx_safe(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        updates: Optional[Mapping[str, float]] = None,
+        max_updates: Optional[Mapping[str, float]] = None,
+        min_updates: Optional[Mapping[str, float]] = None,
+        now_ns: Optional[int] = None,
+    ) -> None:
+        if not updates and not max_updates and not min_updates:
+            return
+        if not self._is_metrics_enabled():
+            return
+        try:
+            from conv_mesh.metrics import record_counters_in_tx
+
+            record_counters_in_tx(
+                conn,
+                updates or {},
+                max_updates=max_updates,
+                min_updates=min_updates,
+                now_ns=now_ns,
+                db_key=self._metrics_db_key(),
+            )
+        except Exception:
+            pass
+
     def _record_backend_metrics_safe(
         self,
         *,
@@ -3639,9 +4003,7 @@ class SqliteLocalBackend:
     ) -> None:
         if not updates and not max_updates and not min_updates and hotspot is None:
             return
-        env_mp = os.environ.get("CONV_MESH_METRICS_PROFILE", "").strip().lower()
-        cfg_mp = str(getattr(self.config, "metrics_profile", "minimal") or "minimal").strip().lower() if self.config is not None else "minimal"
-        if (env_mp or cfg_mp) == "off":
+        if not self._is_metrics_enabled():
             return
         try:
             from conv_mesh.metrics import record_counters_batch, record_hotspot
@@ -3665,9 +4027,10 @@ class SqliteLocalBackend:
         current_owner_cid: str,
         restore_parent_cid: str,
         *,
-        fencing_token: int = 0,
+        fencing_token: Optional[int] = None,
         parent_snapshot: Optional[Mapping[str, Any]] = None,
         now_ns: Optional[int] = None,
+        require_fencing_token: bool = False,
     ) -> Dict[str, Any]:
         rel_path = _normalize_canonical_rel_path(manifest_path, self.project_root)
         clean_cid = str(current_owner_cid or "").strip()
@@ -3677,6 +4040,8 @@ class SqliteLocalBackend:
         tok_ok, req_tok = _parse_fencing_token(fencing_token)
         if not tok_ok:
             return {"ok": False, "action": "invalid_fencing_token", "resource_key": rel_path, "reason": "INVALID_FENCING_TOKEN"}
+        if (fencing_token is not None or require_fencing_token) and req_tok <= 0:
+            return {"ok": False, "action": "fencing_token_required", "resource_key": rel_path, "reason": "FENCING_TOKEN_REQUIRED"}
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
         max_exp_ns = min(_SQLITE_INT64_MAX, cur_ns + int(MAX_TTL_SEC * 1_000_000_000))
         wt_id = self.worktree_id
@@ -3728,6 +4093,12 @@ class SqliteLocalBackend:
             restored_exp_ns = int(raw_exp) if (raw_exp is not None and not isinstance(raw_exp, bool) and int(raw_exp) > 0) else int(row["expires_ns"] or cur_ns)
             if restored_exp_ns <= cur_ns:
                 return {"ok": False, "action": "expired", "resource_key": rel_path, "reason": "RESTORE_SNAPSHOT_EXPIRED"}
+            _ok_sk, _sk_s, _ = _parse_nonneg_finite_sec(getattr(self.config, "max_clock_skew_sec", 0.0), "CLOCK_SKEW")
+            if not _ok_sk:
+                return {"ok": False, "action": "invalid_clock_skew", "resource_key": rel_path, "reason": "INVALID_CLOCK_SKEW"}
+            _sk_ns = _sec_to_ns_exact(_sk_s, ceil=True) if _sk_s > 0.0 else 0
+            if _sk_ns > 0 and (restored_exp_ns - cur_ns) <= 2 * _sk_ns:
+                return {"ok": False, "action": "skew_expired", "resource_key": rel_path, "reason": "RESTORE_SNAPSHOT_BELOW_CLOCK_SKEW_FLOOR"}
             restored_exp_ns = min(restored_exp_ns, max_exp_ns)
             conn.execute(
                 """
@@ -3796,6 +4167,7 @@ class SqliteLocalBackend:
         fencing_token: Optional[int] = None,
         worktree_id: Optional[str] = None,
         now_ns: Optional[int] = None,
+        require_fencing_token: bool = False,
     ) -> Dict[str, Any]:
         rel_path = _normalize_canonical_rel_path(manifest_path, self.project_root)
         clean_cid = str(owner_cid or "").strip()
@@ -3811,6 +4183,15 @@ class SqliteLocalBackend:
                 "reason": "INVALID_FENCING_TOKEN",
                 "canonical_rel_path": rel_path,
                 "worktree_id": wt_id,
+            }
+        if (fencing_token is not None or require_fencing_token) and req_tok <= 0:
+            return {
+                "ok": False,
+                "action": "fencing_token_required",
+                "reason": "FENCING_TOKEN_REQUIRED",
+                "canonical_rel_path": rel_path,
+                "worktree_id": wt_id,
+                "provided_fencing_token": req_tok,
             }
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
 
@@ -3860,7 +4241,7 @@ class SqliteLocalBackend:
                     "holder_cid": str(row["owner_cid"]),
                     "fencing_token": tok_r,
                 }
-            if fencing_token is not None and req_tok > 0 and tok_r != req_tok:
+            if (fencing_token is not None or require_fencing_token) and tok_r != req_tok:
                 return {
                     "ok": False,
                     "action": "fencing_mismatch",
@@ -3909,10 +4290,12 @@ class SqliteLocalBackend:
         owner_cid: str,
         *,
         parent_run_id: str = "",
+        root_conversation_id: str = "",
         intent_summary: str = "",
         ttl_sec: float = DEFAULT_ADVISORY_FILE_TTL_SEC,
         release_prior: bool = True,
         now_ns: Optional[int] = None,
+        pid: Optional[int] = None,
     ) -> SlotDecision:
         rel_path = _normalize_canonical_rel_path(file_path, self.project_root)
         clean_cid = str(owner_cid or "").strip()
@@ -3949,7 +4332,11 @@ class SqliteLocalBackend:
                 is_hard_exclusive=False,
                 reason="EPHEMERAL_NON_REPO_PATH_SKIPPED",
             )
-        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(ttl_sec)
+        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(
+            ttl_sec,
+            max_clock_skew_sec=getattr(self.config, 'max_clock_skew_sec', 0.0),
+            min_ttl_sec=getattr(self.config, 'min_ttl_sec', 0.0),
+        )
         if not ttl_ok:
             return SlotDecision(
                 allowed=False,
@@ -3963,14 +4350,20 @@ class SqliteLocalBackend:
             )
 
         manifests = self.config.effective_manifests if self.config is not None else DEFAULT_MANIFESTS
+        clean_root = str(root_conversation_id or "").strip()
+        eff_parent_adv = parent_run_id or (
+            clean_root if (clean_root and not exact_cid_equal(clean_root, clean_cid)) else ""
+        )
         if _is_hard_exclusive_manifest(rel_path, manifests):
             return self.claim_manifest(
                 file_path,
                 clean_cid,
-                parent_run_id=parent_run_id,
+                parent_run_id=eff_parent_adv,
+                root_conversation_id=clean_root,
                 intent_summary=intent_summary,
                 ttl_sec=max(float(ttl_sec), self.config.manifest_ttl_sec if self.config is not None else DEFAULT_MANIFEST_TTL_SEC),
                 now_ns=now_ns,
+                pid=pid,
             )
 
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
@@ -3978,10 +4371,25 @@ class SqliteLocalBackend:
         disk_target = _resolve_disk_target(file_path, rel_path, self.project_root, enforce_root=True)
         disk_sha = _compute_file_sha256(disk_target) if disk_target is not None else ""
         wt_id = self.worktree_id
+        adv_owner_pid = int(pid) if (pid is not None and not isinstance(pid, bool) and int(pid) > 0) else 0
 
         def _do_advisory_touch(conn: sqlite3.Connection) -> SlotDecision:
             self._ensure_tables_in_tx(conn)
-            conn.execute("DELETE FROM file_leases WHERE expires_ns <= ?", (cur_ns,))
+            conn.execute("DELETE FROM file_leases WHERE expires_ns <= ? AND owner_pid = 0", (cur_ns,))
+            pid_rows = conn.execute(
+                "SELECT worktree_id, canonical_rel_path, owner_pid, expires_ns FROM file_leases WHERE owner_pid > 0"
+            ).fetchall()
+            stale_adv = [
+                (str(r["worktree_id"]), str(r["canonical_rel_path"]))
+                for r in pid_rows
+                if int(r["expires_ns"] or 0) <= cur_ns
+                or not self._is_pid_alive(int(r["owner_pid"] or 0))
+            ]
+            if stale_adv:
+                conn.executemany(
+                    "DELETE FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",
+                    stale_adv,
+                )
             row = conn.execute(
                 "SELECT * FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",
                 (wt_id, rel_path),
@@ -4014,29 +4422,31 @@ class SqliteLocalBackend:
 
             new_ver = (int(row["version"]) + 1) if row is not None else 1
             new_tok = self._next_fencing_token_in_tx(conn)
+            eff_exp_ns = max(int(row["expires_ns"] or 0), exp_ns) if row is not None else exp_ns
             if row is not None:
                 conn.execute(
                     """
                     UPDATE file_leases
-                       SET parent_run_id = ?, file_sha256 = ?, intent_summary = ?,
-                           acquired_ns = ?, expires_ns = ?, version = ?, fencing_token = ?, last_edit_ns = ?
+                       SET owner_pid = ?, parent_run_id = ?, file_sha256 = ?, intent_summary = ?,
+                           acquired_ns = ?, expires_ns = MAX(expires_ns, ?), version = ?, fencing_token = ?, last_edit_ns = ?
                      WHERE worktree_id = ? AND canonical_rel_path = ?
                     """,
-                    (parent_run_id, disk_sha, intent_summary, cur_ns, exp_ns, new_ver, new_tok, cur_ns, wt_id, rel_path),
+                    (adv_owner_pid, eff_parent_adv, disk_sha, intent_summary, cur_ns, exp_ns, new_ver, new_tok, cur_ns, wt_id, rel_path),
                 )
             else:
                 conn.execute(
                     """
                     INSERT INTO file_leases (
-                        worktree_id, canonical_rel_path, owner_cid, parent_run_id, file_sha256,
+                        worktree_id, canonical_rel_path, owner_cid, owner_pid, parent_run_id, file_sha256,
                         intent_summary, acquired_ns, expires_ns, version, fencing_token, last_edit_ns
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         wt_id,
                         rel_path,
                         clean_cid,
-                        parent_run_id,
+                        adv_owner_pid,
+                        eff_parent_adv,
                         disk_sha,
                         intent_summary,
                         cur_ns,
@@ -4051,13 +4461,18 @@ class SqliteLocalBackend:
                     "SELECT canonical_rel_path FROM file_leases WHERE worktree_id = ? AND owner_cid = ? AND canonical_rel_path != ?",
                     (wt_id, clean_cid, rel_path),
                 ).fetchall()
-                for pr in prior_rows:
-                    prp = str(pr["canonical_rel_path"] or "")
-                    if prp and not _is_hard_exclusive_manifest(prp, manifests):
-                        conn.execute(
-                            "DELETE FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ? AND owner_cid = ?",
-                            (wt_id, prp, clean_cid),
-                        )
+                to_del = [
+                    str(pr["canonical_rel_path"] or "")
+                    for pr in prior_rows
+                    if str(pr["canonical_rel_path"] or "")
+                    and not _is_hard_exclusive_manifest(str(pr["canonical_rel_path"] or ""), manifests)
+                ]
+                if to_del:
+                    ph = ",".join("?" for _ in to_del)
+                    conn.execute(
+                        f"DELETE FROM file_leases WHERE worktree_id = ? AND owner_cid = ? AND canonical_rel_path IN ({ph})",
+                        (wt_id, clean_cid, *to_del),
+                    )
             return SlotDecision(
                 allowed=True,
                 decision="allow",
@@ -4071,7 +4486,7 @@ class SqliteLocalBackend:
                 fencing_token=new_tok,
                 version=new_ver,
                 acquired_ns=cur_ns,
-                expires_ns=exp_ns,
+                expires_ns=eff_exp_ns,
                 is_hard_exclusive=False,
                 reason="LEASE_RENEWED" if row is not None else "LEASE_ACQUIRED",
             )
@@ -4131,12 +4546,17 @@ class SqliteLocalBackend:
                     "worktree_id": wt_id,
                     "owner_cid": clean_cid,
                 }
-            ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(ttl_sec)
+            ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(
+            ttl_sec,
+            max_clock_skew_sec=getattr(self.config, 'max_clock_skew_sec', 0.0),
+            min_ttl_sec=getattr(self.config, 'min_ttl_sec', 0.0),
+        )
             if not ttl_ok:
                 return {"ok": False, "action": "invalid_ttl", "reason": ttl_err}
             exp_ns = min(_SQLITE_INT64_MAX, cur_ns + eff_ttl_ns)
+            eff_exp_ns = max(int(row["expires_ns"] or 0), exp_ns)
             conn.execute(
-                "UPDATE file_leases SET expires_ns = ?, last_edit_ns = ? WHERE worktree_id = ? AND canonical_rel_path = ?",
+                "UPDATE file_leases SET expires_ns = MAX(expires_ns, ?), last_edit_ns = ? WHERE worktree_id = ? AND canonical_rel_path = ?",
                 (exp_ns, cur_ns, wt_id, rel_path),
             )
             return {
@@ -4145,7 +4565,7 @@ class SqliteLocalBackend:
                 "canonical_rel_path": rel_path,
                 "worktree_id": wt_id,
                 "owner_cid": clean_cid,
-                "expires_ns": exp_ns,
+                "expires_ns": eff_exp_ns,
             }
 
         return self._run_with_retry(_do_rel_advisory)
@@ -4222,6 +4642,13 @@ class SqliteLocalBackend:
         force: bool = False,
         now_ns: Optional[int] = None,
     ) -> Dict[str, Any]:
+        ttl_ok, _eff_ttl_ns, ttl_err = _validate_ttl_ns(
+            ttl_sec,
+            max_clock_skew_sec=getattr(self.config, "max_clock_skew_sec", 0.0),
+            min_ttl_sec=getattr(self.config, "min_ttl_sec", 0.0),
+        )
+        if not ttl_ok:
+            return {"ok": False, "enabled": True, "reason": ttl_err}
         return _mailbox_ask_peer(
             from_cid=from_cid,
             to_cid=to_cid,
@@ -4282,7 +4709,11 @@ class SqliteLocalBackend:
         clean_node = str(node_id or "").strip().lower()
         if not clean_node:
             return {"ok": False, "reason": "INVALID_NODE_ID"}
-        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(ttl_sec)
+        ttl_ok, eff_ttl_ns, ttl_err = _validate_ttl_ns(
+            ttl_sec,
+            max_clock_skew_sec=getattr(self.config, 'max_clock_skew_sec', 0.0),
+            min_ttl_sec=getattr(self.config, 'min_ttl_sec', 0.0),
+        )
         if not ttl_ok:
             return {"ok": False, "reason": ttl_err}
         cur_ns = int(now_ns if now_ns is not None else time.time_ns())
@@ -4505,6 +4936,9 @@ class SlotLeaseGuard:
         health_provider: Optional[HealthProvider] = None,
         inherited_slots_env_key: Optional[str] = None,
         raise_on_deny: bool = True,
+        rpc_latency_sec: float = 0.0,
+        strict_skew_heartbeat: bool = False,
+        max_clock_skew_sec: Optional[float] = None,
     ) -> None:
         self.backend = backend
         def_node = str(getattr(backend, "default_node_id", DEFAULT_NODE_ID) or DEFAULT_NODE_ID)
@@ -4515,8 +4949,10 @@ class SlotLeaseGuard:
         self.pid = os.getpid() if pid is None else max(0, int(pid))
         self.parent_run_id = str(parent_run_id or "")
         self.intent_summary = str(intent_summary or "")
-        self.ttl_sec = float(ttl_sec)
-        self.heartbeat_sec = max(0.05, float(heartbeat_sec))
+        ok_ttl_init, _, _ = _validate_ttl_ns(ttl_sec)
+        self.ttl_sec: Any = float(ttl_sec) if ok_ttl_init else ttl_sec
+        ok_hb_init, hb_s_init, _ = _parse_nonneg_finite_sec(heartbeat_sec, "HEARTBEAT")
+        self.heartbeat_sec: Any = max(0.05, hb_s_init) if ok_hb_init else heartbeat_sec
         self.timeout_sec = float(timeout_sec)
         self.poll_interval_sec = float(poll_interval_sec)
         self.wait = bool(wait)
@@ -4530,14 +4966,23 @@ class SlotLeaseGuard:
             or DEFAULT_INHERITED_SLOTS_ENV_KEY
         )
         self.raise_on_deny = bool(raise_on_deny)
+        self.rpc_latency_sec = rpc_latency_sec
+        self.strict_skew_heartbeat = bool(strict_skew_heartbeat)
+        self._max_clock_skew_override: Any = max_clock_skew_sec
 
         self.decision: Any = None
         self.acquired: bool = False
         self.inherited: bool = False
         self.fencing_token: int = 0
+        self.expires_ns: int = 0
+        self.heartbeat_headroom_ok: bool = True
+        self.heartbeat_headroom_margin_ns: int = 0
         self.release_health_check: Optional[HealthCheckResult] = None
         self.release_result: Optional[Dict[str, Any]] = None
 
+        self._state_lock = threading.Lock()
+        self._lease_lost: bool = False
+        self._released: bool = False
         self._stop_event = threading.Event()
         self._hb_thread: Optional[threading.Thread] = None
         self._env_modified: bool = False
@@ -4566,21 +5011,121 @@ class SlotLeaseGuard:
                 self.health_provider.ensure_worker_affinity()
             except Exception:
                 pass
-        while not self._stop_event.wait(self.heartbeat_sec):
+        ok_hb_w, hb_wait_s, _ = _parse_nonneg_finite_sec(self.heartbeat_sec, "HEARTBEAT")
+        wait_interval = max(0.05, hb_wait_s) if ok_hb_w else 0.05
+        while not self._stop_event.wait(wait_interval):
             try:
-                res = self.backend.heartbeat_slot(
-                    self.slot_key,
-                    self.owner_cid,
-                    fencing_token=self.fencing_token,
-                    pid=self.pid,
-                    ttl_sec=self.ttl_sec,
-                )
-                if not res.get("ok"):
+                try:
+                    res = self.backend.heartbeat_slot(
+                        self.slot_key,
+                        self.owner_cid,
+                        fencing_token=self.fencing_token,
+                        pid=self.pid,
+                        ttl_sec=self.ttl_sec,
+                        require_fencing_token=(int(self.fencing_token or 0) > 0),
+                    )
+                except TypeError:
+                    res = self.backend.heartbeat_slot(
+                        self.slot_key,
+                        self.owner_cid,
+                        fencing_token=self.fencing_token,
+                        pid=self.pid,
+                        ttl_sec=self.ttl_sec,
+                    )
+                if not isinstance(res, dict) or not res.get("ok"):
+                    with self._state_lock:
+                        self._lease_lost = True
+                        self.expires_ns = 0
                     break
+                new_exp = res.get("expires_ns")
+                if new_exp is not None and not isinstance(new_exp, bool) and int(new_exp) > 0:
+                    with self._state_lock:
+                        if not self._lease_lost and not self._released:
+                            self.expires_ns = max(self.expires_ns, int(new_exp))
             except Exception:
                 pass
 
+    def _effective_skew_sec(self) -> Any:
+        cfg = getattr(self.backend, "config", None)
+        bk_raw = getattr(cfg, "max_clock_skew_sec", 0.0) if cfg is not None else 0.0
+        ok_bk, bk_s, _ = _parse_nonneg_finite_sec(bk_raw, "CLOCK_SKEW")
+        if not ok_bk:
+            return bk_raw
+        if self._max_clock_skew_override is None:
+            return bk_s
+        ok_ov, ov_s, _ = _parse_nonneg_finite_sec(self._max_clock_skew_override, "CLOCK_SKEW")
+        if not ok_ov:
+            return self._max_clock_skew_override
+        return max(bk_s, ov_s)
+
+    @property
+    def safe_stop_ns(self) -> int:
+        with self._state_lock:
+            if not self.acquired or self._lease_lost or self._released or self.expires_ns <= 0:
+                return 0
+            exp_snap = self.expires_ns
+        return compute_safe_stop_ns(exp_snap, self._effective_skew_sec())
+
+    def remaining_safe_ns(self, now_ns: Optional[int] = None) -> int:
+        if now_ns is not None:
+            if isinstance(now_ns, bool) or not isinstance(now_ns, int) or now_ns <= 0:
+                return 0
+            cur_ns = now_ns
+        else:
+            cur_ns = time.time_ns()
+        with self._state_lock:
+            acq = self.acquired
+            inh = self.inherited
+            lost = self._lease_lost
+            rel = self._released
+            exp_snap = self.expires_ns
+            tok_snap = self.fencing_token
+        if not acq or lost or rel:
+            return 0
+        if inh:
+            try:
+                st_resp = self.backend.get_slot_status(self.slot_key)
+                if not isinstance(st_resp, dict) or not st_resp.get("ok"):
+                    return 0
+                slot_row = st_resp.get("slot") or {}
+                if (
+                    str(slot_row.get("health_state") or "") != "HELD"
+                    or tok_snap <= 0
+                    or int(slot_row.get("fencing_token") or 0) != tok_snap
+                ):
+                    return 0
+                exp_snap = int(slot_row.get("expires_ns") or 0)
+            except Exception:
+                return 0
+        if exp_snap <= 0:
+            return 0
+        stop_ns = compute_safe_stop_ns(exp_snap, self._effective_skew_sec())
+        if stop_ns <= 0:
+            return 0
+        return max(0, stop_ns - cur_ns)
+
+    def is_within_safe_window(self, now_ns: Optional[int] = None) -> bool:
+        return self.remaining_safe_ns(now_ns=now_ns) > 0
+
+    def heartbeat_skew_headroom(self) -> Tuple[bool, int]:
+        return check_heartbeat_skew_headroom(
+            ttl_sec=self.ttl_sec,
+            heartbeat_period_sec=self.heartbeat_sec,
+            rpc_latency_sec=self.rpc_latency_sec,
+            max_clock_skew_sec=self._effective_skew_sec(),
+        )
+
     def __enter__(self) -> "SlotLeaseGuard":
+        skew_enter = self._effective_skew_sec()
+        hb_ok, hb_margin = self.heartbeat_skew_headroom()
+        self.heartbeat_headroom_ok = hb_ok
+        self.heartbeat_headroom_margin_ns = hb_margin
+        if self.strict_skew_heartbeat and not hb_ok:
+            raise ValueError(
+                f"SlotLeaseGuard heartbeat/skew headroom violated: margin_ns={hb_margin} "
+                f"(ttl_sec={self.ttl_sec}, heartbeat_sec={self.heartbeat_sec}, "
+                f"rpc_latency_sec={self.rpc_latency_sec}, max_clock_skew_sec={skew_enter})"
+            )
         eff_parent_run = self.parent_run_id
         if not eff_parent_run:
             tl_stack = getattr(_GUARD_THREAD_LOCAL, "stack", None)
@@ -4622,11 +5167,16 @@ class SlotLeaseGuard:
                 raise RuntimeError(f"Mesh slot '{self.slot_key}' denied: {dec.reason}")
             return self
 
-        self.acquired = True
-        self.fencing_token = int(dec.fencing_token or 0)
-        self.slot_key = dec.resource_key or self.slot_key
+        with self._state_lock:
+            self.acquired = True
+            self._lease_lost = False
+            self._released = False
+            self.fencing_token = int(dec.fencing_token or 0)
+            self.expires_ns = int(getattr(dec, "expires_ns", 0) or 0)
+            self.slot_key = dec.resource_key or self.slot_key
         if dec.reason == "INHERITED_PARENT_SLOT":
-            self.inherited = True
+            with self._state_lock:
+                self.inherited = True
             return self
 
         if self.fencing_token > 0:
@@ -4659,7 +5209,13 @@ class SlotLeaseGuard:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
-        if not self.acquired or self.inherited:
+        with self._state_lock:
+            was_acquired = self.acquired
+            was_inherited = self.inherited
+            self._released = True
+            self.acquired = False
+            self.expires_ns = 0
+        if not was_acquired or was_inherited:
             return False
         try:
             self._stop_event.set()
@@ -4700,10 +5256,11 @@ class SlotLeaseGuard:
                     _n, short_slot = split_slot_key(self.slot_key, default_node_id=def_node)
                 except ValueError:
                     short_slot = ""
-                gated = (
-                    set(getattr(self.backend, "health_gated_slots", frozenset()) or ())
-                    | set(getattr(self.backend, "release_health_gated_slots", frozenset()) or ())
-                )
+                rel_gated_attr = getattr(self.backend, "release_health_gated_slots", None)
+                if rel_gated_attr is not None:
+                    gated = set(rel_gated_attr)
+                else:
+                    gated = set(getattr(self.backend, "health_gated_slots", frozenset()) or ())
                 if short_slot in gated and self.health_provider is not None:
                     hp_ref = self.health_provider
                     s_key = self.slot_key
@@ -4743,6 +5300,7 @@ class SlotLeaseGuard:
                     health_check=hc,
                     health_probe=lazy_probe,
                     force_taint_reason=force_taint,
+                    require_fencing_token=(int(self.fencing_token or 0) > 0),
                 )
             except TypeError:
                 if hc is None and lazy_probe is not None:

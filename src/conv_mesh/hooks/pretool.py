@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -12,6 +11,25 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
     from conv_mesh.config import ConvMeshConfig
+
+
+class _LazyLock:
+    __slots__ = ("_lock",)
+
+    def __init__(self) -> None:
+        self._lock: Any = None
+
+    def __enter__(self) -> "_LazyLock":
+        if self._lock is None and "threading" in sys.modules:
+            self._lock = sys.modules["threading"].Lock()
+        if self._lock is not None:
+            self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._lock is not None:
+            self._lock.release()
+
 
 from conv_mesh.hooks.wire_adapter import (
     extract_intent_summary,
@@ -58,6 +76,8 @@ class _DefaultHookConfig:
         "worktree_root",
         "transport_backend",
         "nats_url",
+        "max_clock_skew_sec",
+        "min_ttl_sec",
     )
 
     def __init__(self) -> None:
@@ -82,6 +102,24 @@ class _DefaultHookConfig:
         env_t = os.environ.get("CONV_MESH_TRANSPORT", "").strip().lower()
         self.transport_backend = env_t if env_t in ("sqlite", "nats") else "sqlite"
         self.nats_url = os.environ.get("CONV_MESH_NATS_URL", "").strip()
+        self.max_clock_skew_sec = 0.0
+        env_skew = os.environ.get("CONV_MESH_MAX_CLOCK_SKEW_SEC", "").strip()
+        if env_skew:
+            try:
+                sk_v = float(env_skew)
+                if sk_v == sk_v and abs(sk_v) != float("inf") and sk_v >= 0.0:
+                    self.max_clock_skew_sec = sk_v
+            except (TypeError, ValueError):
+                pass
+        self.min_ttl_sec = 0.0
+        env_min_ttl = os.environ.get("CONV_MESH_MIN_TTL_SEC", "").strip()
+        if env_min_ttl:
+            try:
+                mn_v = float(env_min_ttl)
+                if mn_v == mn_v and abs(mn_v) != float("inf") and mn_v >= 0.0:
+                    self.min_ttl_sec = mn_v
+            except (TypeError, ValueError):
+                pass
 
 
 def _load_config_fast(eff_root: Path, *, force_full: bool = False) -> Any:
@@ -109,7 +147,7 @@ _EPHEMERAL_MARKERS = (
     "/.gemini/antigravity-ide/scratch/",
 )
 
-_CACHE_LOCK = threading.Lock()
+_CACHE_LOCK = _LazyLock()
 _BACKEND_CACHE: Dict[Tuple[str, str, str, str], Any] = {}
 _PROVIDER_CACHE: Dict[Tuple[str, str], Any] = {}
 _WS_CACHE: Dict[Tuple[str, str, Tuple[str, ...], str], Path] = {}
@@ -117,8 +155,32 @@ _GIT_CACHE: Dict[str, Any] = {}
 _WT_ID_CACHE: Dict[str, str] = {}
 _DB_CACHE: Dict[Tuple[str, str, str], Path] = {}
 _REL_CACHE: Dict[Tuple[str, str], str] = {}
+_RESOLVED_PATH_CACHE: Dict[str, Path] = {}
 _SCHEMA_READY_DBS: Set[str] = set()
 _MEMO_MAX = 1024
+
+
+def _fast_resolve_path(raw: Path | str) -> Path:
+    if isinstance(raw, Path):
+        s = str(raw)
+        if raw.is_absolute() and ".." not in s and "~" not in s:
+            return raw
+    else:
+        s = str(raw)
+    with _CACHE_LOCK:
+        hit = _RESOLVED_PATH_CACHE.get(s)
+    if hit is not None:
+        return hit
+    p = Path(s)
+    if p.is_absolute() and ".." not in s and "~" not in s:
+        res = p
+    else:
+        res = p.expanduser().resolve()
+    with _CACHE_LOCK:
+        if len(_RESOLVED_PATH_CACHE) >= _MEMO_MAX:
+            _RESOLVED_PATH_CACHE.clear()
+        _RESOLVED_PATH_CACHE[s] = res
+    return res
 
 
 def is_lease_mesh_enabled() -> bool:
@@ -318,7 +380,7 @@ def _canonical_cid_token_fast(cid: str) -> str:
 def _canonical_mailbox_recipient_key(to_cid: str, caller_cid: str) -> str:
     raw_to = str(to_cid or "").strip()
     raw_caller = str(caller_cid or "").strip()
-    if raw_to not in ("", "*"):
+    if raw_to not in ("", "*") and _cids_match_fast(raw_to, raw_caller):
         return _canonical_cid_token_fast(raw_to)
     return _canonical_cid_token_fast(raw_caller)
 
@@ -372,20 +434,30 @@ def _unlink_mailbox_sidecar_quiet(
         pass
 
 
-def _format_mailbox_wakeup_advisory(unread: Sequence[Dict[str, Any]]) -> str:
+def _format_mailbox_wakeup_advisory(unread: Sequence[Dict[str, Any]], *, root_cid: str = "") -> str:
     if not unread:
         return ""
     total = len(unread)
     items: List[str] = []
+    any_via_root = False
     for row in unread[:3]:
         mid = str(row.get("msg_id") or "")
         fcid = str(row.get("from_cid") or "")[:8]
         subj = str(row.get("subject") or "").strip()
+        if row.get("via_root"):
+            any_via_root = True
         preview = f" ({subj[:48]})" if subj else ""
         items.append(f"{mid} from {fcid}{preview}")
     extra = f" (+{total - 3} more)" if total > 3 else ""
     summary = ", ".join(items)
-    text = f"[MESH_MAILBOX_OPEN] {total} unread ask(s): {summary}{extra}; call mesh_poll_inbox"
+    clean_root = str(root_cid or "").strip()
+    if any_via_root and clean_root:
+        text = (
+            f"[MESH_MAILBOX_OPEN root={clean_root[:8]}] {total} unread ask(s): "
+            f"{summary}{extra}; call mesh_poll_inbox(cid={clean_root})"
+        )
+    else:
+        text = f"[MESH_MAILBOX_OPEN] {total} unread ask(s): {summary}{extra}; call mesh_poll_inbox"
     return text.encode("ascii", errors="ignore").decode("ascii")[:512]
 
 
@@ -397,11 +469,14 @@ def _extract_unread_mailbox_from_conn(
     db_path: Optional[Path] = None,
     allow_sidecar_unlink: bool = False,
     sidecar_mtime_ns: Optional[int] = None,
+    root_cid: str = "",
 ) -> Tuple[List[Dict[str, Any]], bool]:
     _ = (db_path, allow_sidecar_unlink, sidecar_mtime_ns)
     clean_cid = str(cid or "").strip()
     if not clean_cid:
         return [], False
+    clean_root = str(root_cid or "").strip()
+    has_distinct_root = bool(clean_root and not _cids_match_fast(clean_root, clean_cid))
     try:
         rows = conn.execute(
             """
@@ -427,12 +502,29 @@ def _extract_unread_mailbox_from_conn(
         subj = str(r[3] or "").strip()
         if not mid:
             continue
-        is_target = to_c in ("", "*") or _cids_match_fast(to_c, clean_cid)
-        if not is_target:
+        direct_target = to_c in ("", "*") or _cids_match_fast(to_c, clean_cid)
+        root_target = (
+            has_distinct_root
+            and to_c not in ("", "*")
+            and _cids_match_fast(to_c, clean_root)
+            and not _cids_match_fast(from_c, clean_cid)
+        )
+        if not direct_target and not root_target:
             continue
-        if to_c in ("", "*") and _cids_match_fast(from_c, clean_cid):
+        if to_c in ("", "*") and (
+            _cids_match_fast(from_c, clean_cid)
+            or (has_distinct_root and _cids_match_fast(from_c, clean_root))
+        ):
             continue
-        candidates.append({"msg_id": mid, "from_cid": from_c, "to_cid": to_c, "subject": subj})
+        candidates.append(
+            {
+                "msg_id": mid,
+                "from_cid": from_c,
+                "to_cid": to_c,
+                "subject": subj,
+                "via_root": bool(root_target and not direct_target),
+            }
+        )
 
     if not candidates:
         return [], False
@@ -504,7 +596,13 @@ def _mark_mailbox_delivered_in_tx(conn: Any, unread_rows: Sequence[Any], cid: st
     return claimed_ids
 
 
-def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, require_sidecar: bool = True) -> str:
+def _check_unread_mailbox_hint_fast(
+    db_path: Optional[Path],
+    cid: str,
+    *,
+    require_sidecar: bool = True,
+    root_cid: str = "",
+) -> str:
     clean_cid = str(cid or "").strip()
     if db_path is None or not clean_cid:
         return ""
@@ -530,6 +628,7 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
             clean_cid,
             cur_ns,
             db_path=db_path,
+            root_cid=root_cid,
         )
     except Exception:
         return ""
@@ -591,6 +690,7 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
             clean_cid,
             tx_ns,
             db_path=db_path,
+            root_cid=root_cid,
         )
         batch_rows = rw_unread[:3]
         if batch_rows:
@@ -638,7 +738,7 @@ def _check_unread_mailbox_hint_fast(db_path: Optional[Path], cid: str, *, requir
             )
         except Exception:
             pass
-    return _format_mailbox_wakeup_advisory(claimed_rows)
+    return _format_mailbox_wakeup_advisory(claimed_rows, root_cid=root_cid)
 
 
 def _finalize_allow_result(
@@ -647,6 +747,7 @@ def _finalize_allow_result(
     *,
     db_path: Optional[Path] = None,
     cid: str = "",
+    root_cid: str = "",
     active_wakeup: bool = False,
     already_checked_mailbox: bool = False,
     require_sidecar: bool = True,
@@ -657,7 +758,7 @@ def _finalize_allow_result(
     if extra_parts:
         parts.extend(str(p) for p in extra_parts if str(p or "").strip())
     if active_wakeup and not already_checked_mailbox and db_path is not None and cid:
-        hint = _check_unread_mailbox_hint_fast(db_path, cid, require_sidecar=require_sidecar)
+        hint = _check_unread_mailbox_hint_fast(db_path, cid, require_sidecar=require_sidecar, root_cid=root_cid)
         if hint:
             parts.append(hint)
     merged = _merge_context(parts)
@@ -760,6 +861,16 @@ def _is_ephemeral_fast(file_path: str, project_root: Path) -> bool:
     raw = str(file_path or "").strip()
     if not raw:
         return False
+    if ".." not in raw and "~" not in raw:
+        root_s = str(project_root)
+        if root_s and ".." not in root_s and "~" not in root_s:
+            rn = raw.replace("\\", "/")
+            r0 = root_s.replace("\\", "/").rstrip("/")
+            if sys.platform == "win32":
+                if rn.lower().startswith(r0.lower() + "/") or rn.lower() == r0.lower():
+                    return False
+            elif rn.startswith(r0 + "/") or rn == r0:
+                return False
     raw_norm = raw.replace("\\", "/").lower()
     if any(m in raw_norm for m in _EPHEMERAL_MARKERS):
         p_raw = Path(raw)
@@ -799,6 +910,27 @@ def _fast_worktree_id(eff_root: Path) -> str:
     return wt_id
 
 
+def _apply_fast_wal_no_ckpt(sqlite3_mod: Any, conn: Any) -> None:
+    no_ckpt = getattr(sqlite3_mod, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
+    if no_ckpt is not None and hasattr(conn, "setconfig"):
+        try:
+            conn.setconfig(no_ckpt, True)
+        except Exception:
+            pass
+
+
+def _sqlite_supports_returning(sqlite3_mod: Any) -> bool:
+    vinfo = getattr(sqlite3_mod, "sqlite_version_info", None)
+    if isinstance(vinfo, tuple) and len(vinfo) >= 2:
+        return vinfo >= (3, 35, 0)
+    raw = str(getattr(sqlite3_mod, "sqlite_version", "") or "")
+    parts = raw.split(".")
+    try:
+        return len(parts) >= 2 and (int(parts[0]), int(parts[1])) >= (3, 35)
+    except Exception:
+        return False
+
+
 def _fast_sqlite_advisory_touch(
     db_path: Path,
     worktree_id: str,
@@ -811,20 +943,64 @@ def _fast_sqlite_advisory_touch(
     manifests: Any,
     *,
     active_wakeup: bool = False,
+    root_cid: str = "",
+    force_intent_update: bool = False,
+    max_clock_skew_sec: Any = None,
+    min_ttl_sec: Any = None,
 ) -> Optional[Dict[str, Any]]:
+    if max_clock_skew_sec is None:
+        env_sk = os.environ.get("CONV_MESH_MAX_CLOCK_SKEW_SEC", "").strip()
+        eff_skew: Any = 0.0
+        if env_sk:
+            try:
+                v_sk = float(env_sk)
+                if v_sk == v_sk and abs(v_sk) != float("inf") and v_sk >= 0.0:
+                    eff_skew = v_sk
+            except (TypeError, ValueError):
+                pass
+    else:
+        eff_skew = max_clock_skew_sec
+    if min_ttl_sec is None:
+        env_mn = os.environ.get("CONV_MESH_MIN_TTL_SEC", "").strip()
+        eff_min_ttl: Any = 0.0
+        if env_mn:
+            try:
+                v_mn = float(env_mn)
+                if v_mn == v_mn and abs(v_mn) != float("inf") and v_mn >= 0.0:
+                    eff_min_ttl = v_mn
+            except (TypeError, ValueError):
+                pass
+    else:
+        eff_min_ttl = min_ttl_sec
+
+    from conv_mesh.sqlite_backend import _validate_ttl_ns
+
+    ttl_ok, ttl_ns, ttl_err = _validate_ttl_ns(
+        ttl_sec,
+        max_clock_skew_sec=eff_skew,
+        min_ttl_sec=eff_min_ttl,
+    )
+    if not ttl_ok:
+        return {
+            "decision": "deny",
+            "reason": ttl_err,
+            "shared_collision": False,
+        }
+
     db_key = str(db_path)
     if db_key not in _SCHEMA_READY_DBS:
         try:
-            if not (db_path.is_file() and db_path.stat().st_size > 0):
+            if os.stat(db_key).st_size <= 0:
                 return None
         except OSError:
             return None
         _SCHEMA_READY_DBS.add(db_key)
 
-    import sqlite3
+    sqlite3 = sys.modules.get("sqlite3")
+    if sqlite3 is None:
+        import _sqlite3 as sqlite3  # type: ignore[no-redef]
 
     cur_ns = time.time_ns()
-    ttl_ns = max(1, int(float(ttl_sec) * 1e9))
     exp_ns = min(_SQLITE_INT64_MAX, cur_ns + ttl_ns)
     sidecar_mtime_ns: Optional[int] = None
     if active_wakeup:
@@ -833,60 +1009,141 @@ def _fast_sqlite_advisory_touch(
         except OSError:
             sidecar_mtime_ns = None
     sidecar_exists = sidecar_mtime_ns is not None
-    if not sidecar_exists:
-        min_rem_ns = max(1, int(ttl_ns * 0.75))
-        ro_conn: Optional[sqlite3.Connection] = None
-        try:
-            from urllib.parse import quote as _url_quote
-
-            ro_uri = f"file:{_url_quote(db_path.as_posix(), safe='/:')}?mode=ro"
-            ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=0.2, isolation_level=None)
-            ro_conn.execute("PRAGMA busy_timeout=150;")
-            rows_ro = ro_conn.execute(
-                "SELECT canonical_rel_path, owner_cid, intent_summary, expires_ns FROM file_leases "
-                "WHERE worktree_id = ? AND expires_ns > ? AND (canonical_rel_path = ? OR owner_cid = ?)",
-                (worktree_id, cur_ns, rel_path, owner_cid),
-            ).fetchall()
-            target_row = None
-            has_other_advisory = False
-            for r_path, r_owner, r_intent, r_exp in rows_ro:
-                p_str = str(r_path or "")
-                o_str = str(r_owner or "")
-                if p_str == rel_path:
-                    target_row = (o_str, str(r_intent or ""), int(r_exp or 0))
-                elif release_prior and o_str == owner_cid and not _is_hard_exclusive_manifest(p_str, manifests):
-                    has_other_advisory = True
-            if target_row is not None:
-                t_owner, t_intent_raw, t_exp = target_row
-                t_intent = t_intent_raw or "unspecified"
-                if t_owner != owner_cid:
-                    notice = (
-                        f"[CONV_MESH_COLLISION] Shared file '{rel_path}' is actively edited by "
-                        f"'{t_owner}' (intent={t_intent})."
-                    )
-                    return {
-                        "decision": "allow",
-                        "additionalContext": notice,
-                        "shared_collision": True,
-                        "peer_cid": t_owner,
-                        "peer_intent": t_intent,
-                    }
-                if (t_exp - cur_ns) >= min_rem_ns and not has_other_advisory and t_intent_raw == str(intent_summary or ""):
-                    return {"decision": "allow", "shared_collision": False}
-        except sqlite3.Error:
-            pass
-        finally:
-            if ro_conn is not None:
-                try:
-                    ro_conn.close()
-                except sqlite3.Error:
-                    pass
-
-    conn: Optional[sqlite3.Connection] = None
+    ro_checked = False
+    ro_solo_peer = False
+    ro_has_other_advisory = True
+    ro_other_advisories: List[str] = []
+    conn: Any = None
     try:
         conn = sqlite3.connect(db_key, timeout=5.0, isolation_level=None)
+        _apply_fast_wal_no_ckpt(sqlite3, conn)
+        if not sidecar_exists:
+            min_rem_ns = max(1, (ttl_ns * 3) // 4)
+            try:
+                conn.execute("PRAGMA busy_timeout=150;")
+                rows_ro = conn.execute(
+                    "SELECT canonical_rel_path, owner_cid, intent_summary, expires_ns FROM file_leases "
+                    "WHERE worktree_id = ? AND expires_ns > ? LIMIT 64",
+                    (worktree_id, cur_ns),
+                ).fetchall()
+                target_row = None
+                has_other_peer = False
+                has_other_advisory = False
+                other_adv_list: List[str] = []
+                for r_path, r_owner, r_intent, r_exp in rows_ro:
+                    p_str = str(r_path or "")
+                    o_str = str(r_owner or "")
+                    if o_str and o_str != owner_cid:
+                        has_other_peer = True
+                    if p_str == rel_path:
+                        target_row = (o_str, str(r_intent or ""), int(r_exp or 0))
+                    elif release_prior and o_str == owner_cid and not _is_hard_exclusive_manifest(p_str, manifests):
+                        has_other_advisory = True
+                        other_adv_list.append(p_str)
+                ro_checked = True
+                ro_solo_peer = (len(rows_ro) < 64) and (not has_other_peer)
+                ro_has_other_advisory = has_other_advisory
+                ro_other_advisories = other_adv_list
+                if target_row is not None:
+                    t_owner, t_intent_raw, t_exp = target_row
+                    t_intent = t_intent_raw or "unspecified"
+                    if t_owner != owner_cid:
+                        notice = (
+                            f"[CONV_MESH_COLLISION] Shared file '{rel_path}' is actively edited by "
+                            f"'{t_owner}' (intent={t_intent})."
+                        )
+                        return {
+                            "decision": "allow",
+                            "additionalContext": notice,
+                            "shared_collision": True,
+                            "peer_cid": t_owner,
+                            "peer_intent": t_intent,
+                        }
+                    if (
+                        (t_exp - cur_ns) >= min_rem_ns
+                        and not has_other_advisory
+                        and (not force_intent_update or t_intent_raw == str(intent_summary or ""))
+                    ):
+                        return {"decision": "allow", "shared_collision": False}
+            except sqlite3.Error:
+                pass
+            conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
         conn.execute("BEGIN IMMEDIATE")
+        clean_root_ft = str(root_cid or "").strip()
+        eff_parent_ft = parent_run_id or (
+            clean_root_ft if (clean_root_ft and not _exact_cid_equal_fast(clean_root_ft, owner_cid)) else ""
+        )
+        has_returning = _sqlite_supports_returning(sqlite3)
+        if ro_solo_peer and not sidecar_exists and has_returning:
+            # Solo-peer minimal-round-trip OCC upsert: atomically refuses overwrite if a peer raced in with a live lease.
+            seq_row = conn.execute(
+                "UPDATE mesh_fencing_seq SET next_token = MAX(1, next_token) + 1 WHERE seq_key = 'global' RETURNING next_token - 1"
+            ).fetchone()
+            if seq_row is not None:
+                new_tok = max(1, int(seq_row[0] or 1))
+            else:
+                new_tok = 1
+                conn.execute(
+                    "INSERT INTO mesh_fencing_seq (seq_key, next_token) VALUES ('global', 2) "
+                    "ON CONFLICT(seq_key) DO UPDATE SET next_token = 2"
+                )
+            ups_row = conn.execute(
+                """
+                INSERT INTO file_leases (
+                    worktree_id, canonical_rel_path, owner_cid, parent_run_id, file_sha256,
+                    intent_summary, acquired_ns, expires_ns, version, fencing_token, last_edit_ns
+                ) VALUES (?, ?, ?, ?, '', ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(worktree_id, canonical_rel_path) DO UPDATE SET
+                    owner_cid = excluded.owner_cid,
+                    parent_run_id = excluded.parent_run_id,
+                    intent_summary = excluded.intent_summary,
+                    acquired_ns = excluded.acquired_ns,
+                    expires_ns = MAX(file_leases.expires_ns, excluded.expires_ns),
+                    version = CASE WHEN file_leases.owner_cid = excluded.owner_cid THEN file_leases.version + 1 ELSE 1 END,
+                    fencing_token = excluded.fencing_token,
+                    last_edit_ns = excluded.last_edit_ns
+                WHERE file_leases.owner_cid = excluded.owner_cid OR file_leases.expires_ns <= excluded.acquired_ns
+                RETURNING owner_cid
+                """,
+                (worktree_id, rel_path, owner_cid, eff_parent_ft, intent_summary, cur_ns, exp_ns, new_tok, cur_ns),
+            ).fetchone()
+            if ups_row is None:
+                # Concurrent peer raced in between RO probe and BEGIN IMMEDIATE -> strict multi-peer OCC collision notice.
+                peer_row = conn.execute(
+                    "SELECT owner_cid, intent_summary FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",
+                    (worktree_id, rel_path),
+                ).fetchone()
+                conn.execute("COMMIT")
+                row_owner = str(peer_row[0]) if peer_row is not None else "peer"
+                row_intent = str(peer_row[1] or "unspecified") if peer_row is not None else "unspecified"
+                notice = (
+                    f"[CONV_MESH_COLLISION] Shared file '{rel_path}' is actively edited by "
+                    f"'{row_owner}' (intent={row_intent})."
+                )
+                return {
+                    "decision": "allow",
+                    "additionalContext": notice,
+                    "shared_collision": True,
+                    "peer_cid": row_owner,
+                    "peer_intent": row_intent,
+                    "mailbox_advisory": "",
+                }
+            if release_prior and ro_other_advisories:
+                ph = ",".join("?" for _ in ro_other_advisories)
+                conn.execute(
+                    f"DELETE FROM file_leases WHERE worktree_id = ? AND owner_cid = ? AND canonical_rel_path IN ({ph})",
+                    (worktree_id, owner_cid, *ro_other_advisories),
+                )
+            conn.execute("COMMIT")
+            return {
+                "decision": "allow",
+                "additionalContext": "",
+                "shared_collision": False,
+                "mailbox_advisory": "",
+            }
+
         conn.execute("DELETE FROM file_leases WHERE expires_ns <= ?", (cur_ns,))
         row = conn.execute(
             "SELECT owner_cid, parent_run_id, intent_summary, version FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",
@@ -906,6 +1163,7 @@ def _fast_sqlite_advisory_touch(
                 cur_ns,
                 db_path=db_path,
                 sidecar_mtime_ns=sidecar_mtime_ns,
+                root_cid=root_cid,
             )
             if saw_zero_open and sidecar_mtime_ns is not None:
                 should_unlink_sidecar = True
@@ -918,7 +1176,7 @@ def _fast_sqlite_advisory_touch(
                 if claimed_ids:
                     claimed_set = set(claimed_ids)
                     claimed_rows = [m for m in batch_rows if m["msg_id"] in claimed_set]
-                    mailbox_advisory = _format_mailbox_wakeup_advisory(claimed_rows) if claimed_rows else ""
+                    mailbox_advisory = _format_mailbox_wakeup_advisory(claimed_rows, root_cid=root_cid) if claimed_rows else ""
         if row is not None and str(row[0]) != owner_cid:
             row_owner = str(row[0])
             row_intent = str(row[2] or "unspecified")
@@ -954,11 +1212,11 @@ def _fast_sqlite_advisory_touch(
             conn.execute(
                 """
                 UPDATE file_leases
-                   SET parent_run_id = ?, intent_summary = ?, acquired_ns = ?, expires_ns = ?,
+                   SET parent_run_id = ?, intent_summary = ?, acquired_ns = ?, expires_ns = MAX(expires_ns, ?),
                        version = ?, fencing_token = ?, last_edit_ns = ?
                  WHERE worktree_id = ? AND canonical_rel_path = ?
                 """,
-                (parent_run_id, intent_summary, cur_ns, exp_ns, new_ver, new_tok, cur_ns, worktree_id, rel_path),
+                (eff_parent_ft, intent_summary, cur_ns, exp_ns, new_ver, new_tok, cur_ns, worktree_id, rel_path),
             )
         else:
             conn.execute(
@@ -968,19 +1226,30 @@ def _fast_sqlite_advisory_touch(
                     intent_summary, acquired_ns, expires_ns, version, fencing_token, last_edit_ns
                 ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
                 """,
-                (worktree_id, rel_path, owner_cid, parent_run_id, intent_summary, cur_ns, exp_ns, new_ver, new_tok, cur_ns),
+                (worktree_id, rel_path, owner_cid, eff_parent_ft, intent_summary, cur_ns, exp_ns, new_ver, new_tok, cur_ns),
             )
-        if release_prior:
-            prior_rows = conn.execute(
-                "SELECT canonical_rel_path FROM file_leases WHERE worktree_id = ? AND owner_cid = ? AND canonical_rel_path != ?",
-                (worktree_id, owner_cid, rel_path),
-            ).fetchall()
-            for pr in prior_rows:
-                prp = str(pr[0] or "")
-                if prp and not _is_hard_exclusive_manifest(prp, manifests):
+        if release_prior and (not ro_checked or ro_has_other_advisory):
+            if ro_checked and ro_other_advisories:
+                ph = ",".join("?" for _ in ro_other_advisories)
+                conn.execute(
+                    f"DELETE FROM file_leases WHERE worktree_id = ? AND owner_cid = ? AND canonical_rel_path IN ({ph})",
+                    (worktree_id, owner_cid, *ro_other_advisories),
+                )
+            else:
+                prior_rows = conn.execute(
+                    "SELECT canonical_rel_path FROM file_leases WHERE worktree_id = ? AND owner_cid = ? AND canonical_rel_path != ?",
+                    (worktree_id, owner_cid, rel_path),
+                ).fetchall()
+                to_del = [
+                    str(pr[0] or "")
+                    for pr in prior_rows
+                    if str(pr[0] or "") and not _is_hard_exclusive_manifest(str(pr[0] or ""), manifests)
+                ]
+                if to_del:
+                    ph = ",".join("?" for _ in to_del)
                     conn.execute(
-                        "DELETE FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ? AND owner_cid = ?",
-                        (worktree_id, prp, owner_cid),
+                        f"DELETE FROM file_leases WHERE worktree_id = ? AND owner_cid = ? AND canonical_rel_path IN ({ph})",
+                        (worktree_id, owner_cid, *to_del),
                     )
         conn.execute("COMMIT")
         if should_unlink_sidecar:
@@ -1228,6 +1497,43 @@ def _release_prior_advisories(
                 pass
 
 
+_MAX_MANIFEST_HASH_BYTES = 64 * 1024 * 1024
+
+
+def _safe_manifest_disk_sha(raw_path: str, rel_path: str, eff_root: Path) -> Tuple[str, bool]:
+    """Stream-hash an on-disk manifest inside eff_root, rejecting symlinks/reparse points and >64 MiB files."""
+    from conv_mesh.paths import compute_file_sha256, resolve_disk_target
+
+    root_res = eff_root.resolve()
+    raw_cand = Path(raw_path) if Path(raw_path).is_absolute() else (root_res / rel_path)
+    try:
+        cur = raw_cand
+        # Reject symlink / reparse point on target or parent components inside root
+        while True:
+            if cur.is_symlink():
+                return "", False
+            try:
+                st = os.lstat(cur)
+                if getattr(st, "st_file_attributes", 0) & 0x0400:
+                    return "", False
+            except OSError:
+                break
+            if cur == root_res or cur.parent == cur:
+                break
+            cur = cur.parent
+    except OSError:
+        return "", False
+    target = resolve_disk_target(raw_path, rel_path, root_res, enforce_root=True)
+    if target is None or not target.is_file():
+        return "", False
+    try:
+        if target.stat().st_size > _MAX_MANIFEST_HASH_BYTES:
+            return "", True
+    except OSError:
+        return "", True
+    return compute_file_sha256(target), True
+
+
 def evaluate_payload(
     payload: Any,
     *,
@@ -1263,7 +1569,7 @@ def evaluate_payload(
         return {"decision": "allow"}
 
     if project_root is not None:
-        eff_root = Path(project_root).expanduser().resolve()
+        eff_root = _fast_resolve_path(project_root)
     else:
         primary_target = target_files[0] if target_files else ""
         eff_root = _resolve_workspace_cached(
@@ -1333,7 +1639,7 @@ def evaluate_payload(
 
     eff_lease_enabled = is_lease_mesh_enabled() if lease_mesh_enabled is None else bool(lease_mesh_enabled)
     wakeup_db: Optional[Path] = (
-        Path(db_path).resolve()
+        _fast_resolve_path(db_path)
         if db_path is not None
         else (_resolve_db_cached(eff_root, eff_cfg) if eff_active_wakeup else None)
     )
@@ -1392,6 +1698,7 @@ def evaluate_payload(
                 pre_ctx_parts,
                 db_path=wakeup_db,
                 cid=cid,
+                root_cid=root_conversation_id,
                 active_wakeup=eff_active_wakeup,
                 require_sidecar=True,
             )
@@ -1405,6 +1712,7 @@ def evaluate_payload(
                 pre_ctx_parts,
                 db_path=wakeup_db,
                 cid=cid,
+                root_cid=root_conversation_id,
                 active_wakeup=eff_active_wakeup,
                 require_sidecar=True,
             )
@@ -1412,6 +1720,7 @@ def evaluate_payload(
 
         from conv_mesh.backend import try_normalize_slot_key
 
+        eff_cfg = _ensure_full_config(eff_root, eff_cfg)
         eff_db = Path(db_path).resolve() if db_path is not None else _resolve_db_cached(eff_root, eff_cfg)
         eff_backend = _resolve_backend(eff_db, eff_cfg)
         if ctx is not None:
@@ -1501,15 +1810,41 @@ def evaluate_payload(
 
         for rel_m in inferred_manifests:
             try:
-                m_dec = eff_backend.claim_manifest(
-                    rel_m,
-                    cid,
-                    file_sha256="",
-                    parent_run_id=parent_run_id,
-                    intent_summary=hook_intent,
-                    ttl_sec=eff_cfg.manifest_ttl_sec,
-                    strict=eff_cfg.hooks_strict,
-                )
+                inferred_sha, on_disk = _safe_manifest_disk_sha(rel_m, rel_m, eff_root)
+                try:
+                    m_dec = eff_backend.claim_manifest(
+                        rel_m,
+                        cid,
+                        file_sha256=inferred_sha,
+                        parent_run_id=parent_run_id,
+                        root_conversation_id=root_conversation_id,
+                        intent_summary=hook_intent,
+                        ttl_sec=eff_cfg.manifest_ttl_sec,
+                        strict=eff_cfg.hooks_strict,
+                        require_sha256=bool(on_disk),
+                    )
+                except TypeError:
+                    try:
+                        m_dec = eff_backend.claim_manifest(
+                            rel_m,
+                            cid,
+                            file_sha256=inferred_sha,
+                            parent_run_id=parent_run_id,
+                            root_conversation_id=root_conversation_id,
+                            intent_summary=hook_intent,
+                            ttl_sec=eff_cfg.manifest_ttl_sec,
+                            strict=eff_cfg.hooks_strict,
+                        )
+                    except TypeError:
+                        m_dec = eff_backend.claim_manifest(
+                            rel_m,
+                            cid,
+                            file_sha256=inferred_sha,
+                            parent_run_id=parent_run_id,
+                            intent_summary=hook_intent,
+                            ttl_sec=eff_cfg.manifest_ttl_sec,
+                            strict=eff_cfg.hooks_strict,
+                        )
                 if not m_dec.allowed:
                     _rollback_files(eff_backend, newly_acquired_manifests, cid)
                     _rollback_slots(eff_backend, newly_acquired, cid)
@@ -1545,6 +1880,7 @@ def evaluate_payload(
             ctx_parts,
             db_path=eff_db,
             cid=cid,
+            root_cid=root_conversation_id,
             active_wakeup=eff_active_wakeup,
             require_sidecar=True,
         )
@@ -1557,6 +1893,7 @@ def evaluate_payload(
                 pre_ctx_parts,
                 db_path=wakeup_db,
                 cid=cid,
+                root_cid=root_conversation_id,
                 active_wakeup=eff_active_wakeup,
                 require_sidecar=True,
             )
@@ -1568,8 +1905,18 @@ def evaluate_payload(
         decision_allowed = True
 
         if eff_lease_enabled:
-            eff_db = Path(db_path).resolve() if db_path is not None else _resolve_db_cached(eff_root, eff_cfg)
+            eff_db = wakeup_db if (db_path is not None and wakeup_db is not None) else (
+                _fast_resolve_path(db_path) if db_path is not None else _resolve_db_cached(eff_root, eff_cfg)
+            )
             intent_summary = extract_intent_summary(payload, tool_args, tool_name)
+            has_explicit_intent = any(
+                isinstance(c, dict)
+                and any(
+                    isinstance(c.get(k), str) and str(c.get(k)).strip()
+                    for k in ("intentSummary", "intent_summary")
+                )
+                for c in (tool_args, payload)
+            )
             sym_adv_on = is_symbol_advisory_enabled(eff_cfg)
             sym_annotate = None
             sym_build = None
@@ -1611,11 +1958,28 @@ def evaluate_payload(
                         single_handoff,
                         eff_cfg.effective_manifests,
                         active_wakeup=eff_active_wakeup,
+                        root_cid=root_conversation_id,
+                        force_intent_update=bool(has_explicit_intent or sym_adv_on),
+                        max_clock_skew_sec=getattr(eff_cfg, "max_clock_skew_sec", 0.0),
+                        min_ttl_sec=getattr(eff_cfg, "min_ttl_sec", 0.0),
                     )
                     if fast_res is not None:
+                        if str(fast_res.get("decision") or "allow").strip().lower() != "allow":
+                            return _finish_pretool(
+                                {
+                                    "decision": "deny",
+                                    "reason": str(fast_res.get("reason") or "CONV_MESH_LEASE_DENIED"),
+                                },
+                                eff_db_p=eff_db,
+                                target_rel=rel_one,
+                            )
                         if fast_res.get("additionalContext"):
                             ctx_parts.append(str(fast_res["additionalContext"]))
-                        p_fast_abs = _resolve_contained_file(repo_targets[0])
+                        need_abs = bool(
+                            (sym_adv_on and sym_build is not None and fast_res.get("shared_collision"))
+                            or _is_full_diag_fast()
+                        )
+                        p_fast_abs = _resolve_contained_file(repo_targets[0]) if need_abs else None
                         if sym_adv_on and sym_build is not None and fast_res.get("shared_collision") and p_fast_abs is not None:
                             sym_msg = sym_build(
                                 p_fast_abs,
@@ -1637,6 +2001,7 @@ def evaluate_payload(
                             ctx_parts,
                             db_path=eff_db,
                             cid=cid,
+                            root_cid=root_conversation_id,
                             active_wakeup=eff_active_wakeup,
                             already_checked_mailbox=True,
                         )
@@ -1659,24 +2024,64 @@ def evaluate_payload(
                         tf_intent = sym_annotate(extract_intent_summary(payload, tool_args, tool_name), ptf, tool_args)
                 try:
                     if used_manifest_claim:
-                        dec = eff_backend.claim_manifest(
-                            tf,
-                            cid,
-                            file_sha256=expected_sha,
-                            parent_run_id=parent_run_id,
-                            intent_summary=tf_intent,
-                            ttl_sec=eff_cfg.manifest_ttl_sec,
-                            strict=eff_cfg.hooks_strict,
-                        )
+                        eff_sha = expected_sha
+                        on_disk_edit = False
+                        if not eff_sha:
+                            eff_sha, on_disk_edit = _safe_manifest_disk_sha(tf, rel_path, eff_root)
+                        try:
+                            dec = eff_backend.claim_manifest(
+                                tf,
+                                cid,
+                                file_sha256=eff_sha,
+                                parent_run_id=parent_run_id,
+                                root_conversation_id=root_conversation_id,
+                                intent_summary=tf_intent,
+                                ttl_sec=eff_cfg.manifest_ttl_sec,
+                                strict=eff_cfg.hooks_strict,
+                                require_sha256=bool(on_disk_edit or eff_sha),
+                            )
+                        except TypeError:
+                            try:
+                                dec = eff_backend.claim_manifest(
+                                    tf,
+                                    cid,
+                                    file_sha256=eff_sha,
+                                    parent_run_id=parent_run_id,
+                                    root_conversation_id=root_conversation_id,
+                                    intent_summary=tf_intent,
+                                    ttl_sec=eff_cfg.manifest_ttl_sec,
+                                    strict=eff_cfg.hooks_strict,
+                                )
+                            except TypeError:
+                                dec = eff_backend.claim_manifest(
+                                    tf,
+                                    cid,
+                                    file_sha256=eff_sha,
+                                    parent_run_id=parent_run_id,
+                                    intent_summary=tf_intent,
+                                    ttl_sec=eff_cfg.manifest_ttl_sec,
+                                    strict=eff_cfg.hooks_strict,
+                                )
                     else:
-                        dec = eff_backend.advisory_file_touch(
-                            tf,
-                            cid,
-                            parent_run_id=parent_run_id,
-                            intent_summary=tf_intent,
-                            ttl_sec=eff_cfg.advisory_file_ttl_sec,
-                            release_prior=single_handoff,
-                        )
+                        try:
+                            dec = eff_backend.advisory_file_touch(
+                                tf,
+                                cid,
+                                parent_run_id=parent_run_id,
+                                root_conversation_id=root_conversation_id,
+                                intent_summary=tf_intent,
+                                ttl_sec=eff_cfg.advisory_file_ttl_sec,
+                                release_prior=single_handoff,
+                            )
+                        except TypeError:
+                            dec = eff_backend.advisory_file_touch(
+                                tf,
+                                cid,
+                                parent_run_id=parent_run_id,
+                                intent_summary=tf_intent,
+                                ttl_sec=eff_cfg.advisory_file_ttl_sec,
+                                release_prior=single_handoff,
+                            )
                     if not dec.allowed:
                         _rollback_files(eff_backend, newly_acquired_files, cid)
                         resp_f = _append_denial_recovery_hint(dec.to_hook_response(), manifest_rel=rel_path)
@@ -1744,6 +2149,7 @@ def evaluate_payload(
             ctx_parts,
             db_path=wakeup_db,
             cid=cid,
+            root_cid=root_conversation_id,
             active_wakeup=eff_active_wakeup,
             require_sidecar=False,
         )
@@ -1756,6 +2162,7 @@ def evaluate_payload(
         pre_ctx_parts,
         db_path=wakeup_db,
         cid=cid,
+        root_cid=root_conversation_id,
         active_wakeup=eff_active_wakeup,
         require_sidecar=True,
     )

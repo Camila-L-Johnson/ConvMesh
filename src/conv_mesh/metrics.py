@@ -11,9 +11,10 @@ from __future__ import annotations
 import math
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
 VALID_METRICS_PROFILES: Tuple[str, ...] = ("off", "minimal", "finops", "hardware", "full")
@@ -49,6 +50,42 @@ _METRICS_SCHEMA_STATEMENTS: Tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_mesh_metric_samples_kind ON mesh_metric_samples(metric_kind, sample_id)",
 )
 
+_METRICS_SCHEMA_LOCK = threading.Lock()
+_METRICS_SCHEMA_READY: Set[str] = set()
+
+
+def _make_metrics_db_key(db_path: Path | str) -> str:
+    p = Path(db_path)
+    try:
+        st = p.stat()
+        return f"{p.resolve().as_posix().lower()}|{st.st_dev}:{st.st_ino}"
+    except OSError:
+        return p.resolve().as_posix().lower()
+
+
+def _ensure_metrics_schema_in_tx(conn: sqlite3.Connection, db_key: str = "") -> bool:
+    """Ensure metrics tables exist once per db_key; returns True if DDL was skipped via cache."""
+    key = str(db_key or "")
+    if key:
+        with _METRICS_SCHEMA_LOCK:
+            if key in _METRICS_SCHEMA_READY:
+                return True
+    for stmt in _METRICS_SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+    if key:
+        with _METRICS_SCHEMA_LOCK:
+            if len(_METRICS_SCHEMA_READY) >= 512:
+                _METRICS_SCHEMA_READY.clear()
+            _METRICS_SCHEMA_READY.add(key)
+    return False
+
+
+def _invalidate_metrics_schema_key(db_key: str) -> None:
+    key = str(db_key or "")
+    if key:
+        with _METRICS_SCHEMA_LOCK:
+            _METRICS_SCHEMA_READY.discard(key)
+
 
 def resolve_metrics_profile(config: Any = None) -> str:
     """Resolve active metrics profile from env override or ConvMeshConfig."""
@@ -67,7 +104,7 @@ def _to_ro_uri(db_path: Path) -> str:
     return f"file:{encoded}?mode=ro"
 
 
-def _open_rw(db_path: Path) -> sqlite3.Connection:
+def _open_rw(db_path: Path, *, ensure_schema: bool = True) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=3.0, isolation_level=None)
     conn.execute("PRAGMA busy_timeout=3000;")
@@ -76,8 +113,9 @@ def _open_rw(db_path: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("BEGIN IMMEDIATE")
-    for stmt in _METRICS_SCHEMA_STATEMENTS:
-        conn.execute(stmt)
+    if ensure_schema:
+        for stmt in _METRICS_SCHEMA_STATEMENTS:
+            conn.execute(stmt)
     return conn
 
 
@@ -107,6 +145,96 @@ def _percentile(values: Sequence[float], q: float) -> Optional[float]:
     return round(clean[idx], 3)
 
 
+def _execute_counter_upserts_in_tx(
+    conn: sqlite3.Connection,
+    updates: Mapping[str, float],
+    max_updates: Optional[Mapping[str, float]],
+    min_updates: Optional[Mapping[str, float]],
+    ts: int,
+) -> None:
+    for key, delta in updates.items():
+        clean_k = str(key or "").strip()
+        d_val = _finite_float(delta, 0.0)
+        if not clean_k or d_val == 0.0:
+            continue
+        conn.execute(
+            """
+            INSERT INTO mesh_metric_counters (metric_key, value_num, updated_ns)
+            VALUES (?, ?, ?)
+            ON CONFLICT(metric_key) DO UPDATE SET
+                value_num = value_num + excluded.value_num,
+                updated_ns = excluded.updated_ns
+            """,
+            (clean_k, d_val, ts),
+        )
+    if max_updates:
+        for key, raw_v in max_updates.items():
+            clean_k = str(key or "").strip()
+            v = _finite_float(raw_v, float("nan"))
+            if not clean_k or not math.isfinite(v):
+                continue
+            conn.execute(
+                """
+                INSERT INTO mesh_metric_counters (metric_key, value_num, updated_ns)
+                VALUES (?, ?, ?)
+                ON CONFLICT(metric_key) DO UPDATE SET
+                    value_num = MAX(value_num, excluded.value_num),
+                    updated_ns = excluded.updated_ns
+                """,
+                (clean_k, v, ts),
+            )
+    if min_updates:
+        for key, raw_v in min_updates.items():
+            clean_k = str(key or "").strip()
+            v = _finite_float(raw_v, float("nan"))
+            if not clean_k or not math.isfinite(v) or v <= 0.0:
+                continue
+            conn.execute(
+                """
+                INSERT INTO mesh_metric_counters (metric_key, value_num, updated_ns)
+                VALUES (?, ?, ?)
+                ON CONFLICT(metric_key) DO UPDATE SET
+                    value_num = MIN(value_num, excluded.value_num),
+                    updated_ns = excluded.updated_ns
+                """,
+                (clean_k, v, ts),
+            )
+
+
+def record_counters_in_tx(
+    conn: sqlite3.Connection,
+    updates: Mapping[str, float],
+    *,
+    max_updates: Optional[Mapping[str, float]] = None,
+    min_updates: Optional[Mapping[str, float]] = None,
+    now_ns: Optional[int] = None,
+    db_key: str = "",
+) -> bool:
+    """Upsert counter and min/max gauge keys inside a caller's already-open transaction."""
+    if not updates and not max_updates and not min_updates:
+        return True
+    ts = int(now_ns if now_ns is not None else time.time_ns())
+    key = str(db_key or "")
+    try:
+        was_cached = _ensure_metrics_schema_in_tx(conn, key)
+        try:
+            _execute_counter_upserts_in_tx(conn, updates, max_updates, min_updates, ts)
+        except sqlite3.OperationalError as exc:
+            _invalidate_metrics_schema_key(key)
+            err_msg = str(exc).lower()
+            if was_cached and ("no such table" in err_msg or "no such column" in err_msg):
+                _ensure_metrics_schema_in_tx(conn, key)
+                _execute_counter_upserts_in_tx(conn, updates, max_updates, min_updates, ts)
+            else:
+                return False
+        return True
+    except sqlite3.OperationalError:
+        _invalidate_metrics_schema_key(key)
+        return False
+    except Exception:
+        return False
+
+
 def record_counters_batch(
     db_path: Path | str,
     updates: Mapping[str, float],
@@ -122,54 +250,19 @@ def record_counters_batch(
     ts = int(now_ns if now_ns is not None else time.time_ns())
     conn: Optional[sqlite3.Connection] = None
     try:
-        conn = _open_rw(target)
-        for key, delta in updates.items():
-            clean_k = str(key or "").strip()
-            d_val = _finite_float(delta, 0.0)
-            if not clean_k or d_val == 0.0:
-                continue
-            conn.execute(
-                """
-                INSERT INTO mesh_metric_counters (metric_key, value_num, updated_ns)
-                VALUES (?, ?, ?)
-                ON CONFLICT(metric_key) DO UPDATE SET
-                    value_num = value_num + excluded.value_num,
-                    updated_ns = excluded.updated_ns
-                """,
-                (clean_k, d_val, ts),
-            )
-        if max_updates:
-            for key, raw_v in max_updates.items():
-                clean_k = str(key or "").strip()
-                v = _finite_float(raw_v, float("nan"))
-                if not clean_k or not math.isfinite(v):
-                    continue
-                conn.execute(
-                    """
-                    INSERT INTO mesh_metric_counters (metric_key, value_num, updated_ns)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(metric_key) DO UPDATE SET
-                        value_num = MAX(value_num, excluded.value_num),
-                        updated_ns = excluded.updated_ns
-                    """,
-                    (clean_k, v, ts),
-                )
-        if min_updates:
-            for key, raw_v in min_updates.items():
-                clean_k = str(key or "").strip()
-                v = _finite_float(raw_v, float("nan"))
-                if not clean_k or not math.isfinite(v) or v <= 0.0:
-                    continue
-                conn.execute(
-                    """
-                    INSERT INTO mesh_metric_counters (metric_key, value_num, updated_ns)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(metric_key) DO UPDATE SET
-                        value_num = MIN(value_num, excluded.value_num),
-                        updated_ns = excluded.updated_ns
-                    """,
-                    (clean_k, v, ts),
-                )
+        conn = _open_rw(target, ensure_schema=False)
+        ok = record_counters_in_tx(
+            conn,
+            updates,
+            max_updates=max_updates,
+            min_updates=min_updates,
+            now_ns=ts,
+            db_key=_make_metrics_db_key(target),
+        )
+        if not ok:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            return False
         conn.execute("COMMIT")
         return True
     except Exception:
@@ -657,7 +750,7 @@ def format_metrics_prometheus(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_metrics_otel_json(report: Mapping[str, Any], *, service_version: str = "1.2.1") -> Dict[str, Any]:
+def format_metrics_otel_json(report: Mapping[str, Any], *, service_version: str = "1.2.2") -> Dict[str, Any]:
     """Build an OpenTelemetry OTLP/JSON resourceMetrics envelope using pure stdlib."""
     now_ns_str = str(time.time_ns())
     tk = report.get("token_kv_cache", {})

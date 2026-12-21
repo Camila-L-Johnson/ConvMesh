@@ -588,24 +588,51 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
         )
 
     # 2c. Stale-PID dead-process fencing recovery
+    reap_n = 5 if quick else 20
     stale_repo = _init_temp_git_repo(work_dir / "axis2_stale_repo")
     stale_db = work_dir / "axis2_stale.db"
     stale_backend = SqliteLocalBackend(db_path=stale_db, project_root=stale_repo)
-    dead_proc = subprocess.Popen(
-        [sys.executable, "-c", "pass"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        **_SUBPROC_KWARGS,
-    )
-    dead_pid = int(dead_proc.pid)
-    dead_proc.wait(timeout=10)
+    reap_samples: List[float] = []
+    all_recovered = True
+    monotonic_all = True
+    last_tok = 0
 
-    d_dead = stale_backend.try_claim_slot("build_slot", "crashed_agent", mode="EXCLUSIVE", pid=dead_pid, ttl_sec=120.0)
-    t_reap0 = time.perf_counter_ns()
-    d_rec = stale_backend.try_claim_slot("build_slot", "healthy_agent", mode="EXCLUSIVE", pid=os.getpid(), ttl_sec=60.0)
-    reap_ms = round((time.perf_counter_ns() - t_reap0) / 1e6, 3)
-    fencing_monotonic = bool(d_dead.allowed and d_rec.allowed and int(d_rec.fencing_token) > int(d_dead.fencing_token))
+    for reap_idx in range(reap_n):
+        dead_proc = subprocess.Popen(
+            [sys.executable, "-c", "pass"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **_SUBPROC_KWARGS,
+        )
+        dead_pid = int(dead_proc.pid)
+        dead_proc.wait(timeout=10)
+
+        d_dead = stale_backend.try_claim_slot(
+            "build_slot", f"crashed_agent_{reap_idx}", mode="EXCLUSIVE", pid=dead_pid, ttl_sec=120.0
+        )
+        t_reap0 = time.perf_counter_ns()
+        d_rec = stale_backend.try_claim_slot(
+            "build_slot", f"healthy_agent_{reap_idx}", mode="EXCLUSIVE", pid=os.getpid(), ttl_sec=60.0
+        )
+        reap_samples.append((time.perf_counter_ns() - t_reap0) / 1e6)
+
+        trial_recovered = bool(d_dead.allowed and d_rec.allowed)
+        trial_monotonic = bool(
+            trial_recovered
+            and int(d_rec.fencing_token) > int(d_dead.fencing_token)
+            and int(d_dead.fencing_token) > last_tok
+        )
+        all_recovered = all_recovered and trial_recovered
+        monotonic_all = monotonic_all and trial_monotonic
+        last_tok = int(d_rec.fencing_token)
+
+        if d_rec.allowed:
+            stale_backend.release_slot(
+                "build_slot", f"healthy_agent_{reap_idx}", fencing_token=d_rec.fencing_token
+            )
+
+    reap_summary = _summarize_samples(reap_samples, seed=350)
 
     # 2d. Serialized Git worktree merge queue across real multiprocessing.Process workers
     mq_waves = 1 if quick else 3
@@ -693,9 +720,17 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
         "total_drain_violations": sum(r["drain_child_violations"] for r in scaling_rows),
         "total_unguarded_lost_updates": sum(r["unguarded_lost_updates"] for r in scaling_rows),
         "stale_pid_fencing_recovery": {
-            "recovered": bool(d_rec.allowed),
-            "fencing_token_monotonic": fencing_monotonic,
-            "reap_ms": reap_ms,
+            "recovered": all_recovered,
+            "fencing_token_monotonic": monotonic_all,
+            "reap_ms": reap_summary["median"],
+            "reap_n": reap_n,
+            "reap_median_ms": reap_summary["median"],
+            "reap_iqr_ms": reap_summary["iqr"],
+            "reap_ci95_ms": [reap_summary["ci95_low"], reap_summary["ci95_high"]],
+            "reap_p95_ms": reap_summary["p95"],
+            "reap_p99_ms": reap_summary["p99"],
+            "fencing_token_monotonic_all": monotonic_all,
+            "reap_summary": reap_summary,
         },
         "worktree_merge_queue": {
             "waves": mq_waves,
@@ -849,16 +884,14 @@ def run_axis3_kv_cache_preservation(work_dir: Path, *, quick: bool = False) -> D
     }
 
 
-def run_axis4_fault_containment(work_dir: Path, *, quick: bool = False) -> Dict[str, Any]:
-    """Axis 4: Measure TAINTED_RECOVERY fault-injection containment vs executed unguarded control."""
-    from conv_mesh.config import ConvMeshConfig
+def _make_vram_leak_provider(config: Any = None) -> Any:
+    """Create a toggleable health provider for deterministic VRAM-leak fault injection."""
     from conv_mesh.health import NeutralHealthProvider
     from conv_mesh.protocols import HealthCheckResult
-    from conv_mesh.sqlite_backend import SqliteLocalBackend
 
     class _SimulatedVramLeakProvider(NeutralHealthProvider):
-        def __init__(self, config: Any = None) -> None:
-            super().__init__(config=config)
+        def __init__(self, cfg: Any = None) -> None:
+            super().__init__(config=cfg)
             self.leaked = False
 
         def evaluate_slot_release_health(
@@ -893,13 +926,495 @@ def run_axis4_fault_containment(work_dir: Path, *, quick: bool = False) -> Dict[
                 checked_ns=ts,
             )
 
+    return _SimulatedVramLeakProvider(cfg=config)
+
+
+def run_axis2e_nats_jetstream(
+    work_dir: Path,
+    *,
+    nats_url: str,
+    quick: bool = False,
+) -> Dict[str, Any]:
+    """Axis 2e: Live NATS JetStream KV slot claim/release, write-ahead taint, and OCC race."""
+    from conv_mesh.config import ConvMeshConfig
+    from conv_mesh.nats_backend import NatsJetStreamBackend
+
+    repo = _init_temp_git_repo(work_dir / "axis2e_repo")
+    lock_sha = hashlib.sha256((repo / "Cargo.lock").read_bytes()).hexdigest()
+    db_path = work_dir / "axis2e_fallback.db"
+    tag = uuid.uuid4().hex[:8]
+    node_id = f"nats_{tag}"
+    cfg = ConvMeshConfig(
+        node_id=node_id,
+        hierarchies={"vm_host": ("gpu_worker",)},
+        child_to_parent={"gpu_worker": "vm_host"},
+        health_gated_slots=frozenset({"gpu_worker"}),
+    )
+    hp = _make_vram_leak_provider(cfg)
+    backend = NatsJetStreamBackend(
+        nats_url=nats_url,
+        db_path=db_path,
+        project_root=repo,
+        config=cfg,
+        health_provider=hp,
+        default_node_id=node_id,
+    )
+    occ_workers = 4
+    occ_backends = [
+        NatsJetStreamBackend(
+            nats_url=nats_url,
+            db_path=work_dir / f"axis2e_occ_fb_{i}.db",
+            project_root=repo,
+            config=cfg,
+            default_node_id=node_id,
+        )
+        for i in range(occ_workers)
+    ]
+
+    try:
+        # Warm up JetStream KV streams before timing
+        slot_bench = f"{node_id}:cpu_bench"
+        for w_i in range(2):
+            d_w = backend.try_claim_slot(slot_bench, f"warmup_{w_i}", mode="EXCLUSIVE", pid=os.getpid(), ttl_sec=30.0)
+            if not d_w.allowed:
+                raise RuntimeError(f"NATS warmup claim failed: {d_w}")
+            r_w = backend.release_slot(slot_bench, f"warmup_{w_i}", fencing_token=d_w.fencing_token)
+            if not r_w.get("ok"):
+                raise RuntimeError(f"NATS warmup release failed: {r_w}")
+
+        # 1. Live KV slot claim + clean release
+        slot_claim_release_n = 10 if quick else 50
+        slot_samples: List[float] = []
+        for idx in range(slot_claim_release_n):
+            cid = f"nats_slot_{idx}"
+            t0 = time.perf_counter_ns()
+            dec = backend.try_claim_slot(slot_bench, cid, mode="EXCLUSIVE", pid=os.getpid(), ttl_sec=30.0)
+            if not dec.allowed:
+                raise RuntimeError(f"NATS slot claim {idx} failed: {dec}")
+            rel = backend.release_slot(slot_bench, cid, fencing_token=dec.fencing_token)
+            if not rel.get("ok"):
+                raise RuntimeError(f"NATS slot release {idx} failed: {rel}")
+            slot_samples.append((time.perf_counter_ns() - t0) / 1e6)
+        slot_summary = _summarize_samples(slot_samples, seed=501)
+
+        # 2. Write-ahead pending_taint -> parent TAINTED_RECOVERY -> blocked parent clear -> child clear -> parent clear
+        taint_n = 5 if quick else 20
+        taint_samples: List[float] = []
+        parent_clear_rejected_count = 0
+        taint_recovered_count = 0
+        parent_slot = f"{node_id}:vm_host"
+        child_slot = f"{node_id}:gpu_worker"
+
+        for idx in range(taint_n):
+            hp.leaked = False
+            d_child = backend.try_claim_slot(child_slot, f"nats_gpu_{idx}", mode="EXCLUSIVE", pid=os.getpid(), ttl_sec=30.0)
+            if not d_child.allowed:
+                raise RuntimeError(f"NATS child claim {idx} failed: {d_child}")
+            clean_hc = hp.evaluate_slot_release_health(parent_slot)
+            hp.leaked = True
+
+            t0 = time.perf_counter_ns()
+            rel_dirty = backend.release_slot(child_slot, f"nats_gpu_{idx}", fencing_token=d_child.fencing_token)
+            if str(rel_dirty.get("health_state") or "") != "TAINTED_RECOVERY":
+                raise RuntimeError(f"Expected child TAINTED_RECOVERY, got: {rel_dirty}")
+            if backend._list_pending_taints_for_parent(parent_slot):
+                raise RuntimeError("Expected write-ahead pending_taint marker to reconcile immediately")
+
+            drain_chk = backend.try_claim_slot(parent_slot, f"drain_chk_{idx}", mode="EXCLUSIVE_DRAIN", ttl_sec=10.0)
+            if drain_chk.allowed:
+                raise RuntimeError("Parent drain unexpectedly allowed while tainted")
+
+            premature_par = backend.clear_tainted_slot(parent_slot, f"op_{idx}", health_check=clean_hc)
+            if not bool(premature_par.get("ok")):
+                parent_clear_rejected_count += 1
+
+            hp.leaked = False
+            clr_child = backend.clear_tainted_slot(child_slot, f"op_{idx}")
+            if not clr_child.get("ok"):
+                raise RuntimeError(f"NATS child clear {idx} failed: {clr_child}")
+            clr_parent = backend.clear_tainted_slot(parent_slot, f"op_{idx}")
+            if not clr_parent.get("ok"):
+                raise RuntimeError(f"NATS parent clear {idx} failed: {clr_parent}")
+            taint_recovered_count += 1
+            taint_samples.append((time.perf_counter_ns() - t0) / 1e6)
+
+        taint_summary = _summarize_samples(taint_samples, seed=502)
+
+        # 3. Concurrent manifest OCC waves across N=4 threads
+        occ_waves = 3 if quick else 10
+        for b_occ in occ_backends:
+            b_occ._ensure_streams()
+        occ_wave_samples: List[float] = []
+        occ_winners_total = 0
+        occ_split_brain = 0
+
+        with ThreadPoolExecutor(max_workers=occ_workers) as pool:
+            for w_idx in range(occ_waves):
+                barrier = threading.Barrier(occ_workers)
+
+                def _occ_race(tid: int) -> Tuple[str, bool, int]:
+                    cid = f"nats_occ_w{w_idx}_t{tid}"
+                    barrier.wait()
+                    dec = occ_backends[tid].claim_manifest(
+                        "Cargo.lock",
+                        cid,
+                        file_sha256=lock_sha,
+                        intent_summary=f"nats occ wave {w_idx}",
+                        ttl_sec=30.0,
+                    )
+                    return cid, bool(dec.allowed), int(dec.fencing_token or 0)
+
+                t0 = time.perf_counter_ns()
+                outcomes = [f.result() for f in [pool.submit(_occ_race, tid) for tid in range(occ_workers)]]
+                occ_wave_samples.append((time.perf_counter_ns() - t0) / 1e6)
+
+                winners = [o for o in outcomes if o[1]]
+                occ_winners_total += len(winners)
+                if len(winners) > 1:
+                    occ_split_brain += len(winners) - 1
+                if len(winners) != 1:
+                    raise RuntimeError(f"Expected 1 OCC winner in wave {w_idx}, got {outcomes}")
+                w_cid, _, w_tok = winners[0]
+                rel_m = backend.release_manifest("Cargo.lock", w_cid, fencing_token=w_tok)
+                if not rel_m.get("ok"):
+                    raise RuntimeError(f"NATS manifest release failed in wave {w_idx}: {rel_m}")
+
+        occ_summary = _summarize_samples(occ_wave_samples, seed=503)
+        return {
+            "axis": "nats_jetstream_live",
+            "nats_url": nats_url,
+            "slot_claim_release_n": slot_claim_release_n,
+            "slot_claim_release_median_ms": slot_summary["median"],
+            "slot_claim_release_iqr_ms": slot_summary["iqr"],
+            "slot_claim_release_p95_ms": slot_summary["p95"],
+            "slot_claim_release_p99_ms": slot_summary["p99"],
+            "slot_claim_release_summary": slot_summary,
+            "writeahead_taint_reconcile_n": taint_n,
+            "parent_clear_rejected_while_child_tainted": parent_clear_rejected_count,
+            "parent_clear_rejected_all": parent_clear_rejected_count == taint_n,
+            "writeahead_recovered_all": taint_recovered_count == taint_n,
+            "writeahead_taint_reconcile_median_ms": taint_summary["median"],
+            "writeahead_taint_reconcile_iqr_ms": taint_summary["iqr"],
+            "writeahead_taint_reconcile_p95_ms": taint_summary["p95"],
+            "writeahead_taint_reconcile_summary": taint_summary,
+            "occ_concurrent_waves": occ_waves,
+            "occ_workers_per_wave": occ_workers,
+            "occ_winners_total": occ_winners_total,
+            "occ_exact_one_winner_per_wave": occ_winners_total == occ_waves and occ_split_brain == 0,
+            "occ_split_brain_events": occ_split_brain,
+            "occ_wave_median_ms": occ_summary["median"],
+            "occ_wave_iqr_ms": occ_summary["iqr"],
+            "occ_wave_p95_ms": occ_summary["p95"],
+            "occ_wave_summary": occ_summary,
+        }
+    finally:
+        backend.close()
+        for b_occ in occ_backends:
+            b_occ.close()
+
+
+def capture_live_coupled_trace(
+    work_dir: Path,
+    *,
+    nats_url: Optional[str] = None,
+) -> List[str]:
+    """Execute a live coupled 4-subsystem run and emit TraceMonitorMain.lean wire lines."""
+    from conv_mesh.config import ConvMeshConfig
+    from conv_mesh.nats_backend import KV_LEASES_PREFIX, KV_LEASES_STREAM, NatsJetStreamBackend
+    from conv_mesh.sqlite_backend import SqliteLocalBackend
+    from conv_mesh.worktree_queue import cleanup_worktree, create_worktree, enqueue_and_merge
+
+    repo = _init_temp_git_repo(work_dir / "trace_repo")
+    wt_root = work_dir / "trace_wts"
+    db_path = work_dir / "trace_mesh.db"
+    node_id = f"trace_{uuid.uuid4().hex[:6]}"
+    cfg = ConvMeshConfig(
+        node_id=node_id,
+        hierarchies={"vm_host": ("gpu_train",)},
+        child_to_parent={"gpu_train": "vm_host"},
+        health_gated_slots=frozenset({"gpu_train"}),
+        max_clock_skew_sec=0.5,
+        min_ttl_sec=1.5,
+    )
+    hp = _make_vram_leak_provider(cfg)
+    if nats_url:
+        backend: Any = NatsJetStreamBackend(
+            nats_url=nats_url,
+            db_path=db_path,
+            project_root=repo,
+            config=cfg,
+            health_provider=hp,
+            default_node_id=node_id,
+        )
+        backend._ensure_streams()
+        cur_seq, _ = backend._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, "seq.global")
+        init_fence = max(0, int((cur_seq or {}).get("next_token", 1)) - 1)
+    else:
+        backend = SqliteLocalBackend(
+            db_path=db_path,
+            project_root=repo,
+            config=cfg,
+            health_provider=hp,
+            default_node_id=node_id,
+        )
+        backend.ensure_schema()
+        init_fence = 0
+
+    mq_captures: List[Tuple[str, int]] = []
+    orig_try_claim = backend.try_claim_slot
+    orig_wait_slot = backend.wait_slot
+
+    def _record_mq(slot_key: str, owner_cid: str, dec: Any) -> Any:
+        if dec.allowed and slot_key == "local:merge_queue":
+            item = (owner_cid, int(dec.fencing_token))
+            if not mq_captures or mq_captures[-1] != item:
+                mq_captures.append(item)
+        return dec
+
+    def _observed_try_claim(slot_key: str, owner_cid: str, **kwargs: Any) -> Any:
+        return _record_mq(slot_key, owner_cid, orig_try_claim(slot_key, owner_cid, **kwargs))
+
+    def _observed_wait_slot(slot_key: str, owner_cid: str, **kwargs: Any) -> Any:
+        return _record_mq(slot_key, owner_cid, orig_wait_slot(slot_key, owner_cid, **kwargs))
+
+    backend.try_claim_slot = _observed_try_claim  # type: ignore[method-assign]
+    backend.wait_slot = _observed_wait_slot  # type: ignore[method-assign]
+
+    delta_clk_ns = 500_000_000
+    ttl_ns = 30_000_000_000
+    t_phys = 10_000_000
+    base_perf = time.perf_counter_ns()
+    model_fence = init_fence
+    current_sha = 1
+    tip = 0
+    lines: List[str] = [
+        "# Live coupled protocol trace captured from executed conv-mesh backend",
+        "CFG 500 2048",
+        f"INIT {delta_clk_ns} 2 {t_phys} {init_fence} {current_sha} {tip} clean_free 0 clean_free",
+    ]
+
+    def _sync_clock() -> int:
+        nonlocal t_phys
+        now_rel = max(t_phys, (time.perf_counter_ns() - base_perf) + 10_000_000)
+        dt = now_rel - t_phys
+        if dt > 0:
+            lines.append(f"STEP advance_phys_clock {dt}")
+            t_phys = now_rel
+        return t_phys
+
+    def _sync_fence_to(target_fence: int) -> None:
+        nonlocal model_fence
+        while model_fence < target_fence:
+            lines.append("STEP tick_global_fence")
+            model_fence += 1
+
+    created_specs: List[Any] = []
+    try:
+        cargo_sha = hashlib.sha256((repo / "Cargo.lock").read_bytes()).hexdigest()
+        app_sha = hashlib.sha256((repo / "app.py").read_bytes()).hexdigest()
+
+        # Phase A: Multi-resource manifest OCC + skew-safe coupled worktree merge queue
+        d_m0 = backend.claim_manifest("Cargo.lock", "1", file_sha256=cargo_sha, ttl_sec=30.0)
+        if not d_m0.allowed:
+            raise RuntimeError(f"Trace claim_manifest(0) failed: {d_m0}")
+        clk = _sync_clock()
+        _sync_fence_to(int(d_m0.fencing_token) - 1)
+        lines.append(f"STEP claim_manifest 0 1 {clk} {ttl_ns}")
+        model_fence = int(d_m0.fencing_token)
+
+        d_conflict = backend.claim_manifest("Cargo.lock", "99", file_sha256=cargo_sha, ttl_sec=30.0)
+        if d_conflict.allowed:
+            raise RuntimeError("Trace OCC conflict unexpectedly allowed")
+
+        d_m1 = backend.claim_manifest("app.py", "2", file_sha256=app_sha, ttl_sec=30.0)
+        if not d_m1.allowed:
+            raise RuntimeError(f"Trace claim_manifest(1) failed: {d_m1}")
+        clk = _sync_clock()
+        _sync_fence_to(int(d_m1.fencing_token) - 1)
+        lines.append(f"STEP claim_manifest 1 2 {clk} {ttl_ns}")
+        model_fence = int(d_m1.fencing_token)
+
+        spec1 = create_worktree("trace_wt_1", "feat/trace-1", base_ref="main", project_root=repo, worktree_root=wt_root)
+        created_specs.append(spec1)
+        wt1 = Path(spec1.worktree_path)
+        (wt1 / "Cargo.lock").write_text("version = 3\n[[package]]\nname = \"demo\"\nrev = 2\n", encoding="utf-8")
+        _git(wt1, "add", "Cargo.lock")
+        _git(wt1, "commit", "-m", "trace commit 1")
+
+        res1 = enqueue_and_merge(
+            spec1.branch_name,
+            base_branch="main",
+            owner_cid="1",
+            project_root=repo,
+            worktree_root=wt_root,
+            db_path=db_path,
+            backend=backend,
+            config=cfg,
+            health_provider=hp,
+            coupled_slots=[f"{node_id}:vm_host", f"{node_id}:gpu_train"],
+        )
+        if not res1.ok or not mq_captures:
+            raise RuntimeError(f"Trace merge 1 failed: {res1}")
+        _mq_cid1, mq_tok1 = mq_captures[-1]
+        clk = _sync_clock()
+        _sync_fence_to(mq_tok1 - 1)
+        lines.append(f"STEP acquire_merge_queue 1 {clk} {ttl_ns}")
+        model_fence = mq_tok1
+        current_sha += 1
+        lines.append(f"STEP coupled_merge_commit 0 1 {int(d_m0.fencing_token)} {tip} {current_sha} {clk}")
+        tip += 1
+        lines.append("STEP release_merge_queue 1")
+
+        rel_m0 = backend.release_manifest("Cargo.lock", "1", fencing_token=d_m0.fencing_token)
+        if not rel_m0.get("ok"):
+            raise RuntimeError(f"Trace release_manifest(0) failed: {rel_m0}")
+        lines.append(f"STEP release_manifest 0 1 {int(d_m0.fencing_token)}")
+
+        # Refresh manifest 1 against new SHA before commit 2
+        rel_m1 = backend.release_manifest("app.py", "2", fencing_token=d_m1.fencing_token)
+        if not rel_m1.get("ok"):
+            raise RuntimeError(f"Trace release_manifest(1) failed: {rel_m1}")
+        lines.append(f"STEP release_manifest 1 2 {int(d_m1.fencing_token)}")
+
+        app_sha2 = hashlib.sha256((repo / "app.py").read_bytes()).hexdigest()
+        d_m1b = backend.claim_manifest("app.py", "2", file_sha256=app_sha2, ttl_sec=30.0)
+        if not d_m1b.allowed:
+            raise RuntimeError(f"Trace refresh claim_manifest(1) failed: {d_m1b}")
+        clk = _sync_clock()
+        _sync_fence_to(int(d_m1b.fencing_token) - 1)
+        lines.append(f"STEP claim_manifest 1 2 {clk} {ttl_ns}")
+        model_fence = int(d_m1b.fencing_token)
+
+        spec2 = create_worktree("trace_wt_2", "feat/trace-2", base_ref="main", project_root=repo, worktree_root=wt_root)
+        created_specs.append(spec2)
+        wt2 = Path(spec2.worktree_path)
+        (wt2 / "app.py").write_text("def compute(x: int) -> int:\n    return x + 2\n", encoding="utf-8")
+        _git(wt2, "add", "app.py")
+        _git(wt2, "commit", "-m", "trace commit 2")
+
+        res2 = enqueue_and_merge(
+            spec2.branch_name,
+            base_branch="main",
+            owner_cid="2",
+            project_root=repo,
+            worktree_root=wt_root,
+            db_path=db_path,
+            backend=backend,
+            config=cfg,
+            health_provider=hp,
+            coupled_slots=[f"{node_id}:vm_host", f"{node_id}:gpu_train"],
+        )
+        if not res2.ok or len(mq_captures) < 2:
+            raise RuntimeError(f"Trace merge 2 failed: {res2}")
+        _mq_cid2, mq_tok2 = mq_captures[-1]
+        clk = _sync_clock()
+        _sync_fence_to(mq_tok2 - 1)
+        lines.append(f"STEP acquire_merge_queue 2 {clk} {ttl_ns}")
+        model_fence = mq_tok2
+        current_sha += 1
+        lines.append(f"STEP coupled_merge_commit 1 2 {int(d_m1b.fencing_token)} {tip} {current_sha} {clk}")
+        tip += 1
+        lines.append("STEP release_merge_queue 2")
+
+        rel_m1b = backend.release_manifest("app.py", "2", fencing_token=d_m1b.fencing_token)
+        if not rel_m1b.get("ok"):
+            raise RuntimeError(f"Trace release_manifest(1b) failed: {rel_m1b}")
+        lines.append(f"STEP release_manifest 1 2 {int(d_m1b.fencing_token)}")
+
+        # Phase B: Hierarchical EXCLUSIVE_DRAIN exclusion
+        parent_slot = f"{node_id}:vm_host"
+        child_slot = f"{node_id}:gpu_train"
+        d_drain = backend.try_claim_slot(parent_slot, "drain_owner", mode="EXCLUSIVE_DRAIN", pid=os.getpid(), ttl_sec=30.0)
+        if not d_drain.allowed:
+            raise RuntimeError(f"Trace drain claim failed: {d_drain}")
+        d_ch_blk = backend.try_claim_slot(child_slot, "child_blocked", mode="EXCLUSIVE", pid=os.getpid(), ttl_sec=10.0)
+        if d_ch_blk.allowed:
+            raise RuntimeError("Trace child claim allowed under EXCLUSIVE_DRAIN")
+        _sync_clock()
+        _sync_fence_to(int(d_drain.fencing_token) - 1)
+        lines.append("STEP admit_exclusive_drain")
+        model_fence = int(d_drain.fencing_token)
+
+        rel_drain = backend.release_slot(parent_slot, "drain_owner", fencing_token=d_drain.fencing_token)
+        if not rel_drain.get("ok"):
+            raise RuntimeError(f"Trace drain release failed: {rel_drain}")
+        lines.append("STEP release_exclusive_drain 1 0 16384 1")
+
+        # Phase C: Clean child job -> shared parent release
+        hp.leaked = False
+        d_ch_ok = backend.try_claim_slot(child_slot, "clean_worker", mode="EXCLUSIVE", pid=os.getpid(), ttl_sec=30.0)
+        if not d_ch_ok.allowed:
+            raise RuntimeError(f"Trace clean child claim failed: {d_ch_ok}")
+        clk = _sync_clock()
+        _sync_fence_to(int(d_ch_ok.fencing_token) - 1)
+        lines.append(f"STEP claim_child 0 {clk} {ttl_ns}")
+        model_fence = int(d_ch_ok.fencing_token)
+
+        rel_ch_ok = backend.release_slot(child_slot, "clean_worker", fencing_token=d_ch_ok.fencing_token)
+        if not rel_ch_ok.get("ok"):
+            raise RuntimeError(f"Trace clean child release failed: {rel_ch_ok}")
+        lines.append("STEP release_child 0 1 0 16384 1")
+        lines.append("STEP release_shared_parent")
+
+        # Phase D: Child VRAM leak -> pending taint -> blocked parent clear -> child recovery -> clean parent clear
+        d_ch_fault = backend.try_claim_slot(child_slot, "faulty_worker", mode="EXCLUSIVE", pid=os.getpid(), ttl_sec=30.0)
+        if not d_ch_fault.allowed:
+            raise RuntimeError(f"Trace faulty child claim failed: {d_ch_fault}")
+        clk = _sync_clock()
+        _sync_fence_to(int(d_ch_fault.fencing_token) - 1)
+        lines.append(f"STEP claim_child 0 {clk} {ttl_ns}")
+        model_fence = int(d_ch_fault.fencing_token)
+
+        clean_hc = hp.evaluate_slot_release_health(parent_slot)
+        hp.leaked = True
+        rel_dirty = backend.release_slot(child_slot, "faulty_worker", fencing_token=d_ch_fault.fencing_token)
+        if str(rel_dirty.get("health_state") or "") != "TAINTED_RECOVERY":
+            raise RuntimeError(f"Expected trace child TAINTED_RECOVERY, got {rel_dirty}")
+        lines.append("STEP release_child_dirty_stage_pending 0 1 240000 4096 1")
+        lines.append("STEP reconcile_pending_child 0")
+
+        premature = backend.clear_tainted_slot(parent_slot, "op_cid", health_check=clean_hc)
+        if premature.get("ok"):
+            raise RuntimeError("Trace premature parent clear unexpectedly succeeded")
+        if backend.try_claim_slot(child_slot, "peer_blk", mode="EXCLUSIVE", ttl_sec=10.0).allowed:
+            raise RuntimeError("Trace child claim allowed while tainted")
+        if backend.try_claim_slot(parent_slot, "drain_blk", mode="EXCLUSIVE_DRAIN", ttl_sec=10.0).allowed:
+            raise RuntimeError("Trace drain claim allowed while tainted")
+
+        hp.leaked = False
+        clr_ch = backend.clear_tainted_slot(child_slot, "op_cid")
+        if not clr_ch.get("ok"):
+            raise RuntimeError(f"Trace child clear failed: {clr_ch}")
+        lines.append("STEP recover_tainted_child 0 1 0 16384 1")
+
+        clr_par = backend.clear_tainted_slot(parent_slot, "op_cid")
+        if not clr_par.get("ok"):
+            raise RuntimeError(f"Trace parent clear failed: {clr_par}")
+        lines.append("STEP clear_parent_taint 1 0 16384 1")
+        lines.append(f"EXPECT_STATE {t_phys} {model_fence} {current_sha} {tip} clean_free 0")
+        return lines
+    finally:
+        backend.try_claim_slot = orig_try_claim  # type: ignore[method-assign]
+        backend.wait_slot = orig_wait_slot  # type: ignore[method-assign]
+        for spec in created_specs:
+            cleanup_worktree(spec.worktree_path, project_root=repo, force=True)
+        if hasattr(backend, "close"):
+            backend.close()
+
+
+def run_axis4_fault_containment(work_dir: Path, *, quick: bool = False) -> Dict[str, Any]:
+    """Axis 4: Measure TAINTED_RECOVERY fault-injection containment vs executed unguarded control."""
+    from conv_mesh.config import ConvMeshConfig
+    from conv_mesh.health import NeutralHealthProvider
+    from conv_mesh.sqlite_backend import SqliteLocalBackend
+
     subsequent_workers = 4 if quick else 8
 
     # Guarded arm
     repo = _init_temp_git_repo(work_dir / "axis4_repo")
     db_path = work_dir / "axis4_mesh.db"
     cfg = ConvMeshConfig(node_id="gpu0", health_gated_slots=frozenset({"gpu_train"}))
-    hp = _SimulatedVramLeakProvider(config=cfg)
+    hp = _make_vram_leak_provider(cfg)
     backend = SqliteLocalBackend(db_path=db_path, project_root=repo, config=cfg, health_provider=hp)
 
     hp.leaked = False
@@ -1020,10 +1535,25 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
             f"({a4['unguarded_containment_pct']}% executed control) |"
         ),
     ]
+    a2e = report.get("axis2e_nats_jetstream")
+    if isinstance(a2e, dict):
+        lines.append(
+            f"| 2e. Live NATS JetStream | KV slot (n={a2e['slot_claim_release_n']}) / Taint (n={a2e['writeahead_taint_reconcile_n']}) / OCC ({a2e['occ_concurrent_waves']}x{a2e['occ_workers_per_wave']}) | "
+            f"Slot {a2e['slot_claim_release_median_ms']} ms; Taint {a2e['writeahead_taint_reconcile_median_ms']} ms "
+            f"(parent clear rejected {a2e['parent_clear_rejected_while_child_tainted']}/{a2e['writeahead_taint_reconcile_n']}); "
+            f"OCC {a2e['occ_wave_median_ms']} ms ({a2e['occ_split_brain_events']} split-brain) | "
+            f"Offline SQLite single-node |"
+        )
     return "\n".join(lines)
 
 
-def run_all_benchmarks(*, quick: bool = False, work_dir: Optional[Path] = None) -> Dict[str, Any]:
+def run_all_benchmarks(
+    *,
+    quick: bool = False,
+    work_dir: Optional[Path] = None,
+    nats_url: Optional[str] = None,
+    emit_trace_file: Optional[Path] = None,
+) -> Dict[str, Any]:
     created_tmp = work_dir is None
     eff_work = (
         Path(work_dir).expanduser().resolve()
@@ -1032,6 +1562,7 @@ def run_all_benchmarks(*, quick: bool = False, work_dir: Optional[Path] = None) 
     )
     eff_work.mkdir(parents=True, exist_ok=True)
     saved_env = os.environ.copy()
+    eff_nats = str(nats_url or "").strip()
     try:
         os.environ["CONV_MESH_ENABLE_A2A_BRIDGE"] = "0"
         os.environ["CONV_MESH_ENABLE_SYMBOL_ADVISORY"] = "0"
@@ -1040,6 +1571,21 @@ def run_all_benchmarks(*, quick: bool = False, work_dir: Optional[Path] = None) 
         a2 = run_axis2_concurrency_scaling(eff_work / "a2", quick=quick)
         a3 = run_axis3_kv_cache_preservation(eff_work / "a3", quick=quick)
         a4 = run_axis4_fault_containment(eff_work / "a4", quick=quick)
+        a2e = (
+            run_axis2e_nats_jetstream(eff_work / "a2e", nats_url=eff_nats, quick=quick)
+            if eff_nats
+            else None
+        )
+        trace_lines: Optional[List[str]] = None
+        if emit_trace_file is not None:
+            trace_lines = capture_live_coupled_trace(
+                eff_work / "trace",
+                nats_url=(eff_nats if eff_nats else None),
+            )
+            trace_p = Path(emit_trace_file).expanduser().resolve()
+            trace_p.parent.mkdir(parents=True, exist_ok=True)
+            trace_p.write_text("\n".join(trace_lines) + "\n", encoding="utf-8", newline="\n")
+
         total_sec = round((time.perf_counter_ns() - t_start) / 1e9, 3)
 
         report: Dict[str, Any] = {
@@ -1054,6 +1600,10 @@ def run_all_benchmarks(*, quick: bool = False, work_dir: Optional[Path] = None) 
             "axis3_kv_cache_preservation": a3,
             "axis4_fault_containment": a4,
         }
+        if a2e is not None:
+            report["axis2e_nats_jetstream"] = a2e
+        if trace_lines is not None:
+            report["live_trace_steps"] = sum(1 for ln in trace_lines if ln.startswith("STEP "))
         report["markdown_table"] = format_markdown_summary(report)
         return report
     finally:
@@ -1066,14 +1616,18 @@ def run_all_benchmarks(*, quick: bool = False, work_dir: Optional[Path] = None) 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run conv-mesh 4-axis reproducible benchmarks.")
     parser.add_argument("--quick", action="store_true", help="Fast smoke profile for CI.")
-    parser.add_argument("--out-json", default="", help="Optional path to write JSON results.")
+    parser.add_argument("--out", "--out-json", dest="out_json", default="", help="Optional path to write JSON results.")
     parser.add_argument("--markdown", action="store_true", help="Print Markdown summary table instead of JSON.")
     parser.add_argument("--work-dir", default="", help="Optional scratch directory (cleaned up if omitted).")
+    parser.add_argument("--nats-url", default="", help="Optional live NATS JetStream URL for Axis 2e.")
+    parser.add_argument("--emit-trace-file", default="", help="Optional path to write live TraceMonitorMain trace.")
     ns = parser.parse_args(list(argv) if argv is not None else None)
 
     report = run_all_benchmarks(
         quick=bool(ns.quick),
         work_dir=Path(ns.work_dir) if ns.work_dir else None,
+        nats_url=ns.nats_url or None,
+        emit_trace_file=Path(ns.emit_trace_file) if ns.emit_trace_file else None,
     )
     if ns.out_json:
         out_p = Path(ns.out_json).expanduser().resolve()

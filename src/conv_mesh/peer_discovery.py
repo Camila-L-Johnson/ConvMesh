@@ -199,8 +199,10 @@ def _read_local_mesh_peer_stats_ro(
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
         if "file_leases" in tables:
+            fl_cols = {str(c[1]) for c in conn.execute("PRAGMA table_info(file_leases)").fetchall()}
+            fl_parent_sel = ", parent_run_id" if "parent_run_id" in fl_cols else ""
             for r in conn.execute(
-                "SELECT owner_cid, worktree_id, canonical_rel_path, intent_summary, acquired_ns "
+                f"SELECT owner_cid, worktree_id, canonical_rel_path, intent_summary, acquired_ns{fl_parent_sel} "
                 "FROM file_leases WHERE expires_ns > ? ORDER BY acquired_ns DESC",
                 (now_ns,),
             ).fetchall():
@@ -217,6 +219,7 @@ def _read_local_mesh_peer_stats_ro(
                         "last_file": "",
                         "last_slot": "",
                         "last_intent": "",
+                        "parent_cid": "",
                     },
                 )
                 entry["file_leases"] = int(entry["file_leases"]) + 1
@@ -228,9 +231,15 @@ def _read_local_mesh_peer_stats_ro(
                     entry["last_file"] = str(r["canonical_rel_path"] or "").strip()
                 if not entry["last_intent"]:
                     entry["last_intent"] = str(r["intent_summary"] or "").strip()
+                if fl_parent_sel and not entry["parent_cid"]:
+                    raw_pr = str(r["parent_run_id"] or "").strip()
+                    if _is_parent_cid_token(raw_pr, cid):
+                        entry["parent_cid"] = raw_pr
         if slots_table in tables:
+            sl_cols = {str(c[1]) for c in conn.execute(f"PRAGMA table_info({slots_table})").fetchall()}
+            sl_parent_sel = ", parent_run_id" if "parent_run_id" in sl_cols else ""
             for r in conn.execute(
-                f"SELECT owner_cid, slot_key, intent_summary, heartbeat_ns "
+                f"SELECT owner_cid, slot_key, intent_summary, heartbeat_ns{sl_parent_sel} "
                 f"FROM {slots_table} WHERE owner_cid != '' AND owner_cid != 'SHARED_PARENT' "
                 "AND expires_ns > ? ORDER BY heartbeat_ns DESC",
                 (now_ns,),
@@ -248,6 +257,7 @@ def _read_local_mesh_peer_stats_ro(
                         "last_file": "",
                         "last_slot": "",
                         "last_intent": "",
+                        "parent_cid": "",
                     },
                 )
                 entry["compute_leases"] = int(entry["compute_leases"]) + 1
@@ -258,6 +268,10 @@ def _read_local_mesh_peer_stats_ro(
                     entry["last_slot"] = str(r["slot_key"] or "").strip()
                 if not entry["last_intent"]:
                     entry["last_intent"] = str(r["intent_summary"] or "").strip()
+                if sl_parent_sel and not entry["parent_cid"]:
+                    raw_pr = str(r["parent_run_id"] or "").strip()
+                    if _is_parent_cid_token(raw_pr, cid):
+                        entry["parent_cid"] = raw_pr
     except Exception:
         pass
     finally:
@@ -343,31 +357,91 @@ def _derive_peer_label(st: Dict[str, Any]) -> str:
     return raw_lbl.encode("ascii", errors="ignore").decode("ascii")[:64]
 
 
+def _is_parent_cid_token(parent_cid: str, child_cid: str) -> bool:
+    clean_p = str(parent_cid or "").strip()
+    clean_c = str(child_cid or "").strip()
+    if not clean_p or clean_p.upper() == "SHARED_PARENT":
+        return False
+    if clean_p.lower() == clean_c.lower():
+        return False
+    low = clean_p.lower()
+    if low.startswith(("run_", "bench_", "wave_", "job_", "batch_", "smoke_")):
+        return False
+    return True
+
+
 def _build_fallback_peers(local_stats: Dict[str, Dict[str, Any]], now_ns: int) -> List[Dict[str, Any]]:
     recent_cutoff = now_ns - int(600 * 1_000_000_000)
     peers: List[Dict[str, Any]] = []
+    promoted_roots: Dict[str, Dict[str, Any]] = {}
     for cid, st in sorted(local_stats.items(), key=lambda kv: (-int(kv[1].get("last_seen_ns", 0)), kv[0])):
         fl = int(st.get("file_leases", 0))
         cl = int(st.get("compute_leases", 0))
         last_ns = int(st.get("last_seen_ns", 0))
         active = (fl + cl > 0) or (last_ns >= recent_cutoff)
+        raw_parent = str(st.get("parent_cid") or "").strip()
+        is_child = _is_parent_cid_token(raw_parent, cid)
+        if is_child:
+            peer_class = "CHILD_AGENT"
+            parent_cid = raw_parent
+            root_cid = raw_parent
+            pr_entry = promoted_roots.setdefault(
+                raw_parent,
+                {"active": False, "last_seen_ns": 0, "child_sample": cid, "slot": str(st.get("last_slot") or "")},
+            )
+            if active:
+                pr_entry["active"] = True
+            if last_ns > int(pr_entry["last_seen_ns"]):
+                pr_entry["last_seen_ns"] = last_ns
+        else:
+            peer_class = "ACTIVE_TOP_LEVEL" if active else "IDLE_TOP_LEVEL"
+            parent_cid = ""
+            root_cid = cid
         peers.append(
             {
                 "cid": cid,
                 "title": "",
                 "label": _derive_peer_label(st),
-                "peer_class": "ACTIVE_TOP_LEVEL" if active else "IDLE_TOP_LEVEL",
+                "peer_class": peer_class,
                 "run_state": "RUN_STATE_RUNNING" if active else "RUN_STATE_IDLE",
                 "is_running": active,
                 "is_archived": False,
-                "parent_cid": "",
-                "root_cid": cid,
+                "parent_cid": parent_cid,
+                "root_cid": root_cid,
                 "active_file_leases": fl,
                 "active_compute_leases": cl,
                 "last_seen_ns": last_ns,
                 "source": "FALLBACK_LOCAL_RO",
             }
         )
+    existing_cids = {str(p["cid"]).lower() for p in peers}
+    for root_cid, info in sorted(promoted_roots.items(), key=lambda kv: (-int(kv[1]["last_seen_ns"]), kv[0])):
+        if root_cid.lower() in existing_cids:
+            continue
+        r_active = bool(info["active"])
+        child_short = str(info["child_sample"])[:8]
+        slot_tag = str(info.get("slot") or "")
+        short_slot = slot_tag.split(":", 1)[-1] if ":" in slot_tag else slot_tag
+        lbl = f"root of {child_short} [{short_slot}]" if short_slot else f"root of {child_short}"
+        peers.append(
+            {
+                "cid": root_cid,
+                "title": "",
+                "label": lbl.encode("ascii", errors="ignore").decode("ascii")[:64],
+                "peer_class": "ACTIVE_TOP_LEVEL" if r_active else "IDLE_TOP_LEVEL",
+                "run_state": "RUN_STATE_RUNNING" if r_active else "RUN_STATE_IDLE",
+                "is_running": r_active,
+                "is_archived": False,
+                "parent_cid": "",
+                "root_cid": root_cid,
+                "active_file_leases": 0,
+                "active_compute_leases": 0,
+                "last_seen_ns": int(info["last_seen_ns"]),
+                "source": "FALLBACK_LOCAL_RO",
+            }
+        )
+    rank = {"ACTIVE_TOP_LEVEL": 0, "IDLE_TOP_LEVEL": 1, "CHILD_AGENT": 2, "ARCHIVED": 3}
+    peers.sort(key=lambda p: (rank.get(str(p.get("peer_class")), 9), -int(p.get("last_seen_ns", 0)), str(p.get("cid", ""))))
     return peers
 
 

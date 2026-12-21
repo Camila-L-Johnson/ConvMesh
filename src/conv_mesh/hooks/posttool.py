@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -12,7 +13,9 @@ if TYPE_CHECKING:
     from conv_mesh.config import ConvMeshConfig
 
 from conv_mesh.hooks.pretool import (
+    _apply_fast_wal_no_ckpt,
     _ensure_full_config,
+    _fast_resolve_path,
     _fast_worktree_id,
     _get_cached_backend,
     _get_git_info_cached,
@@ -25,9 +28,14 @@ from conv_mesh.hooks.pretool import (
     is_lease_mesh_enabled,
 )
 from conv_mesh.hooks.wire_adapter import is_command_tool, is_file_edit_tool, normalize_hook_input
-from conv_mesh.paths import _is_hard_exclusive_manifest
+from conv_mesh.paths import (
+    _is_hard_exclusive_manifest,
+    compute_file_sha256 as _compute_file_sha256,
+    resolve_disk_target as _resolve_disk_target,
+)
 
 _PRESERVE_MCP_REMAINING_NS = 60_000_000_000
+_CREATE_OR_OVERWRITE_TOOLS = frozenset({"write_file", "write_to_file", "write", "create_file", "write_file_content"})
 _SQLITE_INT64_MAX = (1 << 63) - 1
 _POSTTOOL_CACHE: Dict[Tuple[str, str], Any] = {}
 
@@ -91,18 +99,20 @@ def _release_hook_slot_safe(
 
     tok = int(slot_row.get("fencing_token") or 0)
     short_slot = norm_slot.split(":", 1)[1].strip().lower() if ":" in norm_slot else norm_slot.strip().lower()
-    gated = (
-        set(getattr(backend, "release_health_gated_slots", None) or ())
+    rel_gated_attr = getattr(backend, "release_health_gated_slots", None)
+    taint_gated = (
+        set(rel_gated_attr or ())
         | set(getattr(backend, "health_gated_slots", None) or ())
         | set(getattr(backend, "_health_gated_slots", None) or ())
     )
     for cfg_obj in (getattr(backend, "config", None), config):
         if cfg_obj is not None:
-            gated |= set(getattr(cfg_obj, "health_gated_slots", None) or ())
-    taint_reason = "HOOK_COMMAND_ERROR" if (has_error and short_slot in gated) else ""
+            taint_gated |= set(getattr(cfg_obj, "health_gated_slots", None) or ())
+    probe_gated = set(rel_gated_attr) if rel_gated_attr is not None else taint_gated
+    taint_reason = "HOOK_COMMAND_ERROR" if (has_error and short_slot in taint_gated) else ""
     eff_hp = getattr(backend, "health_provider", None) or health_provider
     eff_probe: Optional[Callable[..., Any]] = None
-    if short_slot in gated and (not taint_reason) and eff_hp is not None and hasattr(eff_hp, "evaluate_slot_release_health"):
+    if short_slot in probe_gated and (not taint_reason) and eff_hp is not None and hasattr(eff_hp, "evaluate_slot_release_health"):
         def _lazy_posttool_probe(
             *,
             acquired_ns: int = 0,
@@ -157,6 +167,40 @@ def _release_hook_slot_safe(
             return backend.release_slot(norm_slot, cid)
 
 
+def _release_hook_manifest_safe(
+    backend: Any,
+    manifest_rel: str,
+    cid: str,
+) -> Dict[str, Any]:
+    clean_rel = str(manifest_rel or "").strip()
+    if not clean_rel or not cid:
+        return {"ok": True, "action": "skipped_empty"}
+    try:
+        snap = backend.status_snapshot()
+    except Exception:
+        return {"ok": False, "action": "status_error"}
+    norm_target = clean_rel.replace("\\", "/").lower()
+    matched_row: Optional[Dict[str, Any]] = None
+    for row in (snap.get("manifests") or ()) if isinstance(snap, dict) else ():
+        if not isinstance(row, dict):
+            continue
+        r_path = str(row.get("canonical_rel_path") or "").replace("\\", "/").lower()
+        if r_path == norm_target:
+            matched_row = row
+            break
+    if matched_row is None:
+        return {"ok": True, "action": "already_free"}
+    if str(matched_row.get("owner_cid") or "") != cid:
+        return {"ok": True, "action": "skipped_not_owner"}
+    intent = str(matched_row.get("intent_summary") or "")
+    if not intent.startswith("[hook]"):
+        return {"ok": True, "action": "preserved_explicit_mcp_claim"}
+    try:
+        return backend.release_manifest(clean_rel, cid)
+    except Exception:
+        return {"ok": False, "action": "release_error"}
+
+
 def _fast_sqlite_refresh_or_release(
     db_path: Path,
     worktree_id: str,
@@ -167,11 +211,8 @@ def _fast_sqlite_refresh_or_release(
     auto_rel: bool,
     project_root: Path,
     config: ConvMeshConfig,
+    hydrate_empty_sha: bool = True,
 ) -> bool:
-    if not db_path.is_file():
-        return True
-    import sqlite3
-
     cur_ns = time.time_ns()
     norm_items: List[Tuple[str, str, bool]] = []
     for tf in repo_files:
@@ -180,34 +221,54 @@ def _fast_sqlite_refresh_or_release(
             norm_items.append((tf, rel, _is_hard_exclusive_manifest(rel, config.effective_manifests)))
     if not norm_items:
         return True
+
+    from conv_mesh.sqlite_backend import _validate_ttl_ns
+
+    eff_skew = getattr(config, "max_clock_skew_sec", 0.0)
+    eff_min_ttl = getattr(config, "min_ttl_sec", 0.0)
+    validated_ttl_ns: Dict[bool, int] = {}
+    for _tf, _rel, is_m in norm_items:
+        should_rel = explicit_rel or (auto_rel and not is_m)
+        if not should_rel and is_m not in validated_ttl_ns:
+            eff_ttl = config.manifest_ttl_sec if is_m else config.advisory_file_ttl_sec
+            ttl_ok, eff_ttl_ns, _ttl_err = _validate_ttl_ns(
+                eff_ttl,
+                max_clock_skew_sec=eff_skew,
+                min_ttl_sec=eff_min_ttl,
+            )
+            if not ttl_ok:
+                return False
+            validated_ttl_ns[is_m] = eff_ttl_ns
+
+    if not db_path.is_file():
+        return True
     any_manifest = any(is_m for _tf, _rel, is_m in norm_items)
+
+    sqlite3 = sys.modules.get("sqlite3")
+    if sqlite3 is None:
+        import _sqlite3 as sqlite3  # type: ignore[no-redef]
     precomputed_shas: Dict[str, str] = {}
     if any_manifest and not explicit_rel:
-        from conv_mesh.sqlite_backend import _compute_file_sha256, _resolve_disk_target
-
         for tf, rel, is_m in norm_items:
             if is_m:
                 dt = _resolve_disk_target(tf, rel, project_root, enforce_root=True)
                 sha_val = _compute_file_sha256(dt) if dt is not None else ""
                 if sha_val:
                     precomputed_shas[rel] = sha_val
-    conn: Optional[sqlite3.Connection] = None
+    conn: Any = None
     eff_timeout = 5.0 if (any_manifest or explicit_rel or auto_rel) else 0.35
     eff_busy_ms = 5000 if (any_manifest or explicit_rel or auto_rel) else 250
     try:
+        conn = sqlite3.connect(str(db_path), timeout=eff_timeout, isolation_level=None)
+        _apply_fast_wal_no_ckpt(sqlite3, conn)
         if (not any_manifest) and (not explicit_rel) and (not auto_rel):
             # Read-only TTL refresh hysteresis: skip SQLite write lock when advisory lease is still fresh (>= 75% TTL)
-            min_rem_ns = max(1, int(float(config.advisory_file_ttl_sec) * 0.75 * 1e9))
-            ro_conn: Optional[sqlite3.Connection] = None
+            min_rem_ns = max(1, (validated_ttl_ns[False] * 3) // 4)
             try:
-                from urllib.parse import quote as _url_quote
-
-                ro_uri = f"file:{_url_quote(db_path.as_posix(), safe='/:')}?mode=ro"
-                ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=0.2, isolation_level=None)
-                ro_conn.execute("PRAGMA busy_timeout=150;")
+                conn.execute("PRAGMA busy_timeout=150;")
                 placeholders = ",".join("?" for _ in norm_items)
                 rels = [rel for _tf, rel, _is_m in norm_items]
-                rows_ro = ro_conn.execute(
+                rows_ro = conn.execute(
                     f"SELECT canonical_rel_path, owner_cid, expires_ns, file_sha256 FROM file_leases "
                     f"WHERE worktree_id = ? AND canonical_rel_path IN ({placeholders})",
                     (worktree_id, *rels),
@@ -220,22 +281,14 @@ def _fast_sqlite_refresh_or_release(
                         continue
                     r_owner, r_exp, r_sha = info
                     # Hydrate empty file_sha256 once for newly created files while preserving >=75% TTL hysteresis
-                    if r_owner == owner_cid and ((r_exp - cur_ns) < min_rem_ns or not r_sha):
+                    if r_owner == owner_cid and ((r_exp - cur_ns) < min_rem_ns or (hydrate_empty_sha and not r_sha)):
                         needs_write = True
                         break
                 if not needs_write:
                     return True
             except sqlite3.Error:
                 pass
-            finally:
-                if ro_conn is not None:
-                    try:
-                        ro_conn.close()
-                    except sqlite3.Error:
-                        pass
 
-        conn = sqlite3.connect(str(db_path), timeout=eff_timeout, isolation_level=None)
-        conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={eff_busy_ms};")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("BEGIN IMMEDIATE")
@@ -245,7 +298,7 @@ def _fast_sqlite_refresh_or_release(
                 "SELECT owner_cid, file_sha256 FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",
                 (worktree_id, rel),
             ).fetchone()
-            if row is None or str(row["owner_cid"]) != owner_cid:
+            if row is None or str(row[0]) != owner_cid:
                 continue
             if should_release:
                 conn.execute(
@@ -253,19 +306,13 @@ def _fast_sqlite_refresh_or_release(
                     (worktree_id, rel, owner_cid),
                 )
             else:
-                eff_ttl = config.manifest_ttl_sec if is_manifest else config.advisory_file_ttl_sec
-                exp_ns = min(_SQLITE_INT64_MAX, cur_ns + max(1, int(float(eff_ttl) * 1e9)))
-                existing_sha = str(row["file_sha256"] or "").strip()
+                exp_ns = min(_SQLITE_INT64_MAX, cur_ns + validated_ttl_ns[is_manifest])
+                existing_sha = str(row[1] or "").strip()
                 if is_manifest:
                     new_sha = precomputed_shas.get(rel, "")
-                elif not existing_sha:
-                    from conv_mesh.sqlite_backend import (
-                        _compute_file_sha256 as _post_sha256,
-                        _resolve_disk_target as _post_resolve_disk,
-                    )
-
-                    dt = _post_resolve_disk(_tf, rel, project_root, enforce_root=True)
-                    new_sha = _post_sha256(dt) if dt is not None else ""
+                elif hydrate_empty_sha and not existing_sha:
+                    dt = _resolve_disk_target(_tf, rel, project_root, enforce_root=True)
+                    new_sha = _compute_file_sha256(dt) if dt is not None else ""
                 else:
                     new_sha = ""
                 if new_sha:
@@ -405,7 +452,7 @@ def handle_post_tool_use(
         return {}
 
     if project_root is not None:
-        eff_root = Path(project_root).expanduser().resolve()
+        eff_root = _fast_resolve_path(project_root)
     else:
         primary = target_files[0] if target_files else ""
         eff_root = _resolve_workspace_cached(
@@ -418,12 +465,13 @@ def handle_post_tool_use(
     eff_lease_enabled = is_lease_mesh_enabled() if lease_mesh_enabled is None else bool(lease_mesh_enabled)
 
     if is_cmd:
-        if not eff_cfg.command_rules or not eff_lease_enabled:
+        if not eff_lease_enabled:
             return {}
-        from conv_mesh.hooks.shell_parser import match_command_rules
+        from conv_mesh.hooks.shell_parser import infer_command_manifests, match_command_rules
 
-        matched_rules = match_command_rules(command_line, eff_cfg.command_rules)
-        if not matched_rules:
+        matched_rules = match_command_rules(command_line, eff_cfg.command_rules) if eff_cfg.command_rules else []
+        inferred_manifests = infer_command_manifests(command_line, matched_rules, eff_root)
+        if not matched_rules and not inferred_manifests:
             return {}
         eff_cfg = _ensure_full_config(eff_root, eff_cfg)
         eff_hp = health_provider
@@ -434,7 +482,7 @@ def handle_post_tool_use(
                 eff_hp = create_default_health_provider(config=eff_cfg)
             except Exception:
                 eff_hp = None
-        eff_db = Path(db_path).resolve() if db_path is not None else _resolve_db_cached(eff_root, eff_cfg)
+        eff_db = _fast_resolve_path(db_path) if db_path is not None else _resolve_db_cached(eff_root, eff_cfg)
         if backend is not None:
             eff_backend = backend
         elif backend_factory is not None:
@@ -455,6 +503,8 @@ def handle_post_tool_use(
                 health_provider=eff_hp,
                 config=eff_cfg,
             )
+        for rel_m in inferred_manifests:
+            _release_hook_manifest_safe(eff_backend, rel_m, cid)
         return {}
 
     repo_targets = [tf for tf in target_files if not _is_ephemeral_fast(tf, eff_root)]
@@ -502,8 +552,9 @@ def handle_post_tool_use(
                 ctx_parts.append(add_ctx)
 
     if not has_error and eff_lease_enabled:
-        eff_db = Path(db_path).resolve() if db_path is not None else _resolve_db_cached(eff_root, eff_cfg)
+        eff_db = _fast_resolve_path(db_path) if db_path is not None else _resolve_db_cached(eff_root, eff_cfg)
         auto_rel = bool(eff_cfg.auto_release_advisory_on_posttool) and not violations
+        hydrate_sha = str(tool_name or "").strip().lower() in _CREATE_OR_OVERWRITE_TOOLS
         handled = False
         if _is_sqlite_fast_eligible(backend, eff_cfg):
             wt_id = _fast_worktree_id(eff_root)
@@ -516,6 +567,7 @@ def handle_post_tool_use(
                 auto_rel=auto_rel,
                 project_root=eff_root,
                 config=eff_cfg,
+                hydrate_empty_sha=hydrate_sha,
             )
         if not handled:
             eff_cfg = _ensure_full_config(eff_root, eff_cfg)

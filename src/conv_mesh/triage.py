@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from conv_mesh.diag import (
     DIAG_SCHEMA_VERSION,
@@ -87,6 +88,7 @@ def replay_protocol_trace(protocol_events: Sequence[Mapping[str, Any]]) -> Dict[
     violations: List[Dict[str, Any]] = []
     manifest_owners: Dict[str, str] = {}
     tainted_resources: Set[str] = set()
+    tainted_children_by_parent: Dict[str, Set[str]] = {}
     active_drains: Set[str] = set()
     active_children_by_parent: Dict[str, Set[str]] = {}
     max_fence_by_resource: Dict[str, int] = {}
@@ -207,8 +209,13 @@ def replay_protocol_trace(protocol_events: Sequence[Mapping[str, Any]]) -> Dict[
         if res_id:
             if op == "taint" or (op == "release" and "TAINTED" in reason):
                 tainted_resources.add(res_id)
+                parent_ref = str(ev.get("parent_resource_id") or "")
+                if parent_ref:
+                    tainted_children_by_parent.setdefault(parent_ref, set()).add(res_id)
             elif op == "clear_taint" and decision == "allow":
-                if active_children_by_parent.get(res_id):
+                has_active_children = bool(active_children_by_parent.get(res_id))
+                has_tainted_children = bool(tainted_children_by_parent.get(res_id))
+                if has_active_children:
                     violations.append(
                         {
                             "property": "thm5_health_gated_tainted_recovery",
@@ -217,8 +224,22 @@ def replay_protocol_trace(protocol_events: Sequence[Mapping[str, Any]]) -> Dict[
                             "detail": f"clear_taint admitted on {res_id} while child slots remained active",
                         }
                     )
-                else:
+                if has_tainted_children:
+                    violations.append(
+                        {
+                            "property": "thm5c_multichild_taint_set_clear_completeness",
+                            "seq": seq,
+                            "resource_id": res_id,
+                            "detail": f"clear_taint admitted on {res_id} while child slots remained tainted: {sorted(tainted_children_by_parent[res_id])}",
+                        }
+                    )
+                if not has_active_children and not has_tainted_children:
                     tainted_resources.discard(res_id)
+                    parent_ref = str(ev.get("parent_resource_id") or "")
+                    if parent_ref and parent_ref in tainted_children_by_parent:
+                        tainted_children_by_parent[parent_ref].discard(res_id)
+                    for child_set in tainted_children_by_parent.values():
+                        child_set.discard(res_id)
             elif op in ("claim", "child_claim", "drain_claim") and decision == "allow":
                 parent_ref = str(ev.get("parent_resource_id") or "")
                 if res_id in tainted_resources or (op == "child_claim" and parent_ref and parent_ref in tainted_resources):
@@ -461,6 +482,85 @@ def classify_bundle(
     }
 
 
+from conv_mesh.diag import (
+    MAX_BUNDLE_BYTES as _DIAG_MAX_BUNDLE_BYTES,
+    _POSIX_HOME_RE as _DIAG_POSIX_HOME_RE,
+    _SOURCE_SNIPPET_KEYS as _DIAG_SOURCE_SNIPPET_KEYS,
+    _TYPE_SKELETON_LEAF_VALUES as _DIAG_TYPE_SKELETON_LEAF_VALUES,
+    _UNC_PATH_RE as _DIAG_UNC_PATH_RE,
+    _WIN_DRIVE_RE as _DIAG_WIN_DRIVE_RE,
+)
+
+_FORBIDDEN_DIAG_CODE_KEYS = frozenset(
+    set(_DIAG_SOURCE_SNIPPET_KEYS) | {"prompt", "raw_code", "old_str", "new_str"}
+)
+_SECRET_LEAK_RE = re.compile(
+    r"(?:BEGIN [A-Z ]*PRIVATE KEY|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|"
+    r"sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|A(?:KIA|SIA)[0-9A-Z]{16}|"
+    r"Bearer\s+[A-Za-z0-9._-]{20,}|nats://[^/\s:@]+:[^/\s@]+@)",
+    re.IGNORECASE,
+)
+
+
+def _scan_text_leaks(text: str) -> Optional[str]:
+    if _DIAG_WIN_DRIVE_RE.search(text):
+        return "WINDOWS_DRIVE_PATH_LEAK"
+    if _DIAG_POSIX_HOME_RE.search(text):
+        return "POSIX_HOME_PATH_LEAK"
+    if _DIAG_UNC_PATH_RE.search(text):
+        return "UNC_PATH_LEAK"
+    if _SECRET_LEAK_RE.search(text):
+        return "SECRET_OR_CREDENTIAL_LEAK"
+    return None
+
+
+def _independent_privacy_audit(bundle: Mapping[str, Any]) -> Dict[str, Any]:
+    """Independently verify zero-code, zero-secret, zero-path, and size cap without trusting self_audit_passed."""
+    findings: List[str] = []
+    try:
+        encoded = json.dumps(bundle, sort_keys=True, allow_nan=False).encode("utf-8")
+        size_bytes = len(encoded)
+    except (TypeError, ValueError) as exc:
+        return {"passed": False, "size_bytes": -1, "findings": [f"INVALID_JSON_PAYLOAD:{exc}"]}
+    if size_bytes > _DIAG_MAX_BUNDLE_BYTES:
+        findings.append(f"BUNDLE_EXCEEDS_MAX_BYTES:{size_bytes}")
+
+    def _is_valid_type_skeleton_leaf(path_parts: Tuple[str, ...], val: Any) -> bool:
+        return (
+            len(path_parts) >= 4
+            and path_parts[0] == "wire_skeletons"
+            and path_parts[2] == "key_type_tree"
+            and isinstance(val, str)
+            and val in _DIAG_TYPE_SKELETON_LEAF_VALUES
+        )
+
+    def _walk(obj: Any, path_parts: Tuple[str, ...]) -> None:
+        if len(findings) >= 16:
+            return
+        path_str = "$" + "".join(f"[{p}]" if p.isdigit() else f".{p}" for p in path_parts)
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                ks = str(k)
+                child_parts = path_parts + (ks,)
+                # Scan dict keys for embedded secrets/paths as well as values
+                key_leak = _scan_text_leaks(ks)
+                if key_leak is not None:
+                    findings.append(f"{key_leak}:KEY:{path_str}.{ks[:24]}")
+                if ks.lower() in _FORBIDDEN_DIAG_CODE_KEYS and not _is_valid_type_skeleton_leaf(child_parts, v):
+                    findings.append(f"FORBIDDEN_CODE_KEY:{path_str}.{ks}")
+                _walk(v, child_parts)
+        elif isinstance(obj, (list, tuple)):
+            for idx, item in enumerate(obj):
+                _walk(item, path_parts + (str(idx),))
+        elif isinstance(obj, str):
+            val_leak = _scan_text_leaks(obj)
+            if val_leak is not None:
+                findings.append(f"{val_leak}:{path_str}")
+
+    _walk(bundle, ())
+    return {"passed": len(findings) == 0, "size_bytes": size_bytes, "findings": findings}
+
+
 def triage_bundle_dict(bundle: Any) -> Dict[str, Any]:
     """Validate and triage a parsed conv-mesh-diag/v1 dictionary strictly offline."""
     if not isinstance(bundle, Mapping):
@@ -481,7 +581,9 @@ def triage_bundle_dict(bundle: Any) -> Dict[str, Any]:
     if pa is not None and not isinstance(pa, Mapping):
         return {"ok": False, "reason": "INVALID_FIELD_TYPE:privacy_audit"}
     pa_map: Mapping[str, Any] = pa if isinstance(pa, Mapping) else {}
-    privacy_ok = bool(pa_map.get("self_audit_passed", False))
+    claimed_privacy_ok = bool(pa_map.get("self_audit_passed", False))
+    indep_privacy = _independent_privacy_audit(bundle)
+    privacy_ok = bool(claimed_privacy_ok and indep_privacy["passed"])
 
     wire_skeletons = _safe_list_or_none(bundle.get("wire_skeletons"))
     if wire_skeletons is None:
@@ -512,6 +614,7 @@ def triage_bundle_dict(bundle: Any) -> Dict[str, Any]:
         "schema": schema,
         "redact_mode": redact_mode[:32],
         "privacy_self_audit_passed": privacy_ok,
+        "independent_privacy_audit": indep_privacy,
         "bug_fingerprint": provided_fp or expected_fp,
         "expected_fingerprint": expected_fp,
         "fingerprint_match": fp_match,

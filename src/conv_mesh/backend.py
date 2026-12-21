@@ -366,6 +366,7 @@ class MeshBackend(Protocol):
         pid: int = 0,
         ttl_sec: float = DEFAULT_SLOT_TTL_SEC,
         now_ns: Optional[int] = None,
+        require_fencing_token: bool = False,
     ) -> Dict[str, Any]:
         ...
 
@@ -382,6 +383,7 @@ class MeshBackend(Protocol):
         require_force_for_live_foreign_pid: bool = False,
         protect_same_pid: bool = False,
         now_ns: Optional[int] = None,
+        require_fencing_token: bool = False,
     ) -> Dict[str, Any]:
         ...
 
@@ -391,9 +393,10 @@ class MeshBackend(Protocol):
         current_owner_cid: str,
         restore_parent_cid: str,
         *,
-        fencing_token: int = 0,
+        fencing_token: Optional[int] = None,
         parent_snapshot: Optional[Mapping[str, Any]] = None,
         now_ns: Optional[int] = None,
+        require_fencing_token: bool = False,
     ) -> Dict[str, Any]:
         ...
 
@@ -414,11 +417,14 @@ class MeshBackend(Protocol):
         *,
         file_sha256: str = "",
         parent_run_id: str = "",
+        root_conversation_id: str = "",
         intent_summary: str = "",
         ttl_sec: float = DEFAULT_MANIFEST_TTL_SEC,
         strict: bool = True,
         now_ns: Optional[int] = None,
         delegated_to_cid: Optional[str] = None,
+        pid: Optional[int] = None,
+        require_sha256: bool = False,
     ) -> SlotDecision:
         ...
 
@@ -428,7 +434,10 @@ class MeshBackend(Protocol):
         owner_cid: str,
         *,
         new_sha256: str = "",
+        fencing_token: Optional[int] = None,
+        worktree_id: Optional[str] = None,
         now_ns: Optional[int] = None,
+        require_fencing_token: bool = False,
     ) -> Dict[str, Any]:
         ...
 
@@ -450,6 +459,7 @@ class MeshBackend(Protocol):
         owner_cid: str,
         *,
         parent_run_id: str = "",
+        root_conversation_id: str = "",
         intent_summary: str = "",
         ttl_sec: float = DEFAULT_ADVISORY_FILE_TTL_SEC,
         release_prior: bool = True,

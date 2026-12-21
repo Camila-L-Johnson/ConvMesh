@@ -29,7 +29,7 @@ _CONFIG_CACHE: Dict[Tuple[Any, ...], "ConvMeshConfig"] = {}
 
 
 class CommandRule:
-    __slots__ = ("slot", "ttl_sec", "mode", "command_names", "script_stems", "arg_globs")
+    __slots__ = ("slot", "ttl_sec", "mode", "command_names", "script_stems", "arg_globs", "manifests")
 
     def __init__(
         self,
@@ -39,6 +39,7 @@ class CommandRule:
         command_names: Tuple[str, ...] = (),
         script_stems: Tuple[str, ...] = (),
         arg_globs: Tuple[str, ...] = (),
+        manifests: Tuple[str, ...] = (),
     ) -> None:
         self.slot = slot
         self.ttl_sec = ttl_sec
@@ -46,6 +47,7 @@ class CommandRule:
         self.command_names = tuple(command_names)
         self.script_stems = tuple(script_stems)
         self.arg_globs = tuple(arg_globs)
+        self.manifests = tuple(manifests)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -55,6 +57,7 @@ class CommandRule:
             "command_names": self.command_names,
             "script_stems": self.script_stems,
             "arg_globs": self.arg_globs,
+            "manifests": self.manifests,
         }
 
     def __eq__(self, other: object) -> bool:
@@ -67,13 +70,14 @@ class CommandRule:
             and self.command_names == other.command_names
             and self.script_stems == other.script_stems
             and self.arg_globs == other.arg_globs
+            and self.manifests == other.manifests
         )
 
     def __repr__(self) -> str:
         return (
             f"CommandRule(slot={self.slot!r}, ttl_sec={self.ttl_sec!r}, mode={self.mode!r}, "
             f"command_names={self.command_names!r}, script_stems={self.script_stems!r}, "
-            f"arg_globs={self.arg_globs!r})"
+            f"arg_globs={self.arg_globs!r}, manifests={self.manifests!r})"
         )
 
 
@@ -175,6 +179,8 @@ class ConvMeshConfig:
         "posttool_provider",
         "verifier_provider",
         "untrusted_ignored_keys",
+        "max_clock_skew_sec",
+        "min_ttl_sec",
     )
 
     def __init__(
@@ -218,6 +224,8 @@ class ConvMeshConfig:
         posttool_provider: str = "",
         verifier_provider: str = "",
         untrusted_ignored_keys: Tuple[str, ...] = (),
+        max_clock_skew_sec: float = 0.0,
+        min_ttl_sec: float = 0.0,
     ) -> None:
         self.schema_version = schema_version
         self.node_id = node_id
@@ -258,6 +266,19 @@ class ConvMeshConfig:
         self.posttool_provider = posttool_provider
         self.verifier_provider = verifier_provider
         self.untrusted_ignored_keys = tuple(untrusted_ignored_keys)
+        for _cfg_name, _cfg_raw in (
+            ("max_clock_skew_sec", max_clock_skew_sec),
+            ("min_ttl_sec", min_ttl_sec),
+        ):
+            if isinstance(_cfg_raw, bool):
+                raise ValueError(f"{_cfg_name} must be a finite non-negative float; got bool {_cfg_raw!r}")
+            try:
+                _cfg_val = float(_cfg_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{_cfg_name} must be a finite non-negative float; got {_cfg_raw!r}") from exc
+            if not math.isfinite(_cfg_val) or _cfg_val < 0.0:
+                raise ValueError(f"{_cfg_name} must be finite >= 0.0; got {_cfg_raw!r}")
+            setattr(self, _cfg_name, _cfg_val)
 
     def to_dict(self) -> Dict[str, Any]:
         return {k: getattr(self, k) for k in self.__slots__}
@@ -596,6 +617,8 @@ def load_config(
         os.environ.get("CONV_MESH_TRANSPORT", "").strip().lower(),
         os.environ.get("CONV_MESH_NATS_URL", "").strip(),
         os.environ.get("CONV_MESH_METRICS_PROFILE", "").strip().lower(),
+        os.environ.get("CONV_MESH_MAX_CLOCK_SKEW_SEC", "").strip(),
+        os.environ.get("CONV_MESH_MIN_TTL_SEC", "").strip(),
     )
     cache_key = (
         canonical_repo_key(root),
@@ -670,6 +693,8 @@ def load_config(
     )
     default_ttl_sec = _safe_float(slots_sec.get("default_ttl_sec"), 20.0)
     hook_default_ttl_sec = _safe_float(slots_sec.get("hook_default_ttl_sec"), 180.0)
+    max_clock_skew_sec = _safe_float(slots_sec.get("max_clock_skew_sec"), 0.0, minimum=0.0)
+    min_ttl_sec = _safe_float(slots_sec.get("min_ttl_sec"), 0.0, minimum=0.0)
 
     raw_hier = slots_sec.get("hierarchies")
     if raw_hier is None:
@@ -754,6 +779,12 @@ def load_config(
                 vg = _validate_arg_glob(g)
                 if vg is not None:
                     globs.append(vg)
+            rule_manifests: List[str] = []
+            for raw_rm in item.get("manifests") or ():
+                if isinstance(raw_rm, str):
+                    norm_rm = _validate_manifest_rel_path(raw_rm)
+                    if norm_rm and norm_rm not in rule_manifests:
+                        rule_manifests.append(norm_rm)
             rules.append(
                 CommandRule(
                     slot=slot_name,
@@ -762,6 +793,7 @@ def load_config(
                     command_names=cmd_names,
                     script_stems=stems,
                     arg_globs=tuple(globs),
+                    manifests=tuple(rule_manifests),
                 )
             )
 
@@ -839,6 +871,12 @@ def load_config(
     env_nats = os.environ.get("CONV_MESH_NATS_URL", "").strip()
     if env_nats:
         nats_url = env_nats
+    env_skew = os.environ.get("CONV_MESH_MAX_CLOCK_SKEW_SEC", "").strip()
+    if env_skew:
+        max_clock_skew_sec = _safe_float(env_skew, max_clock_skew_sec, minimum=0.0)
+    env_min_ttl = os.environ.get("CONV_MESH_MIN_TTL_SEC", "").strip()
+    if env_min_ttl:
+        min_ttl_sec = _safe_float(env_min_ttl, min_ttl_sec, minimum=0.0)
 
     cfg = ConvMeshConfig(
         schema_version=schema_version,
@@ -880,6 +918,8 @@ def load_config(
         posttool_provider=posttool_provider,
         verifier_provider=verifier_provider,
         untrusted_ignored_keys=tuple(sorted(set(untrusted_ignored))),
+        max_clock_skew_sec=max_clock_skew_sec,
+        min_ttl_sec=min_ttl_sec,
     )
     with _CONFIG_CACHE_LOCK:
         if len(_CONFIG_CACHE) >= 32:

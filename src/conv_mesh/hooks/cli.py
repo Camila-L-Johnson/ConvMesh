@@ -1469,7 +1469,7 @@ def _cmd_release(argv: Sequence[str]) -> int:
     parser.add_argument("repo", nargs="?", default=".")
     parser.add_argument("--kind", default="slot", choices=["slot", "manifest"])
     parser.add_argument("--worktree-id", default="")
-    parser.add_argument("--fencing-token", type=int, default=0)
+    parser.add_argument("--fencing-token", type=int, default=None)
     parser.add_argument("--cid", default="")
     parser.add_argument("--force-live-pid", action="store_true")
     parser.add_argument("--db-path", default="")
@@ -1483,8 +1483,9 @@ def _cmd_release(argv: Sequence[str]) -> int:
         kwargs: Dict[str, Any] = {}
         if ns.worktree_id:
             kwargs["worktree_id"] = ns.worktree_id
-        if ns.fencing_token:
+        if ns.fencing_token is not None:
             kwargs["fencing_token"] = int(ns.fencing_token)
+            kwargs["require_fencing_token"] = True
         try:
             res = backend.release_manifest(ns.resource, cid, **kwargs)
         except TypeError:
@@ -1493,12 +1494,17 @@ def _cmd_release(argv: Sequence[str]) -> int:
             except TypeError:
                 res = backend.release_manifest(ns.resource, cid)
     else:
-        res = backend.release_slot(
-            ns.resource,
-            cid,
-            fencing_token=int(ns.fencing_token),
-            force_live_pid=bool(ns.force_live_pid),
-        )
+        rel_kwargs: Dict[str, Any] = {
+            "fencing_token": int(ns.fencing_token) if ns.fencing_token is not None else 0,
+            "force_live_pid": bool(ns.force_live_pid),
+        }
+        if ns.fencing_token is not None:
+            rel_kwargs["require_fencing_token"] = True
+        try:
+            res = backend.release_slot(ns.resource, cid, **rel_kwargs)
+        except TypeError:
+            rel_kwargs.pop("require_fencing_token", None)
+            res = backend.release_slot(ns.resource, cid, **rel_kwargs)
     if ns.as_json:
         print(json.dumps(res, indent=2, allow_nan=False))
     else:

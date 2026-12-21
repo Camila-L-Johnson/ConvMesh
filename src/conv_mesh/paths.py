@@ -36,9 +36,34 @@ _EPHEMERAL_PATH_MARKERS = (
 )
 
 
+def _is_fast_contained_str(raw: str, project_root: Path) -> Optional[str]:
+    if not raw or ".." in raw or "~" in raw:
+        return None
+    root_s = str(project_root)
+    if not root_s or ".." in root_s or "~" in root_s:
+        return None
+    raw_norm = raw.replace("\\", "/")
+    root_norm = root_s.replace("\\", "/").rstrip("/")
+    if not root_norm:
+        return None
+    if sys.platform == "win32":
+        raw_cmp = raw_norm.lower()
+        root_cmp = root_norm.lower()
+    else:
+        raw_cmp = raw_norm
+        root_cmp = root_norm
+    if raw_cmp == root_cmp:
+        return ""
+    if raw_cmp.startswith(root_cmp + "/"):
+        return raw_norm[len(root_norm) + 1 :]
+    return None
+
+
 def _is_ephemeral_non_repo_path(file_path: str | Path, project_root: Path) -> bool:
     raw = str(file_path or "").strip()
     if not raw:
+        return False
+    if _is_fast_contained_str(raw, project_root) is not None:
         return False
     raw_norm = raw.replace("\\", "/").lower()
     p = Path(raw)
@@ -83,12 +108,16 @@ def normalize_canonical_rel_path(file_path: str | Path, project_root: Path) -> s
     raw = str(file_path or "").strip()
     if not raw:
         return ""
-    p = Path(raw)
-    try:
-        resolved = p.resolve() if p.is_absolute() else (project_root / p).resolve()
-        rel = resolved.relative_to(project_root).as_posix()
-    except Exception:
-        rel = raw.replace("\\", "/")
+    fast_rel = _is_fast_contained_str(raw, project_root)
+    if fast_rel is not None:
+        rel = fast_rel
+    else:
+        p = Path(raw)
+        try:
+            resolved = p.resolve() if p.is_absolute() else (project_root / p).resolve()
+            rel = resolved.relative_to(project_root).as_posix()
+        except Exception:
+            rel = raw.replace("\\", "/")
     if sys.platform == "win32":
         rel = rel.lower()
     while rel.startswith("./"):
@@ -1045,3 +1074,48 @@ class HookContext:
     def __repr__(self) -> str:
         fields = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.__slots__)
         return f"HookContext({fields})"
+
+
+def compute_file_sha256(path: Optional[Path]) -> str:
+    if path is None:
+        return ""
+    try:
+        if not path.is_file():
+            return ""
+        import hashlib
+
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def resolve_disk_target(
+    raw_path: str | Path,
+    rel_path: str,
+    project_root: Path,
+    *,
+    enforce_root: bool = False,
+) -> Optional[Path]:
+    root_res = Path(project_root).resolve()
+    p = Path(raw_path)
+    if p.is_absolute():
+        cand = p
+    else:
+        direct = root_res / p
+        cand = direct if direct.exists() else (root_res / rel_path)
+    if enforce_root:
+        try:
+            res = cand.resolve()
+            if not res.is_relative_to(root_res):
+                return None
+            return res
+        except OSError:
+            return None
+    return cand

@@ -13,7 +13,7 @@ any MCP or hook-capable host.
 [Tab A] runs `cargo add serde`    --> rewrites Cargo.lock (clobbers Tab B's lockfile edit)
 [Tab B] starts GPU test suite     --> collides with Tab A's training job (OOM + leaked VRAM)
 [Tab C] merges branch onto main   --> races with Tab A's dirty index (corrupted ref state)
-[Hooks] inject live peer status   --> mutates prompt prefix every turn (0% KV-cache reuse)
+[Hooks] inject live peer status   --> mutates prefix (or churns append-only context) every turn
 ```
 
 - **Repository:** [Camila-L-Johnson/ConvMesh](https://github.com/Camila-L-Johnson/ConvMesh) | **Formal Proofs (`ConvMeshSpec`):** [Camila-L-Johnson/ConvMeshFormal](https://github.com/Camila-L-Johnson/ConvMeshFormal) | [Interactive Blueprint](https://camila-l-johnson.github.io/ConvMeshFormal/)
@@ -93,7 +93,7 @@ $env:CONV_MESH_GPU_PROBE = "auto"; conv-mesh-hook audit . --markdown
 Native worktrees in Claude Code, Cursor, and Codex solve **source-file branch
 isolation**, not shared local machine state or prompt-cache hygiene:
 
-| Capability | Native IDE Worktrees (Claude Code, Cursor, Codex) | Advisory Prompt Hooks | `conv-mesh` v1.2 |
+| Capability | Native IDE Worktrees (Claude Code, Cursor, Codex) | Advisory Prompt Hooks | `conv-mesh` v1.2.2 |
 | :--- | :--- | :--- | :--- |
 | Source-file branch isolation | Built-in | None | Built-in + serialized `merge-tree` CAS queue |
 | Lockfile SHA-256 OCC (`Cargo.lock`, `package-lock.json`, ...) | Merge conflict after wasted run | Soft warnings | Hard-exclusive OCC + shell command interlock |
@@ -108,13 +108,15 @@ isolation**, not shared local machine state or prompt-cache hygiene:
 ## Honest Token Economics & 3-Command Zero-Trust Self-Audit
 
 - **What `conv-mesh` actually saves on tokens:** Naive status-injecting hooks
-  mutate the prompt prefix every turn (`3,890 B` / `972.5` est. tokens across
-  20 turns in Axis 3), invalidating provider KV-caches where fresh input tokens
-  cost up to ~10x cached reads. `conv-mesh` injects `0 B` on idle turns (`96.71%`
-  direct hook-byte reduction) and blocks doomed parallel lockfile/GPU collisions
-  before they burn retry turns. We do **not** claim arbitrary total-LLM-spend
-  cuts -- the direct gain is prefix-cache preservation plus safe multi-tab
-  wall-time parallelism without rework.
+  emit dynamic status every turn (`3,890 B` / `972.5` est. tokens across 20
+  turns in Axis 3), invalidating KV-caches on prefix-mutating hosts (where
+  fresh input tokens cost up to ~10x cached reads) or adding append-only
+  tool-result context churn on tail-appending hosts. `conv-mesh` injects `0 B`
+  on idle turns (`96.71%` direct hook-byte reduction) and blocks doomed
+  parallel lockfile/GPU collisions before they burn retry turns. We do **not**
+  claim arbitrary total-LLM-spend cuts -- the direct gain is prefix-cache
+  preservation on prefix-mutating hosts, zero idle context churn, and safe
+  multi-tab wall-time parallelism without rework.
 - **Verify zero dependencies, zero egress, and safe untrusted defaults yourself:**
 
 ```sh
@@ -160,11 +162,11 @@ CPUs, Python 3.13.13, pure-stdlib SQLite WAL, isolated temporary Git repos):
 
 | Benchmark Axis | Metric | `conv-mesh` (Measured) | Baseline / Unguarded |
 | :--- | :--- | :--- | :--- |
-| 1. Hook Startup | PreToolUse RO / RW OCC median (`-I -S -O`, `n=200`) | RO 58.751 ms (IQR 5.021, 95% CI [58.030, 59.411]); RW 108.934 ms; in-proc 0.705 ms | 64.706 ms default Python (9.2% RO P50 reduction) |
-| 2a. Multiprocess OCC (`N=2..32`) | Split-brain / Prewarmed vs Cold (`10` waves/N) | 0 split-brain across 1,240 attempts; @ `N=32`: prewarmed 244.220 ms (IQR 205.318) / cold 290.104 ms | 570 lost updates across spawned unguarded waves |
-| 2b. Drain & Worktrees (`wait+merge`) | Drain violations / Parallel merges (`3x4` procs) | 0 violations; 12/12 merges (1,942.204 ms avg / 3,085.341 ms median wave); stale PID reaped in 16.228 ms | Uncoordinated shared tree / stale lockfile |
-| 3. KV-Cache Hygiene | Turn-level zero-mutation (`20` turns) | 95.0% preserved (128 B / 32.0 est. tokens; 1 unread-once ask) | 0.0% preserved (3,890 B / 972.5 est. tokens executed; 96.71% reduction) |
-| 4. Fault Containment | Deterministic fault-injection containment | 8/8 blocked (100.0%; premature clear rejected; clean recovery `True`) | 0/8 blocked (0.0% executed `NeutralHealthProvider` control) |
+| 1. Hook Startup | PreToolUse RO / RW OCC median (`-I -S -O`, `n=200`) | RO 63.870 ms (IQR 2.542, 95% CI [63.643, 64.106]); RW 115.097 ms; in-proc 0.543 ms | 69.993 ms default Python (8.75% RO P50 reduction) |
+| 2a. Multiprocess OCC (`N=2..32`) | Split-brain / Prewarmed vs Cold (`10` waves/N) | 0 split-brain across 1,240 attempts; @ `N=32`: prewarmed 261.468 ms (IQR 19.444) / cold 464.568 ms | 570 lost updates across spawned unguarded waves |
+| 2b. Drain & Worktrees (`wait+merge`) | Drain violations / Parallel merges (`3x4` procs) | 0 violations; 12/12 merges (1,842.386 ms avg / 2,895.352 ms median wave); stale PID reaped in 15.898 ms | Uncoordinated shared tree / stale lockfile |
+| 3. Hook Byte Hygiene | Turn-level zero-mutation (`20` turns) | 95.0% quiet (128 B / 32.0 est. tokens; 1 unread-once ask) | 0.0% quiet (3,890 B / 972.5 est. tokens executed; 96.71% reduction) |
+| 4. Fault Containment | Deterministic simulated fault-injection containment | 8/8 blocked (100.0% sim.; premature clear rejected; clean recovery `True`) | 0/8 blocked (0.0% executed `NeutralHealthProvider` control) |
 
 Reproduce locally (creates and cleans up isolated temp dirs):
 
@@ -238,7 +240,7 @@ conv-mesh-hook audit . --min-score 75           # CI readiness gate (see docs/ci
   (`git merge-tree --write-tree`).
 - **Two Profiles, One Codebase:** Profile A plugin ZIPs run `-I -S -O` directly
   on `./hooks/run_hook.py` (and `${PLUGIN_ROOT}/mcp/run_server.py` for MCP) for
-  `58.751 ms` cold RO P50; Profile B (`pip`/`pipx`/`uv`) installs
+  `63.870 ms` cold RO P50; Profile B (`pip`/`pipx`/`uv`) installs
   `conv-mesh-mcp`, `conv-mesh-hook`, and `conv-mesh-triage` (`--resolve-paths`
   handles desktop GUI `PATH` isolation). Full profile tradeoffs live in
   `docs/IDE_INTEGRATION_MATRIX.md`.
@@ -254,10 +256,15 @@ conv-mesh-hook audit . --min-score 75           # CI readiness gate (see docs/ci
 ## Formal Verification & Research
 
 Every core concurrency guarantee (monotonic fencing, lockfile OCC
-serializability, depth-1 drain isolation, taint containment, merge-queue CAS,
-and unread-once prefix preservation) is machine-checked in Lean 4 (`23` audited
-declarations, `0` `sorry`, standard axioms only) and cross-checked with `19/19`
-tri-query Z3 SMT audits in [ConvMeshFormal](https://github.com/Camila-L-Johnson/ConvMeshFormal)
+serializability, bounded clock-skew mutual exclusion, depth-1 drain isolation,
+taint containment, write-ahead NATS reconciliation, merge-queue CAS, quiet-turn
+hook byte accounting, and a unified four-subsystem coupled product automaton)
+is machine-checked in zero-Mathlib Lean 4 (`40` primary audited declarations
+within `135` source theorems across `8` domain modules, `7,516` domain / `7,688`
+combined LOC, `0` `sorry`, standard axioms only), cross-checked with `29/29`
+tri-query Z3 `5.1.0` SMT audits (`87` queries), and verified at runtime by a
+compiled zero-Mathlib Lean 4 `trace_monitor` executable in
+[ConvMeshFormal](https://github.com/Camila-L-Johnson/ConvMeshFormal)
 ([interactive blueprint](https://camila-l-johnson.github.io/ConvMeshFormal/)).
 Companion control-barrier verification work:
 [SelfBoundingACICBF](https://github.com/Camila-L-Johnson/SelfBoundingACICBF).

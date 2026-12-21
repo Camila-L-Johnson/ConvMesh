@@ -3,8 +3,8 @@ title: "conv-mesh: Zero-Dependency Cross-IDE, Model-Agnostic Concurrency Control
 message: "If you use conv-mesh, its benchmark suite, or its protocol specifications in research or engineering, please cite it using the metadata below."
 type: software
 license: Apache-2.0
-version: "1.2.1"
-date-released: "2026-12-08"
+version: "1.2.2"
+date-released: "2026-12-15"
 url: "https://github.com/Camila-L-Johnson/ConvMesh"
 repository-code: "https://github.com/Camila-L-Johnson/ConvMesh"
 authors:
@@ -41,6 +41,7 @@ references:
     license: Apache-2.0
   - type: software
     title: "SelfBoundingACICBF: Formally Verified Self-Bounding ACI Control Barrier Functions"
+    version: "1.1.0"
     authors:
       - family-names: "Johnson"
         given-names: "Camila L."

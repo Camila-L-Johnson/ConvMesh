@@ -33,6 +33,12 @@ from conv_mesh.sqlite_backend import (
     SqliteLocalBackend,
     _is_hard_exclusive_manifest,
     _is_test_runtime_detected,
+    _parse_nonneg_finite_sec,
+    _sec_to_ns_exact,
+    _validate_ttl_ns,
+    check_heartbeat_skew_headroom,
+    compute_safe_stop_ns,
+    try_normalize_slot_key,
 )
 
 MIN_GIT_VERSION: Tuple[int, int] = (2, 38)
@@ -822,6 +828,23 @@ def _resolve_base_worktree_info(
     return base_wt_path, str(wt_info.worktree_id or "main").strip() or "main"
 
 
+def _resolve_effective_skew_sec(
+    eff_cfg: ConvMeshConfig,
+    backend: Any,
+) -> Tuple[bool, float, str]:
+    """Resolve conservative max clock skew across caller config and backend config."""
+    cfg_raw = getattr(eff_cfg, "max_clock_skew_sec", 0.0)
+    ok_c, skew_c, err_c = _parse_nonneg_finite_sec(cfg_raw, "CLOCK_SKEW")
+    if not ok_c:
+        return False, 0.0, err_c
+    bk_cfg = getattr(backend, "config", None)
+    bk_raw = getattr(bk_cfg, "max_clock_skew_sec", 0.0) if bk_cfg is not None else 0.0
+    ok_b, skew_b, err_b = _parse_nonneg_finite_sec(bk_raw, "CLOCK_SKEW")
+    if not ok_b:
+        return False, 0.0, err_b
+    return True, max(skew_c, skew_b), ""
+
+
 def _find_blocking_manifest_lock(
     backend: MeshBackend,
     eff_cid: str,
@@ -829,33 +852,313 @@ def _find_blocking_manifest_lock(
     now_ns: int,
     *,
     target_worktree_id: str = "main",
+    max_clock_skew_sec: float = 0.0,
+    snapshot: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str, str]:
     eff_target_wt = str(target_worktree_id or "main").strip() or "main"
-    try:
-        snap = backend.status_snapshot(now_ns=now_ns)
-    except Exception as exc:
-        return False, "", f"STATUS_SNAPSHOT_ERROR:{type(exc).__name__}"
-    if not isinstance(snap, dict) or snap.get("ok") is False:
+    ok_sk, skew_s, sk_err = _parse_nonneg_finite_sec(max_clock_skew_sec, "CLOCK_SKEW")
+    if not ok_sk:
+        return False, "", sk_err
+    skew_ns = _sec_to_ns_exact(skew_s, ceil=True) if skew_s > 0.0 else 0
+    skew_now_ns = max(0, int(now_ns) - 2 * skew_ns)
+
+    if snapshot is not None:
+        snap = snapshot
+    else:
+        try:
+            snap = backend.status_snapshot(now_ns=skew_now_ns)
+        except Exception as exc:
+            return False, "", f"STATUS_SNAPSHOT_ERROR:{type(exc).__name__}"
+    if not isinstance(snap, dict) or snap.get("ok") is not True:
         err_reason = str(snap.get("reason") or "MESH_STATUS_UNAVAILABLE") if isinstance(snap, dict) else "MESH_STATUS_UNAVAILABLE"
         return False, "", err_reason
 
     manifests = snap.get("manifests")
-    if isinstance(manifests, list):
-        for m_row in manifests:
-            if not isinstance(m_row, dict):
-                continue
-            wt_id = str(m_row.get("worktree_id") or "main").strip()
-            if wt_id != eff_target_wt:
-                continue
-            rel = str(m_row.get("canonical_rel_path") or "").strip().replace("\\", "/").lstrip("/")
-            holder = str(m_row.get("owner_cid") or "").strip()
-            try:
-                exp_ns = int(m_row.get("expires_ns") or 0)
-            except (TypeError, ValueError):
-                exp_ns = 0
-            if _is_hard_exclusive_manifest(rel, manifests_set) and holder != eff_cid and exp_ns > now_ns:
+    if not isinstance(manifests, list):
+        return False, "", "INVALID_SNAPSHOT_MANIFESTS_SCHEMA"
+    for m_row in manifests:
+        if not isinstance(m_row, dict):
+            continue
+        wt_id = str(m_row.get("worktree_id") or "main").strip()
+        if wt_id != eff_target_wt:
+            continue
+        rel = str(m_row.get("canonical_rel_path") or "").strip().replace("\\", "/").lstrip("/")
+        holder = str(m_row.get("owner_cid") or "").strip()
+        try:
+            exp_raw = m_row.get("expires_ns")
+            exp_ns = 0 if isinstance(exp_raw, bool) else int(exp_raw or 0)
+        except (TypeError, ValueError):
+            exp_ns = 0
+        if _is_hard_exclusive_manifest(rel, manifests_set):
+            if holder == eff_cid:
+                if skew_ns > 0:
+                    safe_stop_ns = compute_safe_stop_ns(exp_ns, skew_s)
+                    if safe_stop_ns <= int(now_ns):
+                        msg = (
+                            f"OWN_MANIFEST_SKEW_SAFE_STOP_EXCEEDED: {rel} "
+                            f"safe_stop_ns={safe_stop_ns} <= now_ns={int(now_ns)}"
+                        )
+                        return False, "OWN_MANIFEST_SKEW_SAFE_STOP_EXCEEDED", msg
+            elif exp_ns > skew_now_ns:
                 holder_label = holder or "unknown"
                 return True, f"MANIFEST_LOCK_HELD: {rel} held by {holder_label}", ""
+    return True, "", ""
+
+
+def _check_coupled_slot_forest_clean(
+    backend: MeshBackend,
+    config: ConvMeshConfig,
+    now_ns: int,
+    *,
+    coupled_slots: Optional[Sequence[str]] = None,
+    max_clock_skew_sec: float = 0.0,
+    snapshot: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str, str]:
+    """Strict cross-subsystem barrier checking slot taint, drain, waiters, and NATS pending_taint WAL."""
+    def_node = str(getattr(backend, "default_node_id", "") or getattr(config, "node_id", "") or "local").strip().lower()
+    ok_sk, skew_s, sk_err = _parse_nonneg_finite_sec(max_clock_skew_sec, "CLOCK_SKEW")
+    if not ok_sk:
+        return False, "", sk_err
+    skew_ns = _sec_to_ns_exact(skew_s, ceil=True) if skew_s > 0.0 else 0
+    skew_now_ns = max(0, int(now_ns) - 2 * skew_ns)
+
+    scope_set: Optional[set[str]] = None
+    parents_to_check: set[str] = set()
+    hierarchies = config.hierarchies or {}
+    child_to_parent = config.child_to_parent or {}
+
+    if coupled_slots is not None:
+        if isinstance(coupled_slots, (str, bytes)):
+            return False, "", "INVALID_COUPLED_SLOTS: string passed instead of sequence"
+        try:
+            raw_items = list(coupled_slots)
+        except TypeError:
+            return False, "", "INVALID_COUPLED_SLOTS: not iterable"
+        if not raw_items:
+            return False, "", "INVALID_COUPLED_SLOTS: empty sequence"
+        scope_set = set()
+        for raw_slot in raw_items:
+            if not isinstance(raw_slot, str) or not raw_slot.strip():
+                return False, "", f"UNKNOWN_COUPLED_SLOT: {raw_slot!r}"
+            norm = try_normalize_slot_key(raw_slot, default_node_id=def_node, config=config)
+            if norm is None:
+                return False, "", f"UNKNOWN_COUPLED_SLOT: {raw_slot!r}"
+            scope_set.add(norm)
+            if ":" in norm:
+                s_node, s_short = norm.split(":", 1)
+                if s_short in hierarchies:
+                    parents_to_check.add(norm)
+                p_short = child_to_parent.get(s_short)
+                if p_short:
+                    p_full = f"{s_node}:{p_short}"
+                    scope_set.add(p_full)
+                    parents_to_check.add(p_full)
+                for c_short in hierarchies.get(s_short, ()):
+                    scope_set.add(f"{s_node}:{c_short}")
+
+    if snapshot is not None:
+        snap = snapshot
+    else:
+        try:
+            snap = backend.status_snapshot(now_ns=skew_now_ns)
+        except Exception as exc:
+            return False, "", f"STATUS_SNAPSHOT_ERROR:{type(exc).__name__}"
+    if not isinstance(snap, dict) or snap.get("ok") is not True:
+        err_reason = str(snap.get("reason") or "MESH_STATUS_UNAVAILABLE") if isinstance(snap, dict) else "MESH_STATUS_UNAVAILABLE"
+        return False, "", err_reason
+
+    slots_list = snap.get("slots")
+    if not isinstance(slots_list, list):
+        return False, "", "INVALID_SNAPSHOT_SLOTS_SCHEMA"
+
+    for p_short in hierarchies.keys():
+        norm_p = try_normalize_slot_key(str(p_short), default_node_id=def_node, config=config)
+        if norm_p and (scope_set is None or norm_p in scope_set):
+            parents_to_check.add(norm_p)
+
+    nodes_list = snap.get("nodes")
+    if scope_set is None and isinstance(nodes_list, list):
+        for n_row in nodes_list:
+            if isinstance(n_row, dict):
+                n_id = str(n_row.get("node_id") or "").strip().lower()
+                if n_id:
+                    for p_short in hierarchies.keys():
+                        parents_to_check.add(f"{n_id}:{p_short}")
+
+    for s_row in slots_list:
+        if not isinstance(s_row, dict):
+            continue
+        raw_sk = str(s_row.get("slot_key") or "").strip()
+        s_key = (try_normalize_slot_key(raw_sk, default_node_id=def_node, config=config) or raw_sk.lower()) if raw_sk else ""
+        raw_ps = str(s_row.get("parent_slot") or "").strip()
+        p_slot = (try_normalize_slot_key(raw_ps, default_node_id=def_node, config=config) or raw_ps.lower()) if raw_ps else ""
+        if p_slot and (scope_set is None or p_slot in scope_set or s_key in scope_set):
+            parents_to_check.add(p_slot)
+        if ":" in s_key:
+            _, s_short = s_key.split(":", 1)
+            if s_short in hierarchies and (scope_set is None or s_key in scope_set):
+                parents_to_check.add(s_key)
+        if scope_set is not None and s_key not in scope_set:
+            continue
+        s_health = str(s_row.get("health_state") or "").strip().upper()
+        s_mode = str(s_row.get("mode") or "").strip().upper()
+        if s_health == "TAINTED_RECOVERY":
+            t_reason = str(s_row.get("taint_reason") or "").strip()
+            suffix = f" ({t_reason})" if t_reason else ""
+            return True, f"COUPLED_SLOT_TAINTED: {s_key}{suffix}", ""
+        if s_mode == "EXCLUSIVE_DRAIN" and s_health == "HELD":
+            return True, f"COUPLED_PARENT_DRAIN_IN_PROGRESS: {s_key}", ""
+
+    waiters_list = snap.get("waiters")
+    if isinstance(waiters_list, list):
+        for w_row in waiters_list:
+            if not isinstance(w_row, dict):
+                continue
+            w_mode = str(w_row.get("mode") or "").strip().upper()
+            if w_mode != "EXCLUSIVE_DRAIN":
+                continue
+            raw_ws = str(w_row.get("slot_key") or "").strip()
+            w_key = (try_normalize_slot_key(raw_ws, default_node_id=def_node, config=config) or raw_ws.lower()) if raw_ws else ""
+            if not w_key:
+                continue
+            if scope_set is not None and w_key not in scope_set and w_key not in parents_to_check:
+                continue
+            try:
+                w_exp_raw = w_row.get("expires_ns")
+                w_exp = 0 if isinstance(w_exp_raw, bool) else int(w_exp_raw or 0)
+            except (TypeError, ValueError):
+                w_exp = 0
+            if w_exp <= 0 or w_exp > skew_now_ns:
+                return True, f"COUPLED_PARENT_DRAIN_WAITING: {w_key}", ""
+
+    list_all_pending = getattr(backend, "_list_all_pending_taints", None)
+    if scope_set is None and callable(list_all_pending):
+        try:
+            all_pending = list_all_pending()
+        except Exception as exc:
+            return False, "", f"PENDING_TAINT_QUERY_ERROR:{type(exc).__name__}"
+        if all_pending:
+            return True, f"COUPLED_PENDING_TAINT_PRESENT: cluster ({len(all_pending)} pending)", ""
+
+    list_pending = getattr(backend, "_list_pending_taints_for_parent", None)
+    if callable(list_pending):
+        for p_key in sorted(parents_to_check):
+            try:
+                pending_rows = list_pending(p_key)
+            except Exception as exc:
+                return False, "", f"PENDING_TAINT_QUERY_ERROR:{type(exc).__name__}"
+            if pending_rows:
+                return True, f"COUPLED_PENDING_TAINT_PRESENT: {p_key} ({len(pending_rows)} pending)", ""
+
+    return True, "", ""
+
+
+def _verify_precommit_coupled_barrier(
+    backend: MeshBackend,
+    guard: SlotLeaseGuard,
+    eff_cid: str,
+    eff_cfg: ConvMeshConfig,
+    *,
+    slot_ttl_sec: Any,
+    target_worktree_id: str,
+    enforce_slot_taint_gate: bool,
+    coupled_slots: Optional[Sequence[str]],
+) -> Tuple[bool, str, str]:
+    """Atomic pre-commit coupled barrier across MergeQueue + ClockSkew + ManifestOCC + SlotForest."""
+    cur_tok = int(guard.fencing_token or 0)
+    if cur_tok <= 0 or not guard.acquired:
+        return False, "LOCK_LOST", f"MERGE_QUEUE_LEASE_LOST: invalid fencing_token={cur_tok}"
+    sk_ok, eff_skew, sk_err = _resolve_effective_skew_sec(eff_cfg, backend)
+    if not sk_ok:
+        return False, "LOCK_LOST", f"MERGE_QUEUE_INVALID_CLOCK_SKEW: {sk_err}"
+    try:
+        try:
+            hb_check = backend.heartbeat_slot(
+                guard.slot_key,
+                eff_cid,
+                fencing_token=cur_tok,
+                ttl_sec=slot_ttl_sec,
+                require_fencing_token=True,
+            )
+        except TypeError:
+            hb_check = backend.heartbeat_slot(
+                guard.slot_key,
+                eff_cid,
+                fencing_token=cur_tok,
+                ttl_sec=slot_ttl_sec,
+            )
+    except Exception as exc:
+        return False, "LOCK_LOST", f"MERGE_QUEUE_HEARTBEAT_ERROR:{type(exc).__name__}"
+
+    if not isinstance(hb_check, dict) or hb_check.get("ok") is not True:
+        return False, "LOCK_LOST", f"MERGE_QUEUE_LEASE_LOST: expected fencing_token={cur_tok}"
+
+    raw_hb_tok = hb_check.get("fencing_token")
+    raw_hb_exp = hb_check.get("expires_ns")
+    if isinstance(raw_hb_tok, bool) or not isinstance(raw_hb_tok, int) or raw_hb_tok != cur_tok:
+        return False, "LOCK_LOST", f"MERGE_QUEUE_LEASE_LOST: invalid/mismatched fencing_token={raw_hb_tok!r}"
+    if isinstance(raw_hb_exp, bool) or not isinstance(raw_hb_exp, int) or raw_hb_exp <= 0:
+        return False, "LOCK_LOST", f"MERGE_QUEUE_LEASE_LOST: invalid expires_ns={raw_hb_exp!r}"
+    hb_exp_ns = raw_hb_exp
+
+    cur_ns = time.time_ns()
+    safe_stop_ns = compute_safe_stop_ns(hb_exp_ns, eff_skew)
+    state_lock = getattr(guard, "_state_lock", None)
+    if state_lock is not None:
+        with state_lock:
+            if not getattr(guard, "_lease_lost", False) and not getattr(guard, "_released", False):
+                guard.expires_ns = hb_exp_ns
+    if safe_stop_ns <= cur_ns or not guard.is_within_safe_window(now_ns=cur_ns):
+        return (
+            False,
+            "LOCK_LOST",
+            f"MERGE_QUEUE_SKEW_SAFE_STOP_EXCEEDED: safe_stop_ns={safe_stop_ns} <= now_ns={cur_ns} (fencing_token={cur_tok})",
+        )
+
+    skew_ns = _sec_to_ns_exact(eff_skew, ceil=True) if eff_skew > 0.0 else 0
+    skew_now_ns = max(0, cur_ns - 2 * skew_ns)
+    try:
+        shared_snap = backend.status_snapshot(now_ns=skew_now_ns)
+    except Exception as exc:
+        return False, "ERROR", f"STATUS_SNAPSHOT_ERROR:{type(exc).__name__}"
+
+    snap_ok, block_detail, err_reason = _find_blocking_manifest_lock(
+        backend,
+        eff_cid,
+        eff_cfg.effective_manifests,
+        cur_ns,
+        target_worktree_id=target_worktree_id,
+        max_clock_skew_sec=eff_skew,
+        snapshot=shared_snap,
+    )
+    if not snap_ok:
+        return False, "ERROR", err_reason
+    if block_detail:
+        return False, "MANIFEST_LOCK_HELD", block_detail
+
+    if enforce_slot_taint_gate:
+        sf_ok, sf_block, sf_err = _check_coupled_slot_forest_clean(
+            backend,
+            eff_cfg,
+            cur_ns,
+            coupled_slots=coupled_slots,
+            max_clock_skew_sec=eff_skew,
+            snapshot=shared_snap,
+        )
+        if not sf_ok:
+            return False, "ERROR", sf_err
+        if sf_block:
+            return False, "SLOT_TAINT_BLOCKED", sf_block
+
+    # Re-verify safe-stop AFTER all snapshot/WAL RPCs so slow RPCs cannot overshoot safe_stop_ns
+    post_ns = time.time_ns()
+    if safe_stop_ns <= post_ns or not guard.is_within_safe_window(now_ns=post_ns):
+        return (
+            False,
+            "LOCK_LOST",
+            f"MERGE_QUEUE_SKEW_SAFE_STOP_OVERSHOOT: safe_stop_ns={safe_stop_ns} <= post_rpc_ns={post_ns} (fencing_token={cur_tok})",
+        )
+
     return True, "", ""
 
 
@@ -903,12 +1206,20 @@ def enqueue_and_merge(
     timeout_sec: Optional[float] = None,
     slot_ttl_sec: float = DEFAULT_SLOT_TTL_SEC,
     heartbeat_sec: float = DEFAULT_HEARTBEAT_SEC,
+    rpc_latency_sec: float = 0.0,
+    strict_skew_heartbeat: Optional[bool] = None,
+    enforce_slot_taint_gate: bool = True,
+    coupled_slots: Optional[Sequence[str]] = None,
     queue_id: Optional[str] = None,
     table_prefix: str = "mesh_",
 ) -> MergeResult:
     t0 = time.perf_counter()
     eff_root = Path(project_root).resolve() if project_root is not None else resolve_workspace_root()
-    eff_cfg = config if config is not None else load_config(eff_root)
+    eff_cfg = (
+        config
+        if config is not None
+        else (getattr(backend, "config", None) if backend is not None else None) or load_config(eff_root)
+    )
     eff_hp: HealthProvider = health_provider if health_provider is not None else NeutralHealthProvider(config=eff_cfg)
     eff_hp.ensure_worker_affinity()
 
@@ -981,6 +1292,104 @@ def enqueue_and_merge(
 
     non_gpu_merge_vram_delta = 0.0
     non_gpu_merge_ram_mb = 0.0
+    sk_ok, eff_skew_sec, sk_err = _resolve_effective_skew_sec(eff_cfg, eff_backend)
+    if not sk_ok:
+        skew_cfg_detail = f"MERGE_QUEUE_INVALID_CLOCK_SKEW: {sk_err}"
+        _upsert_merge_queue_row(
+            history_backend,
+            queue_id=eff_qid,
+            branch_name=clean_branch,
+            worktree_path="",
+            base_sha="",
+            merged_tree_sha="",
+            owner_cid=eff_cid,
+            status="LOCK_DENIED",
+            referee_passed=False,
+            pytest_passed=False,
+            detail=skew_cfg_detail,
+            created_ns=created_ns,
+        )
+        return MergeResult(
+            ok=False,
+            queue_id=eff_qid,
+            branch_name=clean_branch,
+            base_branch=clean_base,
+            status="LOCK_DENIED",
+            detail=skew_cfg_detail,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        )
+
+    ok_ttl_arg, _ttl_ns_arg, ttl_err = _validate_ttl_ns(
+        slot_ttl_sec,
+        max_clock_skew_sec=eff_skew_sec,
+        min_ttl_sec=getattr(eff_cfg, "min_ttl_sec", 0.0),
+    )
+    ok_hb_arg, hb_sec_val, hb_err = _parse_nonneg_finite_sec(heartbeat_sec, "HEARTBEAT")
+    ok_rpc_arg, _rpc_sec_val, rpc_err = _parse_nonneg_finite_sec(rpc_latency_sec, "RPC_LATENCY")
+    if (not ok_ttl_arg) or (not ok_hb_arg) or hb_sec_val <= 0.0 or (not ok_rpc_arg):
+        param_err = ttl_err or (hb_err if not ok_hb_arg else ("INVALID_HEARTBEAT_NONPOSITIVE" if hb_sec_val <= 0.0 else rpc_err))
+        param_detail = f"MERGE_QUEUE_INVALID_TIMING_PARAMS: {param_err}"
+        _upsert_merge_queue_row(
+            history_backend,
+            queue_id=eff_qid,
+            branch_name=clean_branch,
+            worktree_path="",
+            base_sha="",
+            merged_tree_sha="",
+            owner_cid=eff_cid,
+            status="LOCK_DENIED",
+            referee_passed=False,
+            pytest_passed=False,
+            detail=param_detail,
+            created_ns=created_ns,
+        )
+        return MergeResult(
+            ok=False,
+            queue_id=eff_qid,
+            branch_name=clean_branch,
+            base_branch=clean_base,
+            status="LOCK_DENIED",
+            detail=param_detail,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        )
+
+    eff_strict_skew = bool(eff_skew_sec > 0.0) or bool(strict_skew_heartbeat)
+    if eff_strict_skew:
+        hb_ok, hb_margin = check_heartbeat_skew_headroom(
+            ttl_sec=slot_ttl_sec,
+            heartbeat_period_sec=heartbeat_sec,
+            rpc_latency_sec=rpc_latency_sec,
+            max_clock_skew_sec=eff_skew_sec,
+        )
+        if not hb_ok:
+            skew_detail = (
+                f"MERGE_QUEUE_SKEW_HEARTBEAT_HEADROOM_VIOLATED: margin_ns={hb_margin} "
+                f"(ttl_sec={slot_ttl_sec}, heartbeat_sec={heartbeat_sec}, rpc_latency_sec={rpc_latency_sec}, skew_sec={eff_skew_sec})"
+            )
+            _upsert_merge_queue_row(
+                history_backend,
+                queue_id=eff_qid,
+                branch_name=clean_branch,
+                worktree_path="",
+                base_sha="",
+                merged_tree_sha="",
+                owner_cid=eff_cid,
+                status="LOCK_DENIED",
+                referee_passed=False,
+                pytest_passed=False,
+                detail=skew_detail,
+                created_ns=created_ns,
+            )
+            return MergeResult(
+                ok=False,
+                queue_id=eff_qid,
+                branch_name=clean_branch,
+                base_branch=clean_base,
+                status="LOCK_DENIED",
+                detail=skew_detail,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+
     guard = SlotLeaseGuard(
         eff_backend,
         "local:merge_queue",
@@ -988,14 +1397,17 @@ def enqueue_and_merge(
         mode="EXCLUSIVE",
         pid=os.getpid(),
         intent_summary=f"merge_queue:{clean_branch}->{clean_base}",
-        ttl_sec=float(slot_ttl_sec),
-        heartbeat_sec=float(heartbeat_sec),
+        ttl_sec=slot_ttl_sec,
+        heartbeat_sec=heartbeat_sec,
         timeout_sec=eff_timeout,
         poll_interval_sec=0.05 if _is_test_runtime_detected() else 0.25,
         wait=True,
         health_probe=lambda: evaluate_health_predicate(non_gpu_merge_vram_delta, non_gpu_merge_ram_mb, 0),
         health_provider=eff_hp,
         raise_on_deny=False,
+        rpc_latency_sec=rpc_latency_sec,
+        strict_skew_heartbeat=eff_strict_skew,
+        max_clock_skew_sec=eff_skew_sec,
     )
 
     repo_lock = _get_repo_merge_lock(eff_root)
@@ -1011,6 +1423,32 @@ def enqueue_and_merge(
                 detail=deny_reason,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
+        entry_ns = time.time_ns()
+        if compute_safe_stop_ns(guard.expires_ns, eff_skew_sec) <= entry_ns or not guard.is_within_safe_window(now_ns=entry_ns):
+            skew_deny = f"MERGE_QUEUE_SKEW_WINDOW_EXHAUSTED: safe_stop_ns={guard.safe_stop_ns}"
+            _upsert_merge_queue_row(
+                history_backend,
+                queue_id=eff_qid,
+                branch_name=clean_branch,
+                worktree_path="",
+                base_sha="",
+                merged_tree_sha="",
+                owner_cid=eff_cid,
+                status="LOCK_DENIED",
+                referee_passed=False,
+                pytest_passed=False,
+                detail=skew_deny,
+                created_ns=created_ns,
+            )
+            return MergeResult(
+                ok=False,
+                queue_id=eff_qid,
+                branch_name=clean_branch,
+                base_branch=clean_base,
+                status="LOCK_DENIED",
+                detail=skew_deny,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
 
         _pre_base_wt_path, pre_base_wt_id = _resolve_base_worktree_info(eff_root, clean_base, eff_hp)
         snap_ok, block_detail, err_reason = _find_blocking_manifest_lock(
@@ -1019,6 +1457,7 @@ def enqueue_and_merge(
             eff_cfg.effective_manifests,
             time.time_ns(),
             target_worktree_id=pre_base_wt_id,
+            max_clock_skew_sec=eff_skew_sec,
         )
         if not snap_ok:
             _upsert_merge_queue_row(
@@ -1068,6 +1507,41 @@ def enqueue_and_merge(
                 detail=block_detail,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
+
+        if enforce_slot_taint_gate:
+            sf_ok, sf_block, sf_err = _check_coupled_slot_forest_clean(
+                eff_backend,
+                eff_cfg,
+                time.time_ns(),
+                coupled_slots=coupled_slots,
+                max_clock_skew_sec=eff_skew_sec,
+            )
+            if not sf_ok or sf_block:
+                sf_status = "ERROR" if not sf_ok else "SLOT_TAINT_BLOCKED"
+                sf_detail = sf_err if not sf_ok else sf_block
+                _upsert_merge_queue_row(
+                    history_backend,
+                    queue_id=eff_qid,
+                    branch_name=clean_branch,
+                    worktree_path="",
+                    base_sha="",
+                    merged_tree_sha="",
+                    owner_cid=eff_cid,
+                    status=sf_status,
+                    referee_passed=False,
+                    pytest_passed=False,
+                    detail=sf_detail,
+                    created_ns=created_ns,
+                )
+                return MergeResult(
+                    ok=False,
+                    queue_id=eff_qid,
+                    branch_name=clean_branch,
+                    base_branch=clean_base,
+                    status=sf_status,
+                    detail=sf_detail,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                )
 
         base_rev = _run_git(eff_root, ["rev-parse", "--verify", f"refs/heads/{clean_base}"], health_provider=eff_hp)
         if base_rev.returncode != 0:
@@ -1472,6 +1946,7 @@ def enqueue_and_merge(
             eff_cfg.effective_manifests,
             time.time_ns(),
             target_worktree_id=post_base_wt_id,
+            max_clock_skew_sec=eff_skew_sec,
         )
         if not post_ok:
             _upsert_merge_queue_row(
@@ -1614,19 +2089,17 @@ def enqueue_and_merge(
                     elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 )
 
-            hb_check = eff_backend.heartbeat_slot(
-                guard.slot_key,
+            pre_ok, pre_status, pre_detail = _verify_precommit_coupled_barrier(
+                eff_backend,
+                guard,
                 eff_cid,
-                fencing_token=int(guard.fencing_token or 0),
-                ttl_sec=float(slot_ttl_sec),
+                eff_cfg,
+                slot_ttl_sec=slot_ttl_sec,
+                target_worktree_id=post_base_wt_id,
+                enforce_slot_taint_gate=bool(enforce_slot_taint_gate),
+                coupled_slots=coupled_slots,
             )
-            if (
-                not isinstance(hb_check, dict)
-                or not bool(hb_check.get("ok"))
-                or int(hb_check.get("fencing_token") or 0) != int(guard.fencing_token or 0)
-                or int(hb_check.get("expires_ns") or 0) <= time.time_ns()
-            ):
-                detail = f"MERGE_QUEUE_LEASE_LOST: expected fencing_token={guard.fencing_token}"
+            if not pre_ok:
                 _upsert_merge_queue_row(
                     history_backend,
                     queue_id=eff_qid,
@@ -1635,10 +2108,10 @@ def enqueue_and_merge(
                     base_sha=t_k,
                     merged_tree_sha=merged_tree_sha,
                     owner_cid=eff_cid,
-                    status="LOCK_LOST",
+                    status=pre_status,
                     referee_passed=referee_ok,
                     pytest_passed=pytest_ok,
-                    detail=detail,
+                    detail=pre_detail,
                     created_ns=created_ns,
                 )
                 return MergeResult(
@@ -1646,7 +2119,7 @@ def enqueue_and_merge(
                     queue_id=eff_qid,
                     branch_name=clean_branch,
                     base_branch=clean_base,
-                    status="LOCK_LOST",
+                    status=pre_status,
                     base_sha=t_k,
                     branch_sha=b_head,
                     merged_tree_sha=merged_tree_sha,
@@ -1654,7 +2127,7 @@ def enqueue_and_merge(
                     referee_passed=referee_ok,
                     pytest_passed=pytest_ok,
                     dual_ffi_passed=dual_ffi_ok,
-                    detail=detail,
+                    detail=pre_detail,
                     elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 )
 
@@ -1693,19 +2166,17 @@ def enqueue_and_merge(
                     elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 )
         else:
-            hb_check = eff_backend.heartbeat_slot(
-                guard.slot_key,
+            pre_ok, pre_status, pre_detail = _verify_precommit_coupled_barrier(
+                eff_backend,
+                guard,
                 eff_cid,
-                fencing_token=int(guard.fencing_token or 0),
-                ttl_sec=float(slot_ttl_sec),
+                eff_cfg,
+                slot_ttl_sec=slot_ttl_sec,
+                target_worktree_id=post_base_wt_id,
+                enforce_slot_taint_gate=bool(enforce_slot_taint_gate),
+                coupled_slots=coupled_slots,
             )
-            if (
-                not isinstance(hb_check, dict)
-                or not bool(hb_check.get("ok"))
-                or int(hb_check.get("fencing_token") or 0) != int(guard.fencing_token or 0)
-                or int(hb_check.get("expires_ns") or 0) <= time.time_ns()
-            ):
-                detail = f"MERGE_QUEUE_LEASE_LOST: expected fencing_token={guard.fencing_token}"
+            if not pre_ok:
                 _upsert_merge_queue_row(
                     history_backend,
                     queue_id=eff_qid,
@@ -1714,10 +2185,10 @@ def enqueue_and_merge(
                     base_sha=t_k,
                     merged_tree_sha=merged_tree_sha,
                     owner_cid=eff_cid,
-                    status="LOCK_LOST",
+                    status=pre_status,
                     referee_passed=referee_ok,
                     pytest_passed=pytest_ok,
-                    detail=detail,
+                    detail=pre_detail,
                     created_ns=created_ns,
                 )
                 return MergeResult(
@@ -1725,7 +2196,7 @@ def enqueue_and_merge(
                     queue_id=eff_qid,
                     branch_name=clean_branch,
                     base_branch=clean_base,
-                    status="LOCK_LOST",
+                    status=pre_status,
                     base_sha=t_k,
                     branch_sha=b_head,
                     merged_tree_sha=merged_tree_sha,
@@ -1733,7 +2204,7 @@ def enqueue_and_merge(
                     referee_passed=referee_ok,
                     pytest_passed=pytest_ok,
                     dual_ffi_passed=dual_ffi_ok,
-                    detail=detail,
+                    detail=pre_detail,
                     elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 )
 
@@ -1806,3 +2277,94 @@ def enqueue_and_merge(
             detail=f"MERGED:{m_commit[:12]}",
             elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
+
+
+def check_worktree_branch_commutativity(
+    files_a: Sequence[str],
+    files_b: Sequence[str],
+    *,
+    symbol_deps_a: Optional[Sequence[str]] = None,
+    symbol_deps_b: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Check file-set disjointness and cross-file symbol independence for merge confluence."""
+    norm_a = {str(p or "").replace("\\", "/").strip() for p in files_a if str(p or "").strip()}
+    norm_b = {str(p or "").replace("\\", "/").strip() for p in files_b if str(p or "").strip()}
+    deps_a = {str(p or "").replace("\\", "/").strip() for p in (symbol_deps_a or ()) if str(p or "").strip()}
+    deps_b = {str(p or "").replace("\\", "/").strip() for p in (symbol_deps_b or ()) if str(p or "").strip()}
+    overlap = sorted(norm_a & norm_b)
+    cross_a_to_b = sorted(deps_a & norm_b)
+    cross_b_to_a = sorted(deps_b & norm_a)
+    commutes = (not overlap) and (not cross_a_to_b) and (not cross_b_to_a)
+    if overlap:
+        reason = "FILE_OVERLAP_SERIALIZE_REQUIRED"
+    elif cross_a_to_b or cross_b_to_a:
+        reason = "CROSS_FILE_SYMBOL_DEPENDENCY_REVERIFY_REQUIRED"
+    else:
+        reason = "DISJOINT_AND_SYMBOL_INDEPENDENT_CONFLUENT"
+    return {
+        "commutes": commutes,
+        "file_disjoint": not overlap,
+        "symbol_independent": (not cross_a_to_b) and (not cross_b_to_a),
+        "overlapping_files": overlap,
+        "cross_deps_a_on_b": cross_a_to_b,
+        "cross_deps_b_on_a": cross_b_to_a,
+        "reason": reason,
+    }
+
+
+def verify_merge_confluence_plan(branch_specs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Analyze pairwise commutativity across queued worktree branches for deterministic merge ordering."""
+    specs = list(branch_specs)
+    conflicts: List[Dict[str, Any]] = []
+    for i in range(len(specs)):
+        for j in range(i + 1, len(specs)):
+            a = specs[i]
+            b = specs[j]
+            chk = check_worktree_branch_commutativity(
+                a.get("changed_files") or (),
+                b.get("changed_files") or (),
+                symbol_deps_a=a.get("symbol_deps") or (),
+                symbol_deps_b=b.get("symbol_deps") or (),
+            )
+            if not chk["commutes"]:
+                conflicts.append(
+                    {
+                        "branch_a": str(a.get("branch_name") or f"branch_{i}"),
+                        "branch_b": str(b.get("branch_name") or f"branch_{j}"),
+                        **chk,
+                    }
+                )
+    ordered = sorted(
+        (str(s.get("branch_name") or f"branch_{idx}") for idx, s in enumerate(specs)),
+    )
+    return {
+        "confluent": len(conflicts) == 0,
+        "mode": "CONFLUENT_ORDER_INDEPENDENT" if not conflicts else "SERIALIZED_REVERIFY_REQUIRED",
+        "branch_count": len(specs),
+        "ordered_branches": ordered,
+        "conflicts": conflicts,
+    }
+
+
+def enqueue_and_merge_with_cas_retry(
+    branch_name: str,
+    *,
+    max_cas_retries: int = 3,
+    **kwargs: Any,
+) -> MergeResult:
+    """Bounded CAS rebase/re-verify wrapper retrying merge-tree when base branch moves."""
+    retries = max(0, min(8, int(max_cas_retries)))
+    last_res: Optional[MergeResult] = None
+    for attempt in range(retries + 1):
+        res = enqueue_and_merge(branch_name, **kwargs)
+        last_res = res
+        if res.ok:
+            return res
+        retryable = res.status == "ERROR" and (
+            res.detail == "BASE_BRANCH_MOVED_DURING_VERIFY"
+            or str(res.detail or "").startswith("UPDATE_REF_ERROR:")
+        )
+        if not retryable or attempt >= retries:
+            return res
+    assert last_res is not None
+    return last_res
