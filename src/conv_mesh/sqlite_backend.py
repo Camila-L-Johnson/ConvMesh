@@ -81,18 +81,13 @@ _INHERITED_ENV_LOCK = threading.Lock()
 _GUARD_THREAD_LOCAL = threading.local()
 _KERNEL32: Any = None
 _KERNEL32_LOCK = threading.Lock()
-_SCHEMA_CACHE_LOCK = threading.Lock()
-_SCHEMA_READY_FILES: Set[Tuple[int, int, str]] = set()
 _SQLITE_NO_CKPT_ON_CLOSE = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
 _SQLITE_HAS_RETURNING = getattr(sqlite3, "sqlite_version_info", (0, 0, 0)) >= (3, 35, 0)
-_SCHEMA_USER_VERSION_TAG = 0x434D0300  # "CM" + schema v3 tag (bits 8..30); lower 8 bits = prefix mask
+_SCHEMA_USER_VERSION_TAG = 0x434D0400  # "CM" + schema v4 tag (bits 8..30); bit 0 = default "mesh_" prefix
 
 
 def _schema_prefix_bit(table_prefix: str) -> int:
-    if table_prefix == "mesh_":
-        return 0x01
-    digest = hashlib.sha256(table_prefix.encode("ascii", "ignore")).digest()[0]
-    return 1 << (1 + (digest % 7))
+    return 0x01 if table_prefix == "mesh_" else 0
 
 
 def _apply_fast_wal_config(conn: sqlite3.Connection, *, ckpt_on_close: bool = False) -> None:
@@ -588,6 +583,7 @@ class SqliteLocalBackend:
         self._lineage_delegation_fn = lineage_delegation_fn or is_lineage_delegation_enabled
         self._schema_ready = False
         self._schema_file_id: Optional[Tuple[int, int]] = None
+        self._schema_ensured_in_tx = False
         self._lock = threading.Lock()
 
     @staticmethod
@@ -703,25 +699,14 @@ class SqliteLocalBackend:
         except OSError:
             return None
 
-    def _is_schema_cached_for_file(self, fid: Tuple[int, int]) -> bool:
-        with _SCHEMA_CACHE_LOCK:
-            return (fid[0], fid[1], self._table_prefix) in _SCHEMA_READY_FILES
-
     def _invalidate_schema_cache(self) -> None:
-        fid = self._schema_file_id or self._get_db_file_id()
         self._schema_ready = False
         self._schema_file_id = None
-        if fid is not None:
-            with _SCHEMA_CACHE_LOCK:
-                _SCHEMA_READY_FILES.discard((fid[0], fid[1], self._table_prefix))
+        self._schema_ensured_in_tx = False
 
     def _ensure_tables_in_tx(self, conn: sqlite3.Connection) -> None:
-        fid = self._schema_file_id or self._get_db_file_id()
-        if fid is not None:
-            with _SCHEMA_CACHE_LOCK:
-                if (fid[0], fid[1], self._table_prefix) in _SCHEMA_READY_FILES:
-                    self._schema_file_id = fid
-                    return
+        if self._schema_ready or self._schema_ensured_in_tx:
+            return
         tables = {
             str(r[0])
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -731,7 +716,10 @@ class SqliteLocalBackend:
             self._slots_tbl,
             self._holders_tbl,
             self._waiters_tbl,
+            self._nodes_tbl,
+            self._mq_tbl,
             "mesh_fencing_seq",
+            "mesh_mailbox",
             "mesh_mailbox_deliveries",
         )
         if any(tbl not in tables for tbl in required):
@@ -753,14 +741,9 @@ class SqliteLocalBackend:
                     conn.execute(f"PRAGMA user_version = {int(new_uv)};")
             except sqlite3.Error:
                 pass
-        if fid is None:
-            fid = self._get_db_file_id()
+        fid = self._get_db_file_id()
         if fid is not None:
             self._schema_file_id = fid
-            with _SCHEMA_CACHE_LOCK:
-                if len(_SCHEMA_READY_FILES) >= 512:
-                    _SCHEMA_READY_FILES.clear()
-                _SCHEMA_READY_FILES.add((fid[0], fid[1], self._table_prefix))
 
     def _next_fencing_token_in_tx(self, conn: sqlite3.Connection) -> int:
         if _SQLITE_HAS_RETURNING:
@@ -794,6 +777,9 @@ class SqliteLocalBackend:
         prefix_bit = _schema_prefix_bit(self._table_prefix)
         base_ensure = type(self)._ensure_tables_in_tx is SqliteLocalBackend._ensure_tables_in_tx
         with self._lock:
+            self._schema_ensured_in_tx = False
+            if force_schema_check:
+                self._schema_ready = False
             cur_fid: Optional[Tuple[int, int]] = None
             try:
                 st = self.db_path.stat()
@@ -803,7 +789,7 @@ class SqliteLocalBackend:
                     cur_fid = (int(st.st_dev), int(st.st_ino))
                     if self._schema_file_id != cur_fid:
                         self._schema_file_id = cur_fid
-                        self._schema_ready = False if force_schema_check else self._is_schema_cached_for_file(cur_fid)
+                        self._schema_ready = False
             except OSError:
                 self._invalidate_schema_cache()
             conn: Optional[sqlite3.Connection] = None
@@ -811,6 +797,7 @@ class SqliteLocalBackend:
             for attempt in range(_MAX_SQLITE_BUSY_RETRIES):
                 candidate: Optional[sqlite3.Connection] = None
                 pending_schema_ready = False
+                self._schema_ensured_in_tx = False
                 try:
                     candidate = sqlite3.connect(db_key, timeout=SQLITE_TIMEOUT_SEC, isolation_level=None)
                     _apply_fast_wal_config(candidate, ckpt_on_close=ckpt_on_close)
@@ -826,10 +813,6 @@ class SqliteLocalBackend:
                         if (cur_uv & ~0xFF) == _SCHEMA_USER_VERSION_TAG and (cur_uv & prefix_bit) != 0:
                             uv_matched = True
                             self._schema_file_id = cur_fid
-                            with _SCHEMA_CACHE_LOCK:
-                                if len(_SCHEMA_READY_FILES) >= 512:
-                                    _SCHEMA_READY_FILES.clear()
-                                _SCHEMA_READY_FILES.add((cur_fid[0], cur_fid[1], self._table_prefix))
                             if base_ensure:
                                 self._schema_ready = True
                     if not self._schema_ready:
@@ -843,10 +826,14 @@ class SqliteLocalBackend:
                         try:
                             self._ensure_tables_in_tx(candidate)
                             if write:
+                                self._schema_ensured_in_tx = True
                                 pending_schema_ready = True
                             else:
                                 candidate.execute("COMMIT")
                                 self._schema_ready = True
+                                fid_after = self._get_db_file_id()
+                                if fid_after is not None:
+                                    self._schema_file_id = fid_after
                         except Exception:
                             self._invalidate_schema_cache()
                             if candidate.in_transaction:
@@ -904,6 +891,9 @@ class SqliteLocalBackend:
                             time.sleep(0.01 + random.uniform(0.002, 0.015))
                 if pending_schema_ready:
                     self._schema_ready = True
+                    fid_after = self._get_db_file_id()
+                    if fid_after is not None:
+                        self._schema_file_id = fid_after
             except Exception:
                 if pending_schema_ready:
                     self._invalidate_schema_cache()
@@ -914,6 +904,7 @@ class SqliteLocalBackend:
                         pass
                 raise
             finally:
+                self._schema_ensured_in_tx = False
                 try:
                     conn.close()
                 except Exception:
@@ -962,7 +953,7 @@ class SqliteLocalBackend:
         schema_retried = False
         for attempt in range(_MAX_SQLITE_BUSY_RETRIES):
             try:
-                with self._connect(write=write) as conn:
+                with self._connect(write=write, force_schema_check=schema_retried) as conn:
                     return fn(conn)
             except sqlite3.OperationalError as exc:
                 self._invalidate_schema_cache()

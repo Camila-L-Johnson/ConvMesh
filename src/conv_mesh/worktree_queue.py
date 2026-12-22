@@ -691,9 +691,7 @@ def _upsert_merge_queue_row(
 ) -> None:
     now_ns = time.time_ns()
     mq_tbl = getattr(backend, "_mq_tbl", "mesh_merge_queue")
-    with backend._connect(write=True) as conn:
-        conn.execute(
-            f"""
+    sql = f"""
             INSERT INTO {mq_tbl} (
                 queue_id, branch_name, worktree_path, base_sha, merged_tree_sha,
                 owner_cid, status, referee_passed, pytest_passed, detail, created_ns, updated_ns
@@ -708,22 +706,31 @@ def _upsert_merge_queue_row(
                 pytest_passed = excluded.pytest_passed,
                 detail = excluded.detail,
                 updated_ns = excluded.updated_ns
-            """,
-            (
-                queue_id,
-                branch_name,
-                worktree_path,
-                base_sha,
-                merged_tree_sha,
-                owner_cid,
-                status,
-                1 if referee_passed else 0,
-                1 if pytest_passed else 0,
-                str(detail or "")[:1000],
-                created_ns,
-                now_ns,
-            ),
-        )
+            """
+    params = (
+        queue_id,
+        branch_name,
+        worktree_path,
+        base_sha,
+        merged_tree_sha,
+        owner_cid,
+        status,
+        1 if referee_passed else 0,
+        1 if pytest_passed else 0,
+        str(detail or "")[:1000],
+        created_ns,
+        now_ns,
+    )
+
+    def _do_upsert(conn: Any) -> None:
+        conn.execute(sql, params)
+
+    runner = getattr(backend, "_run_with_retry", None)
+    if callable(runner):
+        runner(_do_upsert, write=True)
+    else:
+        with backend._connect(write=True) as conn:
+            _do_upsert(conn)
 
 
 def list_merge_queue(

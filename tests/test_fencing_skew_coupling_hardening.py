@@ -1262,6 +1262,107 @@ class TestHardeningFencingSkewAndCoupling(unittest.TestCase):
         rep_good = replay_protocol_trace(good_trace)
         self.assertTrue(rep_good["replay_passed"], rep_good["violations"])
 
+    def test_13_sqlite_schema_init_immune_to_posix_inode_reuse_and_dropped_tables(self) -> None:
+        import sqlite3
+        from conv_mesh.worktree_queue import _upsert_merge_queue_row
+
+        td = self._make_tmp_dir("cm_inode_reuse_")
+        cfg = _make_coupled_cfg(max_clock_skew_sec=0.0, min_ttl_sec=1.0)
+
+        # Rapid create -> init -> delete -> recreate cycles exercise POSIX ext4 inode recycling.
+        for i in range(16):
+            sub = td / f"cycle_{i}"
+            sub.mkdir(parents=True, exist_ok=True)
+            db_p = sub / "mesh.db"
+            bk = SqliteLocalBackend(db_path=db_p, project_root=td, config=cfg, default_node_id="node0")
+            if i % 2 == 0:
+                bk.ensure_schema()
+                conn = sqlite3.connect(str(db_p), timeout=5.0)
+                try:
+                    w_cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(mesh_waiters)").fetchall()}
+                    tbls = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                finally:
+                    conn.close()
+                self.assertIn("mode", w_cols)
+                self.assertIn("mesh_merge_queue", tbls)
+            else:
+                _upsert_merge_queue_row(
+                    bk,
+                    queue_id=f"qid-{i}",
+                    branch_name="feat/inode-reuse",
+                    worktree_path="",
+                    base_sha="",
+                    merged_tree_sha="",
+                    owner_cid="cid-inode",
+                    status="LOCK_DENIED",
+                    referee_passed=False,
+                    pytest_passed=False,
+                    detail="inode-reuse-smoke",
+                    created_ns=time.time_ns(),
+                )
+                conn = sqlite3.connect(str(db_p), timeout=5.0)
+                try:
+                    cnt = int(conn.execute("SELECT COUNT(*) FROM mesh_merge_queue WHERE queue_id = ?", (f"qid-{i}",)).fetchone()[0])
+                finally:
+                    conn.close()
+                self.assertEqual(cnt, 1)
+            for sidecar in (db_p, Path(f"{db_p}-wal"), Path(f"{db_p}-shm")):
+                if sidecar.exists():
+                    sidecar.unlink()
+            sub.rmdir()
+
+        # Pre-existing >=4096B SQLite file without conv_mesh tables (user_version == 0) must still initialize cleanly.
+        legacy_db = td / "legacy_empty.db"
+        raw_conn = sqlite3.connect(str(legacy_db), timeout=5.0)
+        try:
+            raw_conn.execute("CREATE TABLE external_dummy (id INTEGER PRIMARY KEY)")
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+        bk_leg = SqliteLocalBackend(db_path=legacy_db, project_root=td, config=cfg, default_node_id="node0")
+        _upsert_merge_queue_row(
+            bk_leg,
+            queue_id="qid-legacy",
+            branch_name="feat/legacy",
+            worktree_path="",
+            base_sha="",
+            merged_tree_sha="",
+            owner_cid="cid-legacy",
+            status="LOCK_DENIED",
+            referee_passed=False,
+            pytest_passed=False,
+            detail="legacy-init",
+            created_ns=time.time_ns(),
+        )
+
+        # Dropping mesh_merge_queue on an already user_version-tagged DB must recover via _run_with_retry + force_schema_check.
+        drop_conn = sqlite3.connect(str(legacy_db), timeout=5.0)
+        try:
+            drop_conn.execute("DROP TABLE mesh_merge_queue")
+            drop_conn.commit()
+        finally:
+            drop_conn.close()
+        _upsert_merge_queue_row(
+            bk_leg,
+            queue_id="qid-recovered",
+            branch_name="feat/recovered",
+            worktree_path="",
+            base_sha="",
+            merged_tree_sha="",
+            owner_cid="cid-recovered",
+            status="LOCK_DENIED",
+            referee_passed=False,
+            pytest_passed=False,
+            detail="dropped-table-recovery",
+            created_ns=time.time_ns(),
+        )
+        chk_conn = sqlite3.connect(str(legacy_db), timeout=5.0)
+        try:
+            rec_cnt = int(chk_conn.execute("SELECT COUNT(*) FROM mesh_merge_queue WHERE queue_id = 'qid-recovered'").fetchone()[0])
+        finally:
+            chk_conn.close()
+        self.assertEqual(rec_cnt, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
