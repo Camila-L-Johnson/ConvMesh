@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import fnmatch
+import math
 import os
 import sys
 from pathlib import Path
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import AbstractSet, Any, Dict, FrozenSet, List, Optional, Sequence
+    from typing import AbstractSet, Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+
+MAX_TTL_SEC = 86400.0 * 30.0
 
 _MAX_DOT_GIT_FILE_BYTES = 4096
 
@@ -1119,3 +1122,64 @@ def resolve_disk_target(
         except OSError:
             return None
     return cand
+
+
+def _sec_to_ns_exact(val: float, *, ceil: bool = False) -> int:
+    if math.isfinite(val) and val.is_integer():
+        return int(val) * 1_000_000_000
+    from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+
+    try:
+        d = Decimal(str(val)) * Decimal(1_000_000_000)
+        return int(d.to_integral_value(rounding=ROUND_CEILING if ceil else ROUND_FLOOR))
+    except (InvalidOperation, ValueError):
+        return int(math.ceil(val * 1_000_000_000)) if ceil else int(val * 1_000_000_000)
+
+
+def _parse_nonneg_finite_sec(raw: Any, label: str) -> Tuple[bool, float, str]:
+    if isinstance(raw, bool):
+        return False, 0.0, f"INVALID_{label}: boolean {label.lower()} is not allowed"
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return False, 0.0, f"INVALID_{label}: non-numeric {label.lower()}={raw!r}"
+    if not math.isfinite(val) or val < 0.0:
+        return False, 0.0, f"INVALID_{label}: {label.lower()}={raw!r} must be finite >= 0"
+    return True, val, ""
+
+
+def _validate_ttl_ns(
+    ttl_sec: Any,
+    *,
+    max_clock_skew_sec: Any = 0.0,
+    min_ttl_sec: Any = 0.0,
+) -> Tuple[bool, int, str]:
+    if isinstance(ttl_sec, bool):
+        return False, 0, "INVALID_TTL: boolean ttl_sec is not allowed"
+    try:
+        val = float(ttl_sec)
+    except (TypeError, ValueError):
+        return False, 0, f"INVALID_TTL: non-numeric ttl_sec={ttl_sec!r}"
+    if not math.isfinite(val) or val <= 0.0 or val > MAX_TTL_SEC:
+        return False, 0, f"INVALID_TTL: ttl_sec={ttl_sec!r} must be finite and in (0, {MAX_TTL_SEC}]"
+    raw_ns = _sec_to_ns_exact(val, ceil=False)
+    if raw_ns < 1:
+        return False, 0, f"INVALID_TTL: sub-nanosecond ttl_sec={ttl_sec!r} quantizes below 1 ns"
+    ok_sk, skew_s, err_sk = _parse_nonneg_finite_sec(max_clock_skew_sec, "CLOCK_SKEW")
+    if not ok_sk:
+        return False, 0, err_sk
+    skew_ns = _sec_to_ns_exact(skew_s, ceil=True) if skew_s > 0.0 else 0
+    if skew_ns > 0 and raw_ns <= 2 * skew_ns:
+        return (
+            False,
+            0,
+            f"TTL_BELOW_CLOCK_SKEW_FLOOR: ttl_ns={raw_ns} must strictly exceed 2*delta_clk={2 * skew_ns}",
+        )
+    ok_mn, min_s, err_mn = _parse_nonneg_finite_sec(min_ttl_sec, "MIN_TTL")
+    if not ok_mn or min_s > MAX_TTL_SEC:
+        return False, 0, (err_mn or f"INVALID_MIN_TTL: min_ttl_sec={min_ttl_sec!r} exceeds MAX_TTL_SEC")
+    if min_s > 0.0:
+        min_ns = _sec_to_ns_exact(min_s, ceil=True)
+        if raw_ns < min_ns:
+            return False, 0, f"TTL_BELOW_MIN_FLOOR: ttl_ns={raw_ns} < min_ttl_ns={min_ns}"
+    return True, raw_ns, ""

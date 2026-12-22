@@ -30,6 +30,7 @@ from conv_mesh.hooks.pretool import (
 from conv_mesh.hooks.wire_adapter import is_command_tool, is_file_edit_tool, normalize_hook_input
 from conv_mesh.paths import (
     _is_hard_exclusive_manifest,
+    _validate_ttl_ns,
     compute_file_sha256 as _compute_file_sha256,
     resolve_disk_target as _resolve_disk_target,
 )
@@ -221,8 +222,6 @@ def _fast_sqlite_refresh_or_release(
             norm_items.append((tf, rel, _is_hard_exclusive_manifest(rel, config.effective_manifests)))
     if not norm_items:
         return True
-
-    from conv_mesh.sqlite_backend import _validate_ttl_ns
 
     eff_skew = getattr(config, "max_clock_skew_sec", 0.0)
     eff_min_ttl = getattr(config, "min_ttl_sec", 0.0)

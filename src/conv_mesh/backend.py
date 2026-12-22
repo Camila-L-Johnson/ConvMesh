@@ -27,7 +27,7 @@ from conv_mesh.health import (
     evaluate_health_predicate,
     get_local_node_id,
 )
-from conv_mesh.paths import resolve_workspace_root
+from conv_mesh.paths import MAX_TTL_SEC, resolve_workspace_root
 from conv_mesh.protocols import HealthCheckResult, HealthProvider
 
 _FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
@@ -38,7 +38,6 @@ DEFAULT_SLOT_TTL_SEC = 20.0
 DEFAULT_HEARTBEAT_SEC = 5.0
 DEFAULT_MANIFEST_TTL_SEC = 120.0
 DEFAULT_ADVISORY_FILE_TTL_SEC = 45.0
-MAX_TTL_SEC = 86400.0 * 30.0
 
 HARD_EXCLUSIVE_MANIFESTS = DEFAULT_MANIFESTS
 

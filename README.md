@@ -260,7 +260,7 @@ serializability, bounded clock-skew mutual exclusion, depth-1 drain isolation,
 taint containment, write-ahead NATS reconciliation, merge-queue CAS, quiet-turn
 hook byte accounting, and a unified four-subsystem coupled product automaton)
 is machine-checked in zero-Mathlib Lean 4 (`40` primary audited declarations
-within `135` source theorems across `8` domain modules, `7,516` domain / `7,688`
+within `135` source theorems across `8` domain modules, `7,516` domain / `7,694`
 combined LOC, `0` `sorry`, standard axioms only), cross-checked with `29/29`
 tri-query Z3 `5.1.0` SMT audits (`87` queries), and verified at runtime by a
 compiled zero-Mathlib Lean 4 `trace_monitor` executable in

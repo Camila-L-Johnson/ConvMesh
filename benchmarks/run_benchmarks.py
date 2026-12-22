@@ -65,7 +65,10 @@ def _interp_quantile(ordered: Sequence[float], q: float) -> float:
         return 0.0
     if len(ordered) == 1:
         return float(ordered[0])
-    pos = max(0.0, min(1.0, float(q))) * (len(ordered) - 1)
+    qf = float(q)
+    if not math.isfinite(qf):
+        qf = 0.0
+    pos = max(0.0, min(1.0, qf)) * (len(ordered) - 1)
     lo = int(math.floor(pos))
     hi = int(math.ceil(pos))
     frac = pos - lo
@@ -265,6 +268,46 @@ def _mp_unguarded_lock_worker(
         pass
 
 
+def _mp_os_filelock_worker(
+    target_file_str: str,
+    lock_file_str: str,
+    worker_id: int,
+    ready_q: Any,
+    go_ev: Any,
+) -> None:
+    """OS-level advisory/mandatory file-lock baseline (fcntl.flock / msvcrt.locking, zero sleep)."""
+    target = Path(target_file_str)
+    lock_file = Path(lock_file_str)
+    ready_q.put(worker_id)
+    go_ev.wait(timeout=30.0)
+    with open(lock_file, "r+b") as lfh:
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                lfh.seek(0)
+                try:
+                    msvcrt.locking(lfh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.0005)
+            try:
+                cur = target.read_text(encoding="utf-8")
+                target.write_text(cur + f"dep_{worker_id}=1\n", encoding="utf-8")
+            finally:
+                lfh.seek(0)
+                msvcrt.locking(lfh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                cur = target.read_text(encoding="utf-8")
+                target.write_text(cur + f"dep_{worker_id}=1\n", encoding="utf-8")
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
 def _mp_merge_worker(
     repo_str: str,
     wt_root_str: str,
@@ -344,12 +387,8 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
     n_spawns = 6 if quick else 200
     n_inproc = 15 if quick else 200
 
-    def _run_spawn_once(isolated: bool, payload_text: str) -> float:
-        cmd = (
-            [sys.executable, "-I", "-S", "-O", str(launcher), "pretool"]
-            if isolated
-            else [sys.executable, str(launcher), "pretool"]
-        )
+    def _run_spawn_once(py_flags: Sequence[str], payload_text: str) -> float:
+        cmd = [sys.executable, *py_flags, str(launcher), "pretool"]
         t0 = time.perf_counter_ns()
         proc = subprocess.run(
             cmd,
@@ -365,33 +404,45 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
         )
         dt_ms = (time.perf_counter_ns() - t0) / 1e6
         if proc.returncode != 0:
-            kind = "Isolated (-I -S -O)" if isolated else "Default"
-            raise RuntimeError(f"{kind} hook spawn failed: {proc.stderr}")
+            kind = " ".join(py_flags) if py_flags else "Default"
+            raise RuntimeError(f"Hook spawn ({kind}) failed: {proc.stderr}")
         return dt_ms
 
+    flags_iso_opt = ("-I", "-S", "-O")
+    flags_iso_no_opt = ("-I", "-S")
+    flags_default: Tuple[str, ...] = ()
+
     for idx in range(n_warmup):
-        _run_spawn_once(True, ro_json)
-        _run_spawn_once(True, rw_lock_json if idx % 2 == 0 else rw_cmd_json)
-        _run_spawn_once(False, ro_json)
+        _run_spawn_once(flags_iso_opt, ro_json)
+        _run_spawn_once(flags_iso_no_opt, ro_json)
+        _run_spawn_once(flags_iso_opt, rw_lock_json if idx % 2 == 0 else rw_cmd_json)
+        _run_spawn_once(flags_default, ro_json)
 
     ro_samples: List[float] = []
+    ro_no_opt_samples: List[float] = []
     rw_occ_samples: List[float] = []
     std_samples: List[float] = []
     for trial_idx in range(n_spawns):
         rw_json = rw_lock_json if trial_idx % 2 == 0 else rw_cmd_json
-        phase = trial_idx % 3
-        if phase == 0:
-            ro_samples.append(_run_spawn_once(True, ro_json))
-            rw_occ_samples.append(_run_spawn_once(True, rw_json))
-            std_samples.append(_run_spawn_once(False, ro_json))
-        elif phase == 1:
-            rw_occ_samples.append(_run_spawn_once(True, rw_json))
-            std_samples.append(_run_spawn_once(False, ro_json))
-            ro_samples.append(_run_spawn_once(True, ro_json))
-        else:
-            std_samples.append(_run_spawn_once(False, ro_json))
-            ro_samples.append(_run_spawn_once(True, ro_json))
-            rw_occ_samples.append(_run_spawn_once(True, rw_json))
+        phase = trial_idx % 4
+        order = (
+            ("ro", "ro_no_opt", "rw", "std")
+            if phase == 0
+            else ("ro_no_opt", "rw", "std", "ro")
+            if phase == 1
+            else ("rw", "std", "ro", "ro_no_opt")
+            if phase == 2
+            else ("std", "ro", "ro_no_opt", "rw")
+        )
+        for arm in order:
+            if arm == "ro":
+                ro_samples.append(_run_spawn_once(flags_iso_opt, ro_json))
+            elif arm == "ro_no_opt":
+                ro_no_opt_samples.append(_run_spawn_once(flags_iso_no_opt, ro_json))
+            elif arm == "rw":
+                rw_occ_samples.append(_run_spawn_once(flags_iso_opt, rw_json))
+            else:
+                std_samples.append(_run_spawn_once(flags_default, ro_json))
 
     inproc_samples: List[float] = []
     for _ in range(n_inproc):
@@ -403,11 +454,17 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
         inproc_samples.append(dt_ms)
 
     ro_summary = _summarize_samples(ro_samples, seed=101)
+    ro_no_opt_summary = _summarize_samples(ro_no_opt_samples, seed=105)
     rw_summary = _summarize_samples(rw_occ_samples, seed=102)
     std_summary = _summarize_samples(std_samples, seed=103)
     inproc_summary = _summarize_samples(inproc_samples, seed=104)
     speedup_pct = (
         round(((std_summary["p50"] - ro_summary["p50"]) / std_summary["p50"]) * 100.0, 2)
+        if std_summary["p50"] > 0
+        else 0.0
+    )
+    no_opt_speedup_pct = (
+        round(((std_summary["p50"] - ro_no_opt_summary["p50"]) / std_summary["p50"]) * 100.0, 2)
         if std_summary["p50"] > 0
         else 0.0
     )
@@ -418,13 +475,16 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
         "warmup_trials_discarded": n_warmup,
         "interleaved": True,
         "flags": ["-I", "-S", "-O"],
+        "no_opt_flags": ["-I", "-S"],
         "inproc_trials": n_inproc,
         "profile_a_ro_ms": ro_summary,
         "profile_a_s_o_ms": dict(ro_summary),
+        "profile_a_ro_no_opt_ms": ro_no_opt_summary,
         "profile_a_rw_occ_ms": rw_summary,
         "default_python_ms": std_summary,
         "inproc_pretool_ms": inproc_summary,
         "startup_reduction_pct": speedup_pct,
+        "no_opt_startup_reduction_pct": no_opt_speedup_pct,
     }
 
 
@@ -495,6 +555,37 @@ def _run_unguarded_lockfile_baseline(ctx: Any, target_file: Path, workers: int) 
     return max(0, workers - present)
 
 
+def _run_os_filelock_baseline(ctx: Any, target_file: Path, lock_file: Path, workers: int) -> Tuple[int, float]:
+    """Run N spawned processes performing OS file-locked (fcntl/msvcrt) RMW on a shared lockfile."""
+    target_file.write_text("base=0\n", encoding="utf-8")
+    lock_file.write_bytes(b"0")
+    ready_q = ctx.Queue()
+    go_ev = ctx.Event()
+    procs = [
+        ctx.Process(
+            target=_mp_os_filelock_worker,
+            args=(str(target_file), str(lock_file), i, ready_q, go_ev),
+        )
+        for i in range(workers)
+    ]
+    for p in procs:
+        p.start()
+    for _ in range(workers):
+        ready_q.get(timeout=30.0)
+    t0 = time.perf_counter_ns()
+    go_ev.set()
+    for p in procs:
+        p.join(timeout=30.0)
+        if p.exitcode not in (0, None):
+            raise RuntimeError(f"OS file-lock worker failed with exitcode={p.exitcode}")
+    wall_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
+    ready_q.close()
+    ready_q.join_thread()
+    final_text = target_file.read_text(encoding="utf-8")
+    present = sum(1 for i in range(workers) if f"dep_{i}=1" in final_text)
+    return max(0, workers - present), wall_ms
+
+
 def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dict[str, Any]:
     """Axis 2: Measure multiprocessing OCC, drain exclusion, stale-PID fencing, and merge queue."""
     from conv_mesh.config import ConvMeshConfig
@@ -518,10 +609,12 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
 
         pre_walls: List[float] = []
         cold_walls: List[float] = []
+        oslock_walls: List[float] = []
         total_granted = 0
         total_rejected = 0
         split_brain_total = 0
         unguarded_lost_total = 0
+        oslock_lost_total = 0
 
         for wave in range(n_occ_waves):
             pre_db = sub / f"pre_w{wave}.db"
@@ -543,6 +636,11 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
             unguarded_lost_total += _run_unguarded_lockfile_baseline(
                 ctx, sub / f"unguarded_w{wave}.lock", n_workers
             )
+            fl_lost, fl_wall = _run_os_filelock_baseline(
+                ctx, sub / f"oslock_w{wave}.lock", sub / f"oslock_w{wave}.lck", n_workers
+            )
+            oslock_lost_total += fl_lost
+            oslock_walls.append(fl_wall)
 
         # 2b. Hierarchical EXCLUSIVE_DRAIN blocks all N child gpu_worker claims
         drain_db = sub / "drain.db"
@@ -572,6 +670,7 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
 
         pre_summary = _summarize_samples(pre_walls, seed=200 + n_workers)
         cold_summary = _summarize_samples(cold_walls, seed=300 + n_workers)
+        oslock_summary = _summarize_samples(oslock_walls, seed=350 + n_workers)
         scaling_rows.append(
             {
                 "workers": n_workers,
@@ -582,6 +681,8 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
                 "occ_wall_ms": pre_summary["median"],
                 "prewarmed_occ_wall_ms": pre_summary,
                 "cold_init_occ_wall_ms": cold_summary,
+                "os_filelock_wall_ms": oslock_summary,
+                "os_filelock_lost_updates": oslock_lost_total,
                 "unguarded_lost_updates": unguarded_lost_total,
                 "drain_child_violations": child_admissions,
             }
@@ -713,11 +814,13 @@ def run_axis2_concurrency_scaling(work_dir: Path, *, quick: bool = False) -> Dic
         "execution_model": "multiprocessing_spawn",
         "occ_waves_per_n": n_occ_waves,
         "unguarded_baseline_disclosure": (
-            "Spawned processes perform unguarded read-sleep(2ms)-write without file locks or OCC."
+            "Deterministic saturated unguarded RMW control (2ms overlap window, no locks/OCC); "
+            "paired with OS file-lock baseline (fcntl.flock / msvcrt.locking, zero artificial sleep)."
         ),
         "scaling": scaling_rows,
         "total_split_brain_events": sum(r["occ_split_brain_events"] for r in scaling_rows),
         "total_drain_violations": sum(r["drain_child_violations"] for r in scaling_rows),
+        "total_os_filelock_lost_updates": sum(r["os_filelock_lost_updates"] for r in scaling_rows),
         "total_unguarded_lost_updates": sum(r["unguarded_lost_updates"] for r in scaling_rows),
         "stale_pid_fencing_recovery": {
             "recovered": all_recovered,
@@ -1118,7 +1221,9 @@ def capture_live_coupled_trace(
     *,
     nats_url: Optional[str] = None,
 ) -> List[str]:
-    """Execute a live coupled 4-subsystem run and emit TraceMonitorMain.lean wire lines."""
+    """Execute a live coupled 4-subsystem run with per-step DB/KV/Git state readbacks."""
+    import sqlite3
+
     from conv_mesh.config import ConvMeshConfig
     from conv_mesh.nats_backend import KV_LEASES_PREFIX, KV_LEASES_STREAM, NatsJetStreamBackend
     from conv_mesh.sqlite_backend import SqliteLocalBackend
@@ -1128,6 +1233,8 @@ def capture_live_coupled_trace(
     wt_root = work_dir / "trace_wts"
     db_path = work_dir / "trace_mesh.db"
     node_id = f"trace_{uuid.uuid4().hex[:6]}"
+    parent_slot = f"{node_id}:vm_host"
+    child_slot = f"{node_id}:gpu_train"
     cfg = ConvMeshConfig(
         node_id=node_id,
         hierarchies={"vm_host": ("gpu_train",)},
@@ -1185,13 +1292,55 @@ def capture_live_coupled_trace(
     t_phys = 10_000_000
     base_perf = time.perf_counter_ns()
     model_fence = init_fence
-    current_sha = 1
-    tip = 0
+    init_rev_count = int(_git(repo, "rev-list", "--first-parent", "--count", "refs/heads/main"))
+    sha_id_map: Dict[str, int] = {_git(repo, "rev-parse", "refs/heads/main^{tree}"): 1}
+    backend_kind = "nats_jetstream" if nats_url else "sqlite_wal"
     lines: List[str] = [
-        "# Live coupled protocol trace captured from executed conv-mesh backend",
+        f"# Live coupled protocol trace captured from executed conv-mesh ({backend_kind}) with per-step DB/KV/Git readbacks",
         "CFG 500 2048",
-        f"INIT {delta_clk_ns} 2 {t_phys} {init_fence} {current_sha} {tip} clean_free 0 clean_free",
+        f"INIT {delta_clk_ns} 2 {t_phys} {init_fence} 1 0 clean_free 0 clean_free",
     ]
+
+    def _read_live_fence() -> int:
+        if nats_url:
+            seq_rec, _ = backend._kv_get(KV_LEASES_STREAM, KV_LEASES_PREFIX, "seq.global")
+            return max(0, int((seq_rec or {}).get("next_token", 1)) - 1)
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            row = conn.execute("SELECT next_token FROM mesh_fencing_seq WHERE seq_key = 'global'").fetchone()
+            return max(0, int(row[0]) - 1) if row is not None else 0
+        finally:
+            conn.close()
+
+    def _read_live_parent_state() -> Tuple[str, int]:
+        snap = backend.status_snapshot()
+        slots = {str(s.get("slot_key") or ""): s for s in (snap.get("slots") or [])}
+        p_rec = slots.get(parent_slot) or {}
+        c_rec = slots.get(child_slot) or {}
+        p_health = str(p_rec.get("health_state") or "CLEAN_FREE").upper()
+        p_mode = str(p_rec.get("mode") or "").upper()
+        c_health = str(c_rec.get("health_state") or "CLEAN_FREE").upper()
+        if p_health == "TAINTED_RECOVERY":
+            return "tainted_recovery", 1
+        if p_mode == "EXCLUSIVE_DRAIN" and p_health == "HELD":
+            return "exclusive_drain", 0
+        if p_mode == "SHARED_PARENT" or c_health == "HELD":
+            return "shared_parent", 0
+        return "clean_free", 0
+
+    def _read_live_git_state() -> Tuple[int, int]:
+        tree_hex = _git(repo, "rev-parse", "refs/heads/main^{tree}")
+        if tree_hex not in sha_id_map:
+            sha_id_map[tree_hex] = len(sha_id_map) + 1
+        cur_tip = max(0, int(_git(repo, "rev-list", "--first-parent", "--count", "refs/heads/main")) - init_rev_count)
+        return sha_id_map[tree_hex], cur_tip
+
+    def _emit_live_expect_state(tag: str) -> None:
+        live_fence = _read_live_fence()
+        live_sha, live_tip = _read_live_git_state()
+        live_parent, live_pdt = _read_live_parent_state()
+        lines.append(f"# LIVE_READBACK ({backend_kind}): {tag}")
+        lines.append(f"EXPECT_STATE {t_phys} {live_fence} {live_sha} {live_tip} {live_parent} {live_pdt}")
 
     def _sync_clock() -> int:
         nonlocal t_phys
@@ -1221,6 +1370,7 @@ def capture_live_coupled_trace(
         _sync_fence_to(int(d_m0.fencing_token) - 1)
         lines.append(f"STEP claim_manifest 0 1 {clk} {ttl_ns}")
         model_fence = int(d_m0.fencing_token)
+        _emit_live_expect_state("after_claim_manifest_0")
 
         d_conflict = backend.claim_manifest("Cargo.lock", "99", file_sha256=cargo_sha, ttl_sec=30.0)
         if d_conflict.allowed:
@@ -1233,6 +1383,7 @@ def capture_live_coupled_trace(
         _sync_fence_to(int(d_m1.fencing_token) - 1)
         lines.append(f"STEP claim_manifest 1 2 {clk} {ttl_ns}")
         model_fence = int(d_m1.fencing_token)
+        _emit_live_expect_state("after_claim_manifest_1")
 
         spec1 = create_worktree("trace_wt_1", "feat/trace-1", base_ref="main", project_root=repo, worktree_root=wt_root)
         created_specs.append(spec1)
@@ -1241,6 +1392,7 @@ def capture_live_coupled_trace(
         _git(wt1, "add", "Cargo.lock")
         _git(wt1, "commit", "-m", "trace commit 1")
 
+        _pre_sha1, pre_tip1 = _read_live_git_state()
         res1 = enqueue_and_merge(
             spec1.branch_name,
             base_branch="main",
@@ -1251,30 +1403,32 @@ def capture_live_coupled_trace(
             backend=backend,
             config=cfg,
             health_provider=hp,
-            coupled_slots=[f"{node_id}:vm_host", f"{node_id}:gpu_train"],
+            coupled_slots=[parent_slot, child_slot],
         )
         if not res1.ok or not mq_captures:
             raise RuntimeError(f"Trace merge 1 failed: {res1}")
         _mq_cid1, mq_tok1 = mq_captures[-1]
+        post_sha1, _post_tip1 = _read_live_git_state()
         clk = _sync_clock()
         _sync_fence_to(mq_tok1 - 1)
         lines.append(f"STEP acquire_merge_queue 1 {clk} {ttl_ns}")
         model_fence = mq_tok1
-        current_sha += 1
-        lines.append(f"STEP coupled_merge_commit 0 1 {int(d_m0.fencing_token)} {tip} {current_sha} {clk}")
-        tip += 1
+        lines.append(f"STEP coupled_merge_commit 0 1 {int(d_m0.fencing_token)} {pre_tip1} {post_sha1} {clk}")
         lines.append("STEP release_merge_queue 1")
+        _emit_live_expect_state("after_coupled_merge_1")
 
         rel_m0 = backend.release_manifest("Cargo.lock", "1", fencing_token=d_m0.fencing_token)
         if not rel_m0.get("ok"):
             raise RuntimeError(f"Trace release_manifest(0) failed: {rel_m0}")
         lines.append(f"STEP release_manifest 0 1 {int(d_m0.fencing_token)}")
+        _emit_live_expect_state("after_release_manifest_0")
 
         # Refresh manifest 1 against new SHA before commit 2
         rel_m1 = backend.release_manifest("app.py", "2", fencing_token=d_m1.fencing_token)
         if not rel_m1.get("ok"):
             raise RuntimeError(f"Trace release_manifest(1) failed: {rel_m1}")
         lines.append(f"STEP release_manifest 1 2 {int(d_m1.fencing_token)}")
+        _emit_live_expect_state("after_release_manifest_1")
 
         app_sha2 = hashlib.sha256((repo / "app.py").read_bytes()).hexdigest()
         d_m1b = backend.claim_manifest("app.py", "2", file_sha256=app_sha2, ttl_sec=30.0)
@@ -1284,6 +1438,7 @@ def capture_live_coupled_trace(
         _sync_fence_to(int(d_m1b.fencing_token) - 1)
         lines.append(f"STEP claim_manifest 1 2 {clk} {ttl_ns}")
         model_fence = int(d_m1b.fencing_token)
+        _emit_live_expect_state("after_claim_manifest_1b")
 
         spec2 = create_worktree("trace_wt_2", "feat/trace-2", base_ref="main", project_root=repo, worktree_root=wt_root)
         created_specs.append(spec2)
@@ -1292,6 +1447,7 @@ def capture_live_coupled_trace(
         _git(wt2, "add", "app.py")
         _git(wt2, "commit", "-m", "trace commit 2")
 
+        _pre_sha2, pre_tip2 = _read_live_git_state()
         res2 = enqueue_and_merge(
             spec2.branch_name,
             base_branch="main",
@@ -1302,28 +1458,27 @@ def capture_live_coupled_trace(
             backend=backend,
             config=cfg,
             health_provider=hp,
-            coupled_slots=[f"{node_id}:vm_host", f"{node_id}:gpu_train"],
+            coupled_slots=[parent_slot, child_slot],
         )
         if not res2.ok or len(mq_captures) < 2:
             raise RuntimeError(f"Trace merge 2 failed: {res2}")
         _mq_cid2, mq_tok2 = mq_captures[-1]
+        post_sha2, _post_tip2 = _read_live_git_state()
         clk = _sync_clock()
         _sync_fence_to(mq_tok2 - 1)
         lines.append(f"STEP acquire_merge_queue 2 {clk} {ttl_ns}")
         model_fence = mq_tok2
-        current_sha += 1
-        lines.append(f"STEP coupled_merge_commit 1 2 {int(d_m1b.fencing_token)} {tip} {current_sha} {clk}")
-        tip += 1
+        lines.append(f"STEP coupled_merge_commit 1 2 {int(d_m1b.fencing_token)} {pre_tip2} {post_sha2} {clk}")
         lines.append("STEP release_merge_queue 2")
+        _emit_live_expect_state("after_coupled_merge_2")
 
         rel_m1b = backend.release_manifest("app.py", "2", fencing_token=d_m1b.fencing_token)
         if not rel_m1b.get("ok"):
             raise RuntimeError(f"Trace release_manifest(1b) failed: {rel_m1b}")
         lines.append(f"STEP release_manifest 1 2 {int(d_m1b.fencing_token)}")
+        _emit_live_expect_state("after_release_manifest_1b")
 
         # Phase B: Hierarchical EXCLUSIVE_DRAIN exclusion
-        parent_slot = f"{node_id}:vm_host"
-        child_slot = f"{node_id}:gpu_train"
         d_drain = backend.try_claim_slot(parent_slot, "drain_owner", mode="EXCLUSIVE_DRAIN", pid=os.getpid(), ttl_sec=30.0)
         if not d_drain.allowed:
             raise RuntimeError(f"Trace drain claim failed: {d_drain}")
@@ -1334,11 +1489,14 @@ def capture_live_coupled_trace(
         _sync_fence_to(int(d_drain.fencing_token) - 1)
         lines.append("STEP admit_exclusive_drain")
         model_fence = int(d_drain.fencing_token)
+        _sync_fence_to(_read_live_fence())
+        _emit_live_expect_state("after_admit_exclusive_drain")
 
         rel_drain = backend.release_slot(parent_slot, "drain_owner", fencing_token=d_drain.fencing_token)
         if not rel_drain.get("ok"):
             raise RuntimeError(f"Trace drain release failed: {rel_drain}")
         lines.append("STEP release_exclusive_drain 1 0 16384 1")
+        _emit_live_expect_state("after_release_exclusive_drain")
 
         # Phase C: Clean child job -> shared parent release
         hp.leaked = False
@@ -1349,12 +1507,15 @@ def capture_live_coupled_trace(
         _sync_fence_to(int(d_ch_ok.fencing_token) - 1)
         lines.append(f"STEP claim_child 0 {clk} {ttl_ns}")
         model_fence = int(d_ch_ok.fencing_token)
+        _sync_fence_to(_read_live_fence())
+        _emit_live_expect_state("after_claim_child_clean")
 
         rel_ch_ok = backend.release_slot(child_slot, "clean_worker", fencing_token=d_ch_ok.fencing_token)
         if not rel_ch_ok.get("ok"):
             raise RuntimeError(f"Trace clean child release failed: {rel_ch_ok}")
         lines.append("STEP release_child 0 1 0 16384 1")
         lines.append("STEP release_shared_parent")
+        _emit_live_expect_state("after_release_child_clean")
 
         # Phase D: Child VRAM leak -> pending taint -> blocked parent clear -> child recovery -> clean parent clear
         d_ch_fault = backend.try_claim_slot(child_slot, "faulty_worker", mode="EXCLUSIVE", pid=os.getpid(), ttl_sec=30.0)
@@ -1364,14 +1525,19 @@ def capture_live_coupled_trace(
         _sync_fence_to(int(d_ch_fault.fencing_token) - 1)
         lines.append(f"STEP claim_child 0 {clk} {ttl_ns}")
         model_fence = int(d_ch_fault.fencing_token)
+        _sync_fence_to(_read_live_fence())
+        _emit_live_expect_state("after_claim_child_faulty")
 
         clean_hc = hp.evaluate_slot_release_health(parent_slot)
         hp.leaked = True
         rel_dirty = backend.release_slot(child_slot, "faulty_worker", fencing_token=d_ch_fault.fencing_token)
         if str(rel_dirty.get("health_state") or "") != "TAINTED_RECOVERY":
             raise RuntimeError(f"Expected trace child TAINTED_RECOVERY, got {rel_dirty}")
+        if not nats_url:
+            lines.append("# SQLite folds child+parent taint into one WAL tx; modeled via 2-step stage+reconcile with 0 conflicts")
         lines.append("STEP release_child_dirty_stage_pending 0 1 240000 4096 1")
         lines.append("STEP reconcile_pending_child 0")
+        _emit_live_expect_state("after_dirty_child_release_and_parent_taint")
 
         premature = backend.clear_tainted_slot(parent_slot, "op_cid", health_check=clean_hc)
         if premature.get("ok"):
@@ -1385,13 +1551,15 @@ def capture_live_coupled_trace(
         clr_ch = backend.clear_tainted_slot(child_slot, "op_cid")
         if not clr_ch.get("ok"):
             raise RuntimeError(f"Trace child clear failed: {clr_ch}")
+        lines.append("# Runtime auto-clears child-derived parent taint on last child recovery; modeled via recover_tainted_child + clear_parent_taint")
         lines.append("STEP recover_tainted_child 0 1 0 16384 1")
+        lines.append("STEP clear_parent_taint 1 0 16384 1")
+        _emit_live_expect_state("after_recover_child_and_auto_clear_parent")
 
         clr_par = backend.clear_tainted_slot(parent_slot, "op_cid")
         if not clr_par.get("ok"):
             raise RuntimeError(f"Trace parent clear failed: {clr_par}")
-        lines.append("STEP clear_parent_taint 1 0 16384 1")
-        lines.append(f"EXPECT_STATE {t_phys} {model_fence} {current_sha} {tip} clean_free 0")
+        _emit_live_expect_state("after_idempotent_parent_clear")
         return lines
     finally:
         backend.try_claim_slot = orig_try_claim  # type: ignore[method-assign]
@@ -1604,6 +1772,7 @@ def run_all_benchmarks(
             report["axis2e_nats_jetstream"] = a2e
         if trace_lines is not None:
             report["live_trace_steps"] = sum(1 for ln in trace_lines if ln.startswith("STEP "))
+            report["live_trace_expect_checkpoints"] = sum(1 for ln in trace_lines if ln.startswith("EXPECT_STATE "))
         report["markdown_table"] = format_markdown_summary(report)
         return report
     finally:

@@ -42,6 +42,7 @@ from conv_mesh.paths import (
     _is_ephemeral_non_repo_path,
     _is_hard_exclusive_manifest,
     _normalize_canonical_rel_path,
+    _validate_ttl_ns,
     plugin_data_dir,
     resolve_db_path,
     resolve_git_common_dir,
@@ -972,8 +973,6 @@ def _fast_sqlite_advisory_touch(
                 pass
     else:
         eff_min_ttl = min_ttl_sec
-
-    from conv_mesh.sqlite_backend import _validate_ttl_ns
 
     ttl_ok, ttl_ns, ttl_err = _validate_ttl_ns(
         ttl_sec,
