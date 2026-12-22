@@ -1,0 +1,59 @@
+name: conv-mesh macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub-hosted macOS runner label"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conv-mesh-macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-test:
+    timeout-minutes: 15
+    runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pure-stdlib package (--no-deps)
+        run: python -m pip install --no-deps --disable-pip-version-check --no-compile .
+
+      - name: Run standalone zero-outbound-network and core tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Re-run tests under python -O
+        run: python -O -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Verify CLI doctor, read-only audit, and package-data
+        run: |
+          conv-mesh-hook --help
+          conv-mesh-triage --help
+          conv-mesh-hook doctor . --json
+          conv-mesh-hook audit . --markdown
+          python -c "from pathlib import Path; import conv_mesh.mcp.server as s; assert s.APP_HTML_PATH.is_file(); skills = list((Path(s.__file__).resolve().parents[1] / 'community' / 'skills').glob('*/SKILL.md')); assert len(skills) == 6, skills"
+
+      - name: Verify Profile A ZIP build and benchmark quick smoke (Python 3.12)
+        run: |
+          python scripts/build_plugin_zips.py --out-dir dist_plugins --write-checksums --verify --json
+          python benchmarks/run_benchmarks.py --quick --markdown
