@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "conv-mesh",
+  "displayName": "Conv Mesh",
+  "version": "1.2.3",
+  "description": "Zero-dependency cross-conversation coordination core, lifecycle hook harness, Git worktree merge queue, async peer mailbox, and 4-panel MCP App side pane.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "multi-agent",
+    "concurrency",
+    "mcp",
+    "git-worktree",
+    "lockfile",
+    "hooks",
+    "sqlite"
+  ],
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/Camila-L-Johnson/ConvMesh",
+  "repository": "https://github.com/Camila-L-Johnson/ConvMesh",
+  "author": {
+    "name": "Camila L. Johnson",
+    "url": "https://github.com/Camila-L-Johnson"
+  },
+  "suggestedPrompts": [
+    "Open the Conv Mesh dashboard to inspect active compute slots, worktrees, and peer messages",
+    "Check workspace status and claim a lockfile lease or compute slot before running a heavy build",
+    "Create an isolated Git worktree for this feature and coordinate merges with parallel sessions"
+  ]
+}
