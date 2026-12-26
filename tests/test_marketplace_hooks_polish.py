@@ -1237,6 +1237,44 @@ class TestMarketplaceHooksPolish(unittest.TestCase):
         self.assertEqual(native_tr_proc.stdout.strip(), "{}")
         self.assertFalse((idle_data / "python_bin.json").exists())
 
+        # 8. Win32 8.3 short-path parity (e.g. RUNNER~1 on GitHub Actions windows-latest)
+        if sys.platform == "win32":
+            import ctypes
+
+            short_repo = _init_git_repo(self.tmp_root / "long_runneradmin_shortpath_repo")
+            buf = ctypes.create_unicode_buffer(4096)
+            n_chars = ctypes.windll.kernel32.GetShortPathNameW(str(short_repo), buf, 4096)
+            short_repo_str = buf.value if n_chars > 0 else str(short_repo)
+            short_info = resolve_git_common_dir(Path(short_repo_str))
+            short_data = self.tmp_root / "launch_short83_data"
+            short_db = short_data / "workspaces" / short_info.repo_hash[:16] / "mesh.db"
+            short_db.parent.mkdir(parents=True, exist_ok=True)
+            short_db.write_bytes(b"")
+            short_proc = subprocess.run(
+                [node_bin, str(launch_mjs), "posttool"],
+                cwd=str(bundle_dir),
+                env=_base_env(short_data),
+                input=json.dumps(
+                    {
+                        "conversationId": "cid-win-short83",
+                        "cwd": short_repo_str,
+                        "workspacePaths": [short_repo_str],
+                        "toolCall": {"name": "edit_file", "args": {"Path": os.path.join(short_repo_str, "app.py")}},
+                    },
+                    allow_nan=False,
+                ),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+                creationflags=_NO_WINDOW,
+            )
+            self.assertEqual(short_proc.returncode, 0, short_proc.stderr)
+            self.assertTrue(
+                (short_data / "python_bin.json").is_file(),
+                f"posttool skipped Python on Win32 8.3 short path {short_repo_str!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

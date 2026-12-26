@@ -50,10 +50,22 @@ function parsePayloadQuiet(raw) {
   }
 }
 
+function canonicalPath(rawPath) {
+  try {
+    const resolved =
+      typeof fs.realpathSync.native === "function"
+        ? fs.realpathSync.native(rawPath)
+        : fs.realpathSync(rawPath);
+    return PLATFORM === "win32" ? resolved.replace(/^\\\\\?\\/, "") : resolved;
+  } catch {
+    return path.resolve(rawPath);
+  }
+}
+
 function isSameOrInside(childPath, parentPath) {
   try {
-    const c = path.resolve(childPath);
-    const p = path.resolve(parentPath);
+    const c = canonicalPath(childPath);
+    const p = canonicalPath(parentPath);
     const cNorm = PLATFORM === "win32" ? c.toLowerCase() : c;
     const pNorm = PLATFORM === "win32" ? p.toLowerCase() : p;
     const pPrefix = pNorm.endsWith(path.sep) ? pNorm : pNorm + path.sep;
@@ -293,13 +305,7 @@ function defaultPluginDataDir() {
 
 function fallbackWorkspaceDbPath(dirPath) {
   try {
-    let realDir;
-    try {
-      realDir = fs.realpathSync(dirPath);
-    } catch {
-      realDir = path.resolve(dirPath);
-    }
-    let resolved = realDir.replace(/\\/g, "/");
+    let resolved = canonicalPath(dirPath).replace(/\\/g, "/");
     if (PLATFORM === "win32") {
       resolved = resolved.toLowerCase();
     }
