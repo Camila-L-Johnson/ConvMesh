@@ -38,6 +38,7 @@ IDE_DESCRIPTIONS: Dict[str, str] = {
 }
 
 _CURSOR_FILE_EDIT_MATCHER = "Edit|Write|StrReplace|MultiStrReplace|Delete|MultiEdit|NotebookEdit|apply_patch"
+_TIGHT_TOOL_MATCHER = "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file"
 
 
 def _hook_cmd(event: str, *, hook_entrypoint: str = "conv-mesh-hook") -> str:
@@ -249,6 +250,8 @@ def _merge_hook_entry(existing: Any, cmd: str, matcher: str = "") -> List[Dict[s
             if str(entry.get("command") or "").strip() == cmd:
                 if matcher == "" and entry.get("matcher") == "*":
                     entry["matcher"] = ""
+                elif matcher and entry.get("matcher") in ("", "*", None):
+                    entry["matcher"] = matcher
                 return items
             hooks_list = entry.get("hooks")
             if isinstance(hooks_list, list):
@@ -256,6 +259,8 @@ def _merge_hook_entry(existing: Any, cmd: str, matcher: str = "") -> List[Dict[s
                     if isinstance(h, dict) and str(h.get("command") or "").strip() == cmd:
                         if matcher == "" and entry.get("matcher") == "*":
                             entry["matcher"] = ""
+                        elif matcher and entry.get("matcher") in ("", "*", None):
+                            entry["matcher"] = matcher
                         return items
     items.append(
         {
@@ -263,6 +268,21 @@ def _merge_hook_entry(existing: Any, cmd: str, matcher: str = "") -> List[Dict[s
             "hooks": [{"type": "command", "command": cmd}],
         }
     )
+    return items
+
+
+def _merge_flat_hook_entry(existing: Any, cmd: str) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = list(existing) if isinstance(existing, list) else []
+    for entry in items:
+        if isinstance(entry, dict):
+            if str(entry.get("command") or "").strip() == cmd:
+                return items
+            hooks_list = entry.get("hooks")
+            if isinstance(hooks_list, list):
+                for h in hooks_list:
+                    if isinstance(h, dict) and str(h.get("command") or "").strip() == cmd:
+                        return items
+    items.append({"type": "command", "command": cmd})
     return items
 
 
@@ -391,6 +411,8 @@ def build_ide_plan(
     clean_mcp_ep = _validate_entrypoint(mcp_entrypoint, "mcp_entrypoint")
     pre_cmd = _hook_cmd("pretool", hook_entrypoint=clean_hook_ep)
     post_cmd = _hook_cmd("posttool", hook_entrypoint=clean_hook_ep)
+    preinv_cmd = _hook_cmd("preinvocation", hook_entrypoint=clean_hook_ep)
+    stop_cmd = _hook_cmd("stop", hook_entrypoint=clean_hook_ep)
     mcp_entry = _mcp_server_entry(clean_mcp_ep, enable_gpu_probe=bool(enable_gpu_probe))
     plans: List[Dict[str, Any]] = []
 
@@ -399,8 +421,10 @@ def build_ide_plan(
             hooks_p = root / ".agents" / "hooks.json"
             h_doc = _read_json_dict(hooks_p)
             cm_hooks = dict(h_doc.get("conv-mesh") or {}) if isinstance(h_doc.get("conv-mesh"), dict) else {}
-            cm_hooks["PreToolUse"] = _merge_hook_entry(cm_hooks.get("PreToolUse"), pre_cmd, matcher="")
-            cm_hooks["PostToolUse"] = _merge_hook_entry(cm_hooks.get("PostToolUse"), post_cmd, matcher="")
+            cm_hooks["PreToolUse"] = _merge_hook_entry(cm_hooks.get("PreToolUse"), pre_cmd, matcher=_TIGHT_TOOL_MATCHER)
+            cm_hooks["PostToolUse"] = _merge_hook_entry(cm_hooks.get("PostToolUse"), post_cmd, matcher=_TIGHT_TOOL_MATCHER)
+            cm_hooks["PreInvocation"] = _merge_flat_hook_entry(cm_hooks.get("PreInvocation"), preinv_cmd)
+            cm_hooks["Stop"] = _merge_flat_hook_entry(cm_hooks.get("Stop"), stop_cmd)
             h_doc["conv-mesh"] = cm_hooks
             plans.append({"ide": ide, "path": hooks_p, "format": "json", "content": h_doc})
 
@@ -418,9 +442,9 @@ def build_ide_plan(
             p_doc.setdefault(
                 "suggestedPrompts",
                 [
-                    "Open the Conv Mesh panel with mesh_open_panel to inspect compute slots, worktrees, peer mailbox, and metrics",
-                    "Claim a compute slot or hard-exclusive lockfile lease before modifying shared resources",
-                    "Poll peer Q&A inbox and coordinate worktree merges via the serialized merge queue",
+                    "Open the Conv Mesh dashboard to inspect active compute slots, worktrees, and peer messages",
+                    "Check workspace status and claim a lockfile lease or compute slot before running a heavy build",
+                    "Create an isolated Git worktree for this feature and coordinate merges with parallel sessions",
                 ],
             )
             plans.append({"ide": ide, "path": plugin_manifest_p, "format": "json", "content": p_doc})

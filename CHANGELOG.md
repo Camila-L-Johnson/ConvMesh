@@ -2,6 +2,16 @@
 
 All notable changes to `conv-mesh` are documented in this file.
 
+## [1.2.3]
+
+### Added
+- **Universal Cross-OS Marketplace Plugin Bundle (`conv-mesh-plugin-marketplace.zip`)**: Added `plugin_bundle/scripts/launch.mjs` (zero-dependency Node ESM launcher with direct `sys.executable` caching in `${PLUGIN_DATA}/python_bin.json`, Windows Store stub skipping, and zero-spawn idle fast paths for `PreInvocation`, `Stop`, and safe `PostToolUse` calls), universal `plugin_bundle/hooks.json`, `plugin_bundle/mcp_config.json`, `plugin_bundle/README.md`, and Marketplace schema/license/keywords/natural-language `suggestedPrompts` + ~10% padded `assets/logo.svg` in `plugin_bundle/`.
+- **Self-Contained `marketplace` Branch Staging & MCP Tool Annotations**: Added `--stage-marketplace-dir` to `scripts/build_plugin_zips.py` for clean `marketplace` branch distribution, plus MCP tool `title` and `annotations` metadata across all 11 tools in `conv_mesh/mcp/server.py`.
+- **Expanded Lifecycle Hooks (`PreInvocation` & `Stop`)**: Tightened `PreToolUse`/`PostToolUse` hook matchers to command and file-edit tools across universal and OS-targeted plugin bundles, and wired flat `PreInvocation` (`conv-mesh-wakeup`) and `Stop` (`conv-mesh-cleanup`) handlers alongside `-X utf8` / `-u` UTF-8 stdio flags.
+
+### Changed
+- **Kebab-Case Bundled Skills, MCP-First Docs & Standard `scripts/` Layout**: Renamed all 6 bundled skill folders in `plugin_bundle/skills/` and `src/conv_mesh/community/skills/` to kebab-case (`conv-mesh*`) to match frontmatter names (with underscore lookup compatibility preserved in `resolve_skill_dir_name()`), updated plugin README/rules/skills to put MCP tools first with optional `pipx install conv-mesh` CLI instructions, and moved plugin entrypoints to `plugin_bundle/scripts/run_hook.py` and `plugin_bundle/scripts/run_server.py` (with UTF-8 stdio reconfiguration and `scripts/_vendor` resolution).
+
 ## 1.2.2
 
 ### Added

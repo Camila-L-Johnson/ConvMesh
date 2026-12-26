@@ -258,12 +258,12 @@ class TestZeroOutboundNetworkAstGuard(unittest.TestCase):
         self.assertTrue(_scan_ast_network_violations("import asyncio as aio\naio.open_connection('1.2.3.4', 80)\n", "bad3b.py"))
         self.assertTrue(_scan_ast_network_violations("import urllib as u\nu.request.urlopen('example')\n", "bad4.py"))
         self.assertTrue(
-            _scan_ast_network_violations("import socket\nsocket.socket()\n", "plugin_bundle/hooks/run_hook.py")
+            _scan_ast_network_violations("import socket\nsocket.socket()\n", "plugin_bundle/scripts/run_hook.py")
         )
         self.assertTrue(
             _scan_ast_network_violations(
                 "import urllib as u\nu.request.urlopen('example')\n",
-                "plugin_bundle/mcp/run_server.py",
+                "plugin_bundle/scripts/run_server.py",
             )
         )
 
@@ -276,22 +276,54 @@ class TestPluginBundleAndLicense(unittest.TestCase):
             "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
         )
         pb_dir = PKG_ROOT / "plugin_bundle"
-        for hooks_name in ("hooks.win.json", "hooks.unix.json"):
+        for hooks_name, expected_cmd_sub in (
+            ("hooks.json", "node ./scripts/launch.mjs"),
+            ("hooks.win.json", "./scripts/run_hook.py"),
+            ("hooks.unix.json", "./scripts/run_hook.py"),
+        ):
             raw = (pb_dir / hooks_name).read_text(encoding="utf-8")
             self.assertNotIn("${PLUGIN_ROOT}", raw)
             doc = json.loads(raw)
+            self.assertEqual(
+                set(doc.keys()),
+                {"conv-mesh-pretool", "conv-mesh-posttool", "conv-mesh-wakeup", "conv-mesh-cleanup"},
+            )
             for hook_group in doc.values():
                 for ev_entries in hook_group.values():
                     for entry in ev_entries:
-                        for h in entry.get("hooks", []):
-                            self.assertIn("./hooks/run_hook.py", h.get("command", ""))
+                        handlers = entry.get("hooks", []) if "hooks" in entry else [entry]
+                        for h in handlers:
+                            self.assertIn(expected_cmd_sub, h.get("command", ""))
+        mkt_mcp = json.loads((pb_dir / "mcp_config.json").read_text(encoding="utf-8"))
+        mkt_srv = mkt_mcp["mcpServers"]["conv-mesh"]
+        self.assertEqual(mkt_srv.get("command"), "node")
+        self.assertEqual(list(mkt_srv.get("args") or []), ["${PLUGIN_ROOT}/scripts/launch.mjs", "mcp"])
         for mcp_name in ("mcp_config.win.json", "mcp_config.unix.json"):
             doc = json.loads((pb_dir / mcp_name).read_text(encoding="utf-8"))
             srv = doc["mcpServers"]["conv-mesh"]
             args = list(srv.get("args") or [])
-            for flag in ("-I", "-S", "-O", "${PLUGIN_ROOT}/mcp/run_server.py"):
+            for flag in ("-I", "-S", "-O", "-X", "utf8", "-u", "${PLUGIN_ROOT}/scripts/run_server.py"):
                 self.assertIn(flag, args)
+        launch_mjs_raw = (pb_dir / "scripts" / "launch.mjs").read_bytes()
+        self.assertEqual([b for b in launch_mjs_raw if b not in (0x09, 0x0A) and not (0x20 <= b <= 0x7E)], [])
+        launch_mjs_txt = launch_mjs_raw.decode("utf-8")
+        for forbidden_net in ("node:http", "node:https", "node:net", "node:tls", "node:dgram", "node:dns", "fetch("):
+            self.assertNotIn(forbidden_net, launch_mjs_txt)
+        bundle_readme_raw = (pb_dir / "README.md").read_bytes()
+        self.assertEqual([b for b in bundle_readme_raw if b not in (0x09, 0x0A) and not (0x20 <= b <= 0x7E)], [])
+        for skill_dir in (
+            "conv-mesh",
+            "conv-mesh-context-hygiene",
+            "conv-mesh-perf-triage",
+            "conv-mesh-safe-handoff",
+            "conv-mesh-workspace-audit",
+            "conv-mesh-worktree-flow",
+        ):
+            self.assertTrue((pb_dir / "skills" / skill_dir / "SKILL.md").is_file(), f"Missing {skill_dir}")
         pjson = json.loads((pb_dir / "plugin.json").read_text(encoding="utf-8"))
+        self.assertTrue(pjson.get("$schema"))
+        self.assertEqual(pjson.get("license"), "Apache-2.0")
+        self.assertTrue(isinstance(pjson.get("keywords"), list) and len(pjson["keywords"]) >= 5)
         self.assertEqual(pjson.get("logo"), "assets/logo.svg")
         self.assertTrue(pjson.get("homepage"))
         self.assertTrue(pjson.get("repository"))
@@ -303,6 +335,87 @@ class TestPluginBundleAndLicense(unittest.TestCase):
         self.assertIn("<svg", svg_txt)
         self.assertIn('viewBox="0 0 128 128"', svg_txt)
         self.assertNotIn("<script", svg_txt.lower())
+
+    def test_stage_marketplace_dir_and_tools_annotations(self) -> None:
+        from conv_mesh.mcp.server import TOOLS
+
+        self.assertEqual(len(TOOLS), 11)
+        for tool in TOOLS:
+            title = tool.get("title")
+            ann = tool.get("annotations")
+            self.assertIsInstance(title, str)
+            self.assertTrue(bool(title and title.strip()))
+            self.assertIsInstance(ann, dict)
+            self.assertEqual(ann.get("title"), title)
+            self.assertIs(ann.get("openWorldHint"), False)
+            self.assertIsInstance(ann.get("readOnlyHint"), bool)
+            self.assertIsInstance(ann.get("destructiveHint"), bool)
+            self.assertIsInstance(ann.get("idempotentHint"), bool)
+
+        tmp = Path(tempfile.mkdtemp(prefix="conv_mesh_stage_ci_"))
+        try:
+            out_dir = tmp / "dist_plugins"
+            stage_dir = tmp / "dist_marketplace"
+            script_path = PKG_ROOT / "scripts" / "build_plugin_zips.py"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "--repo-root",
+                    str(PKG_ROOT),
+                    "--out-dir",
+                    str(out_dir),
+                    "--stage-marketplace-dir",
+                    str(stage_dir),
+                    "--write-checksums",
+                    "--verify",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+                creationflags=_NO_WINDOW_FLAGS,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            res = json.loads(proc.stdout)
+            self.assertTrue(res.get("ok"), res)
+            stage_info = res.get("marketplace_stage") or {}
+            self.assertTrue(stage_info.get("ok"), stage_info)
+            for rel in (
+                "plugin.json",
+                "hooks.json",
+                "mcp_config.json",
+                "assets/logo.svg",
+                "README.md",
+                "LICENSE",
+                "scripts/launch.mjs",
+                "scripts/run_hook.py",
+                "scripts/run_server.py",
+                "scripts/_vendor/conv_mesh/__init__.py",
+                "skills/conv-mesh/SKILL.md",
+                "skills/conv-mesh-context-hygiene/SKILL.md",
+                "skills/conv-mesh-perf-triage/SKILL.md",
+                "skills/conv-mesh-safe-handoff/SKILL.md",
+                "skills/conv-mesh-workspace-audit/SKILL.md",
+                "skills/conv-mesh-worktree-flow/SKILL.md",
+            ):
+                self.assertTrue((stage_dir / Path(rel)).is_file(), f"Missing staged file: {rel}")
+
+            scripts_dir = str(PKG_ROOT / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import build_plugin_zips as bpz
+
+            bad_pjson = json.loads((stage_dir / "plugin.json").read_text(encoding="utf-8"))
+            bad_pjson["suggestedPrompts"] = ["Call mesh_open_panel to inspect slots"]
+            bad_errs = bpz._verify_plugin_json(bad_pjson, "synthetic")
+            self.assertTrue(
+                any("PLUGIN_JSON_RAW_TOOL_IN_SUGGESTED_PROMPTS" in e for e in bad_errs),
+                bad_errs,
+            )
+        finally:
+            _rmtree_safe(tmp)
 
 
 class TestStandaloneCoreSmoke(unittest.TestCase):
@@ -791,6 +904,10 @@ class TestWave1ASecurityAndProtocolRegressions(unittest.TestCase):
         self.assertFalse((self.tmp / ".agents" / "mcp_config.json").exists())
         ag_plugin_dir = self.tmp / ".agents" / "plugins" / "conv-mesh"
         self.assertTrue((ag_plugin_dir / "plugin.json").is_file())
+        ag_pjson = json.loads((ag_plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+        ag_prompts = ag_pjson.get("suggestedPrompts") or []
+        self.assertEqual(len(ag_prompts), 3)
+        self.assertFalse(any("mesh_open_panel" in str(p) for p in ag_prompts))
         ag_mcp = json.loads((ag_plugin_dir / "mcp_config.json").read_text(encoding="utf-8"))
         self.assertEqual(ag_mcp["mcpServers"]["conv-mesh"]["command"], "python")
         self.assertEqual(ag_mcp["mcpServers"]["conv-mesh"]["args"], ["-m", "conv_mesh.mcp.server"])

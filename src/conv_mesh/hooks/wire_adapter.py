@@ -153,6 +153,9 @@ _CURSOR_EVENTS = frozenset(
 )
 
 
+_AGENT_PLUGINS_1_1_ENV_VALUES = frozenset({"agent_plugins_1_1", "agent-plugins-1.1", "portable_1_1"})
+
+
 def is_antigravity_payload(payload: Any) -> bool:
     if not isinstance(payload, dict):
         return False
@@ -163,6 +166,9 @@ def is_antigravity_payload(payload: Any) -> bool:
 
 
 def detect_host_schema(payload: Any) -> str:
+    env_schema = os.environ.get("CONV_MESH_WIRE_SCHEMA", "").strip().lower()
+    if env_schema in _AGENT_PLUGINS_1_1_ENV_VALUES:
+        return "agent_plugins_1_1"
     if is_antigravity_payload(payload):
         return "antigravity"
     if isinstance(payload, dict):
@@ -183,6 +189,16 @@ def detect_host_schema(payload: Any) -> str:
             return "goose"
         if "vscode_session_id" in payload or "workspaceFolders" in payload:
             return "vscode"
+        if (
+            "tool_profile" in payload
+            or ("hook_event_name" in payload and "continuation_active" in payload)
+            or (
+                payload.get("hook_event_name") == "PostToolUse"
+                and "tool_result" in payload
+                and "tool_response" not in payload
+            )
+        ):
+            return "agent_plugins_1_1"
         if "tool_name" in payload or "tool_input" in payload or "hook_event_name" in payload:
             if os.environ.get("GEMINI_CLI_SESSION_ID", "").strip():
                 return "gemini_cli"
@@ -427,6 +443,14 @@ def _normalize_event_name(raw_event: str, default_event: str) -> str:
         return "PreToolUse"
     if low in ("aftertool", "aftershellexecution", "aftermcpexecution", "afterfileedit", "posttooluse", "post-tool-use"):
         return "PostToolUse"
+    if low in ("preinvocation", "pre-invocation", "pre_invocation"):
+        return "PreInvocation"
+    if low in ("userpromptsubmit", "user-prompt-submit", "user_prompt_submit"):
+        return "UserPromptSubmit"
+    if low in ("sessionstart", "session-start", "session_start"):
+        return "SessionStart"
+    if low in ("stop",):
+        return "Stop"
     return clean
 
 
@@ -444,21 +468,22 @@ def _detect_payload_error(payload: Dict[str, Any]) -> bool:
                     return True
             except (TypeError, ValueError):
                 pass
-    tool_resp = payload.get("tool_response")
-    if isinstance(tool_resp, dict):
-        if tool_resp.get("is_error") or tool_resp.get("isError") or tool_resp.get("error"):
-            return True
-        tr_status = str(tool_resp.get("status") or "").strip().lower()
-        if tr_status in ("error", "failed", "failure"):
-            return True
-        for exit_k in ("exit_code", "exitCode"):
-            tr_ec = tool_resp.get(exit_k)
-            if tr_ec is not None and not isinstance(tr_ec, bool):
-                try:
-                    if int(tr_ec) != 0:
-                        return True
-                except (TypeError, ValueError):
-                    pass
+    for resp_key in ("tool_response", "tool_result"):
+        tool_resp = payload.get(resp_key)
+        if isinstance(tool_resp, dict):
+            if tool_resp.get("is_error") or tool_resp.get("isError") or tool_resp.get("error"):
+                return True
+            tr_status = str(tool_resp.get("status") or "").strip().lower()
+            if tr_status in ("error", "failed", "failure"):
+                return True
+            for exit_k in ("exit_code", "exitCode"):
+                tr_ec = tool_resp.get(exit_k)
+                if tr_ec is not None and not isinstance(tr_ec, bool):
+                    try:
+                        if int(tr_ec) != 0:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
     return False
 
 
@@ -530,6 +555,16 @@ def normalize_hook_input(payload: Any, *, default_event: str = "PreToolUse") -> 
     }
 
 
+def should_emit_empty_stdout(
+    payload: Any,
+    adapted_out: Any,
+    *,
+    hook_event: str = "PreToolUse",
+) -> bool:
+    _ = hook_event
+    return detect_host_schema(payload) == "agent_plugins_1_1" and isinstance(adapted_out, dict) and not adapted_out
+
+
 def adapt_hook_output(
     payload: Any,
     result: Dict[str, Any],
@@ -540,7 +575,53 @@ def adapt_hook_output(
     emit_add_ctx = os.environ.get("CONV_MESH_HOOK_EMIT_ADDITIONAL_CONTEXT") == "1"
     ev = _normalize_event_name(hook_event, "PreToolUse")
 
+    if ev in ("PreInvocation", "UserPromptSubmit", "SessionStart"):
+        add_ctx = str(result.get("additionalContext") or result.get("additional_context") or "").strip()
+        if not add_ctx:
+            return {}
+        if schema == "antigravity":
+            return {"injectSteps": [{"systemMessage": {"systemMessage": add_ctx}}]}
+        if schema == "agent_plugins_1_1":
+            return {"additional_context": add_ctx}
+        if schema == "claude_code":
+            cc_ev = "UserPromptSubmit" if ev == "PreInvocation" else ev
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": cc_ev,
+                    "additionalContext": add_ctx,
+                }
+            }
+        if schema == "gemini_cli":
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "BeforeAgent",
+                    "additionalContext": add_ctx,
+                }
+            }
+        if schema == "cursor":
+            return {"agent_message": add_ctx, "agentMessage": add_ctx}
+        return {"additionalContext": add_ctx}
+
+    if ev == "Stop":
+        dec = str(result.get("decision") or "").strip().lower()
+        if schema in ("antigravity", "agent_plugins_1_1"):
+            if dec == "continue":
+                out_stop: Dict[str, Any] = {"decision": "continue"}
+                if result.get("reason"):
+                    out_stop["reason"] = str(result["reason"])
+                return out_stop
+            return {}
+        if dec in ("continue", "block"):
+            out_stop_other: Dict[str, Any] = {"decision": dec}
+            if result.get("reason"):
+                out_stop_other["reason"] = str(result["reason"])
+            return out_stop_other
+        return {}
+
     if ev == "PostToolUse":
+        if schema == "agent_plugins_1_1":
+            add_ctx = str(result.get("additionalContext") or result.get("additional_context") or "").strip()
+            return {"additional_context": add_ctx} if add_ctx else {}
         if schema == "antigravity" and not emit_add_ctx:
             add_ctx = str(result.get("additionalContext") or "").strip()
             violations = result.get("violations") or []
@@ -584,6 +665,28 @@ def adapt_hook_output(
         }
 
     # PreToolUse
+    if schema == "agent_plugins_1_1":
+        dec = str(result.get("decision") or "allow").strip().lower()
+        add_ctx = str(result.get("additionalContext") or result.get("additional_context") or "").strip()
+        if dec == "deny":
+            out_ap: Dict[str, Any] = {"decision": "deny"}
+            if result.get("reason"):
+                out_ap["reason"] = str(result["reason"])
+            if add_ctx:
+                out_ap["additional_context"] = add_ctx
+            return out_ap
+        if dec in ("ask", "force_ask"):
+            out_ap = {"decision": "ask"}
+            if result.get("reason"):
+                out_ap["reason"] = str(result["reason"])
+            if add_ctx:
+                out_ap["additional_context"] = add_ctx
+            return out_ap
+        out_ap = {"decision": "allow"}
+        if add_ctx:
+            out_ap["additional_context"] = add_ctx
+        return out_ap
+
     if schema == "antigravity" and not emit_add_ctx:
         out_ag: Dict[str, Any] = {
             k: result[k]

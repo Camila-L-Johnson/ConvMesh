@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 TYPE_CHECKING = False
@@ -10,7 +11,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any, Dict, List, Optional, Sequence
 
-from conv_mesh.hooks.wire_adapter import adapt_hook_output
+from conv_mesh.hooks.wire_adapter import adapt_hook_output, should_emit_empty_stdout
 
 _STARTER_TOML = """# Passive repository coordination settings for conv-mesh
 schema_version = 1
@@ -522,9 +523,16 @@ def _cmd_pretool(argv: Sequence[str]) -> int:
         print(json.dumps(out, allow_nan=False))
         return 0
     except Exception as exc:
+        sys.stderr.write(f"[CONV_MESH PRETOOL ERROR] {exc}\n")
+        err_mode = os.environ.get("CONV_MESH_HOOK_ERROR_MODE", "").strip().lower()
+        raw_err: Dict[str, Any] = (
+            {"decision": "ask", "reason": f"Hook error: {exc}"}
+            if err_mode == "ask"
+            else {"decision": "allow"}
+        )
         err_out = adapt_hook_output(
             payload if isinstance(payload, dict) else {},
-            {"decision": "ask", "reason": f"Hook error: {exc}"},
+            raw_err,
             hook_event="PreToolUse",
         )
         print(json.dumps(err_out, allow_nan=False))
@@ -541,18 +549,76 @@ def _cmd_posttool(argv: Sequence[str]) -> int:
         print(json.dumps(res, indent=2, allow_nan=False))
         return 0
 
+    payload: Any = None
     try:
         payload = _read_stdin_json()
         if payload is None:
-            print(json.dumps({}, allow_nan=False))
+            if not should_emit_empty_stdout({}, {}, hook_event="PostToolUse"):
+                print(json.dumps({}, allow_nan=False))
             return 0
         raw_res = handle_post_tool_use(payload)
         out = adapt_hook_output(payload, raw_res, hook_event="PostToolUse")
-        print(json.dumps(out, allow_nan=False))
+        if not should_emit_empty_stdout(payload, out, hook_event="PostToolUse"):
+            print(json.dumps(out, allow_nan=False))
         return 0
     except Exception as exc:
         sys.stderr.write(f"[CONV_MESH POSTTOOL ERROR] {exc}\n")
-        print(json.dumps({}, allow_nan=False))
+        if not should_emit_empty_stdout(payload if isinstance(payload, dict) else {}, {}, hook_event="PostToolUse"):
+            print(json.dumps({}, allow_nan=False))
+        return 0
+
+
+def _cmd_preinvocation(argv: Sequence[str]) -> int:
+    from conv_mesh.hooks.pretool import handle_pre_invocation
+
+    if "--test" in argv:
+        res = handle_pre_invocation({"hookEventName": "PreInvocation"})
+        print(json.dumps(res, indent=2, allow_nan=False))
+        return 0
+
+    payload: Any = None
+    try:
+        payload = _read_stdin_json()
+        if payload is None:
+            if not should_emit_empty_stdout({}, {}, hook_event="PreInvocation"):
+                print(json.dumps({}, allow_nan=False))
+            return 0
+        raw_res = handle_pre_invocation(payload)
+        out = adapt_hook_output(payload, raw_res, hook_event="PreInvocation")
+        if not should_emit_empty_stdout(payload, out, hook_event="PreInvocation"):
+            print(json.dumps(out, allow_nan=False))
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"[CONV_MESH PREINVOCATION ERROR] {exc}\n")
+        if not should_emit_empty_stdout(payload if isinstance(payload, dict) else {}, {}, hook_event="PreInvocation"):
+            print(json.dumps({}, allow_nan=False))
+        return 0
+
+
+def _cmd_stop(argv: Sequence[str]) -> int:
+    from conv_mesh.hooks.posttool import handle_stop
+
+    if "--test" in argv:
+        res = handle_stop({"hookEventName": "Stop"})
+        print(json.dumps(res, indent=2, allow_nan=False))
+        return 0
+
+    payload: Any = None
+    try:
+        payload = _read_stdin_json()
+        if payload is None:
+            if not should_emit_empty_stdout({}, {}, hook_event="Stop"):
+                print(json.dumps({}, allow_nan=False))
+            return 0
+        raw_res = handle_stop(payload)
+        out = adapt_hook_output(payload, raw_res, hook_event="Stop")
+        if not should_emit_empty_stdout(payload, out, hook_event="Stop"):
+            print(json.dumps(out, allow_nan=False))
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"[CONV_MESH STOP ERROR] {exc}\n")
+        if not should_emit_empty_stdout(payload if isinstance(payload, dict) else {}, {}, hook_event="Stop"):
+            print(json.dumps({}, allow_nan=False))
         return 0
 
 
@@ -1635,7 +1701,7 @@ def _cmd_mailbox(argv: Sequence[str]) -> int:
 
 
 _CLI_USAGE_LINE = (
-    "Usage: conv-mesh-hook <pretool|posttool|trust|doctor|init|audit|metrics|"
+    "Usage: conv-mesh-hook <pretool|posttool|preinvocation|stop|trust|doctor|init|audit|metrics|"
     "support-bundle|a2a-card|status|slots|clear-taint|release|worktree|mailbox> [args]\n"
 )
 
@@ -1662,6 +1728,8 @@ _CLI_HELP_TEXT = (
     + "Hook Wire Subcommands:\n"
     + "  pretool         Evaluate PreToolUse hook payload from stdin\n"
     + "  posttool        Evaluate PostToolUse hook payload from stdin\n"
+    + "  preinvocation   Evaluate PreInvocation mailbox wakeup hook payload from stdin\n"
+    + "  stop            Evaluate Stop hook payload to clean up hook-owned leases\n"
     + "\n"
     + "Options:\n"
     + "  -h, --help      Show this help message and exit\n"
@@ -1688,6 +1756,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_pretool(rest)
     if subcmd == "posttool":
         return _cmd_posttool(rest)
+    if subcmd == "preinvocation":
+        return _cmd_preinvocation(rest)
+    if subcmd == "stop":
+        return _cmd_stop(rest)
     if subcmd == "trust":
         return _cmd_trust(rest)
     if subcmd == "doctor":

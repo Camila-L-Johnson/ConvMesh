@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "conv-mesh": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/launch.mjs",
+        "mcp"
+      ]
+    }
+  }
+}

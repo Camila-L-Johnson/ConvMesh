@@ -13,23 +13,19 @@ extra input tokens, or suffer repeated merge conflicts.
 
 ## 1. Collect Local Optimization Metrics
 
-Inspect metrics read-only via CLI or `mesh_status`:
+Inspect live metrics read-only directly via `mesh_status` (`metrics.optimization`)
+or open the Metrics tab in the 4-panel dashboard (`mesh_open_panel`).
+
+If you also install the optional CLI (`pipx install conv-mesh`), you can export
+markdown, JSON, Prometheus, or OpenTelemetry reports and pin repo trust:
 
 ```sh
 conv-mesh-hook metrics . --format markdown
 conv-mesh-hook metrics . --format json
-```
-
-For dashboards or CI collection (zero external dependencies):
-
-```sh
 conv-mesh-hook metrics . --format prometheus
 conv-mesh-hook metrics . --format otel
+conv-mesh-hook trust add .
 ```
-
-Profile A plugin fallback (without `conv-mesh-hook` on `PATH`): inspect via
-`mesh_status` or `python -I -S -O "$PLUGIN_ROOT/hooks/run_hook.py" metrics . --format markdown`
-(and `... run_hook.py trust add .` for trust pinning).
 
 ## 2. Diagnose by Metric Family
 

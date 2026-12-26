@@ -51,17 +51,15 @@ Do not retry-loop in place when a coordination guard denies a tool call:
 5. **`mesh_status` / `mesh_open_panel`**: Inspect live slots, node health,
    worktrees, mailbox, and optimization metrics in the 4-panel MCP App UI.
 
-## 4. Setup & Trust Commands
+## 4. Optional CLI Setup & Trust (`pipx install conv-mesh`)
+
+Use `mesh_status` and `mesh_open_panel` directly inside the host for live
+coordination and metrics. If you also want standalone terminal commands,
+install the optional CLI package (`pipx install conv-mesh`):
 
 ```sh
 conv-mesh-hook audit . --markdown
 conv-mesh-hook init . --preset multi-agent --ide auto --with-skills
 conv-mesh-hook doctor .
 conv-mesh-hook trust add .
-```
-
-Profile A plugin fallback (when `conv-mesh-hook` is not installed on `PATH`, run from `$PLUGIN_ROOT` or use `mesh_status` / `mesh_open_panel` MCP tools):
-
-```sh
-python -I -S -O "$PLUGIN_ROOT/hooks/run_hook.py" doctor .
 ```

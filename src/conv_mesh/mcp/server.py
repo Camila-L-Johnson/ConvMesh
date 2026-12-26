@@ -1379,7 +1379,7 @@ def _handle_answer_peer(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict
 
 
 def _handle_poll_inbox(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
-    eff_root, _cfg, db_path, backend, _hp = _resolve_session_db_and_backend(session, args)
+    eff_root, _cfg, db_path, backend, _hp = _resolve_session_db_and_backend(session, args, ensure_exclude=False)
     cid, used_fallback_cid = _resolve_cid_with_meta(args, "cid", "reader_cid", "owner_cid", session=session)
     include_answered = _parse_bool(args.get("include_answered"), True, "include_answered")
     direction = _parse_optional_str(args.get("direction"), "direction", "incoming").lower()
@@ -1916,7 +1916,15 @@ def _handle_app_action(session: McpSession, args: Dict[str, Any]) -> Tuple[Dict[
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "mesh_claim_slot",
+        "title": "Claim or Release Compute Slot",
         "description": "Claim, refresh, release, or clear_taint on a compute slot (<node>:<slot> or short slot name).",
+        "annotations": {
+            "title": "Claim or Release Compute Slot",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
         "inputSchema": {
             "type": "object",
@@ -1939,7 +1947,15 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "mesh_wait_slot",
+        "title": "Wait for Compute Slot",
         "description": "Bounded FIFO wait for a compute slot with drain and health-state enforcement.",
+        "annotations": {
+            "title": "Wait for Compute Slot",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
         "inputSchema": {
             "type": "object",
@@ -1958,7 +1974,15 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "mesh_claim_manifest",
+        "title": "Claim or Release Lockfile Lease",
         "description": "Claim or release a hard-exclusive lockfile or manifest with SHA-256 OCC (e.g. Cargo.lock, package-lock.json).",
+        "annotations": {
+            "title": "Claim or Release Lockfile Lease",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
         "inputSchema": {
             "type": "object",
@@ -1981,7 +2005,15 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "mesh_ask_peer",
+        "title": "Send Peer Mailbox Question",
         "description": "Send an async peer Q&A message through the coordination mailbox.",
+        "annotations": {
+            "title": "Send Peer Mailbox Question",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
         "inputSchema": {
             "type": "object",
@@ -2001,7 +2033,15 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "mesh_answer_peer",
+        "title": "Answer Peer Mailbox Question",
         "description": "Answer an open peer Q&A mailbox message.",
+        "annotations": {
+            "title": "Answer Peer Mailbox Question",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
         "inputSchema": {
             "type": "object",
@@ -2017,7 +2057,15 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "mesh_poll_inbox",
+        "title": "Poll Peer Mailbox (Read-Only)",
         "description": "Read-only (?mode=ro) poll of peer Q&A mailbox and active slots/manifests.",
+        "annotations": {
+            "title": "Poll Peer Mailbox (Read-Only)",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
         "inputSchema": {
             "type": "object",
@@ -2033,7 +2081,15 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "mesh_status",
+        "title": "Inspect Conv Mesh Status",
         "description": "Inspect compute slots, node health, manifests, merge queue, and live peers.",
+        "annotations": {
+            "title": "Inspect Conv Mesh Status",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
         "inputSchema": {
             "type": "object",
@@ -2048,7 +2104,15 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "mesh_open_panel",
+        "title": "Open Conv Mesh Panel",
         "description": "Open the 4-panel Conv Mesh MCP App side pane (Slots & Health, Worktrees & Merge Queue, Peer Mailbox, Metrics).",
+        "annotations": {
+            "title": "Open Conv Mesh Panel",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "_meta": {
             "ui": {
                 "resourceUri": APP_RESOURCE_URI,
@@ -2073,7 +2137,15 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "mesh_worktree",
+        "title": "Manage Git Worktrees and Merge Queue",
         "description": "Manage isolated Git worktrees and run serialized merges via git merge-tree (list, create, enqueue_merge, cleanup, status).",
+        "annotations": {
+            "title": "Manage Git Worktrees and Merge Queue",
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
         "inputSchema": {
             "type": "object",
@@ -2098,7 +2170,15 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "mesh_app_snapshot",
+        "title": "Read Conv Mesh UI Snapshot",
         "description": "App-only read-only snapshot unifying slots, node health, manifests, worktrees, merge queue, mailbox, and workspaces.",
+        "annotations": {
+            "title": "Read Conv Mesh UI Snapshot",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "_meta": {"ui": {"visibility": ["app"]}},
         "inputSchema": {
             "type": "object",
@@ -2113,7 +2193,15 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "mesh_app_action",
+        "title": "Execute Conv Mesh UI Action",
         "description": "App-only action dispatcher for the 4-panel Conv Mesh UI.",
+        "annotations": {
+            "title": "Execute Conv Mesh UI Action",
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
         "_meta": {"ui": {"visibility": ["app"]}},
         "inputSchema": {
             "type": "object",

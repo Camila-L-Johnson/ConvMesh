@@ -6,7 +6,10 @@
         "-I",
         "-S",
         "-O",
-        "${PLUGIN_ROOT}/mcp/run_server.py"
+        "-X",
+        "utf8",
+        "-u",
+        "${PLUGIN_ROOT}/scripts/run_server.py"
       ],
       "env": {
         "PYTHONUNBUFFERED": "1"

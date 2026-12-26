@@ -32,13 +32,21 @@ conv-mesh-hook init . --preset multi-agent --ide auto --with-skills --resolve-pa
 conv-mesh-hook doctor .                     # verify DB, trust boundary, and IDE wiring
 ```
 
-- **Profile A Standalone Plugin ZIP (`-I -S -O`, fastest `< 75 ms` hook startup):**
-  Download `conv-mesh-plugin-win.zip` / `conv-mesh-plugin-unix.zip` + `SHA256SUMS.txt`
+- **Universal Marketplace Bundle & Profile A Standalone Plugin ZIPs:**
+  Download `conv-mesh-plugin-marketplace.zip` (universal cross-OS bundle
+  requiring Node.js 18+ and Python 3.11+ on `PATH`, using zero-dependency Node
+  `scripts/launch.mjs` with cached direct `sys.executable` resolution,
+  zero-spawn idle `PreInvocation`/`Stop`/`PostToolUse` paths, and MCP tool
+  `title`/`annotations` metadata across all 11 tools) or OS-targeted Profile A
+  ZIPs (`conv-mesh-plugin-win.zip` / `conv-mesh-plugin-unix.zip`, direct
+  `-I -S -O -X utf8` Python for fastest `< 75 ms` hook startup) + `SHA256SUMS.txt`
   from [GitHub Releases](https://github.com/Camila-L-Johnson/ConvMesh/releases)
-  (or run `python scripts/build_plugin_zips.py --out-dir dist_plugins --write-checksums --verify`),
-  unzip into `.agents/plugins/conv-mesh/`, and run `python ./.agents/plugins/conv-mesh/hooks/run_hook.py doctor .`.
-  Hooks invoke relative `./hooks/run_hook.py` with `-I -S -O` and `mcp_config.json`
-  expands `${PLUGIN_ROOT}`; see `docs/IDE_INTEGRATION_MATRIX.md` for full Profile A vs. B latency details.
+  (or run `python scripts/build_plugin_zips.py --out-dir dist_plugins --stage-marketplace-dir dist_marketplace --write-checksums --verify`
+  to build the ZIPs and stage a self-contained `marketplace` branch tree),
+  unzip into `.agents/plugins/conv-mesh/`, and run `python ./.agents/plugins/conv-mesh/scripts/run_hook.py doctor .`.
+  Hooks invoke relative `./scripts/launch.mjs` (Marketplace) or `./scripts/run_hook.py`
+  (Profile A OS ZIPs) and `mcp_config.json` expands `${PLUGIN_ROOT}`; see
+  `docs/IDE_INTEGRATION_MATRIX.md` for full profile and latency details.
 - **From source:** `git clone https://github.com/Camila-L-Johnson/ConvMesh.git && cd ConvMesh && python -m pip install --no-deps .`
 
 ## 20-Second Live Proof (4-Beat Split-Pane Demo)
@@ -93,7 +101,7 @@ $env:CONV_MESH_GPU_PROBE = "auto"; conv-mesh-hook audit . --markdown
 Native worktrees in Claude Code, Cursor, and Codex solve **source-file branch
 isolation**, not shared local machine state or prompt-cache hygiene:
 
-| Capability | Native IDE Worktrees (Claude Code, Cursor, Codex) | Advisory Prompt Hooks | `conv-mesh` v1.2.2 |
+| Capability | Native IDE Worktrees (Claude Code, Cursor, Codex) | Advisory Prompt Hooks | `conv-mesh` v1.2.3 |
 | :--- | :--- | :--- | :--- |
 | Source-file branch isolation | Built-in | None | Built-in + serialized `merge-tree` CAS queue |
 | Lockfile SHA-256 OCC (`Cargo.lock`, `package-lock.json`, ...) | Merge conflict after wasted run | Soft warnings | Hard-exclusive OCC + shell command interlock |
@@ -238,9 +246,15 @@ conv-mesh-hook audit . --min-score 75           # CI readiness gate (see docs/ci
 
 - **Requirements:** Python 3.11+ (zero runtime dependencies) and Git 2.38+
   (`git merge-tree --write-tree`).
-- **Two Profiles, One Codebase:** Profile A plugin ZIPs run `-I -S -O` directly
-  on `./hooks/run_hook.py` (and `${PLUGIN_ROOT}/mcp/run_server.py` for MCP) for
-  `63.870 ms` cold RO P50; Profile B (`pip`/`pipx`/`uv`) installs
+- **Distribution Profiles, One Codebase:** The universal Marketplace ZIP
+  (`conv-mesh-plugin-marketplace.zip`) and self-contained `marketplace` branch
+  staging (`--stage-marketplace-dir`) require Node.js 18+ and Python 3.11+ on
+  `PATH` and launch cross-OS via `scripts/launch.mjs` with cached direct
+  `sys.executable` resolution, zero-spawn idle `PreInvocation`/`Stop`/`PostToolUse`
+  hooks, and MCP tool annotations across all 11 tools; OS-targeted Profile A ZIPs
+  (`conv-mesh-plugin-win.zip`, `conv-mesh-plugin-unix.zip`) run `-I -S -O -X utf8`
+  directly on `./scripts/run_hook.py` (and `${PLUGIN_ROOT}/scripts/run_server.py`
+  for MCP) for `63.870 ms` cold RO P50; Profile B (`pip`/`pipx`/`uv`) installs
   `conv-mesh-mcp`, `conv-mesh-hook`, and `conv-mesh-triage` (`--resolve-paths`
   handles desktop GUI `PATH` isolation). Full profile tradeoffs live in
   `docs/IDE_INTEGRATION_MATRIX.md`.

@@ -43,10 +43,12 @@ from conv_mesh.paths import (
     _is_hard_exclusive_manifest,
     _normalize_canonical_rel_path,
     _validate_ttl_ns,
+    is_plugin_root_path,
     plugin_data_dir,
     resolve_db_path,
     resolve_git_common_dir,
     resolve_workspace_root,
+    resolve_workspace_root_optional,
 )
 
 _DEFAULT_MANIFESTS_EFF = (
@@ -152,9 +154,10 @@ _CACHE_LOCK = _LazyLock()
 _BACKEND_CACHE: Dict[Tuple[str, str, str, str], Any] = {}
 _PROVIDER_CACHE: Dict[Tuple[str, str], Any] = {}
 _WS_CACHE: Dict[Tuple[str, str, Tuple[str, ...], str], Path] = {}
+_WS_OPT_CACHE: Dict[Tuple[str, str, Tuple[str, ...], str, str, str], Optional[Path]] = {}
 _GIT_CACHE: Dict[str, Any] = {}
 _WT_ID_CACHE: Dict[str, str] = {}
-_DB_CACHE: Dict[Tuple[str, str, str], Path] = {}
+_DB_CACHE: Dict[Tuple[str, str, str, str, bool], Path] = {}
 _REL_CACHE: Dict[Tuple[str, str], str] = {}
 _RESOLVED_PATH_CACHE: Dict[str, Path] = {}
 _SCHEMA_READY_DBS: Set[str] = set()
@@ -815,6 +818,36 @@ def _resolve_workspace_cached(
     return found
 
 
+def _resolve_workspace_optional_cached(
+    *,
+    target_file: str,
+    cwd_hint: str,
+    workspace_paths: Sequence[str],
+) -> Optional[Path]:
+    env_root = os.environ.get("CONV_MESH_PROJECT_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    plugin_root_env = os.environ.get("PLUGIN_ROOT", "").strip()
+    t_dir = str(Path(target_file).parent) if target_file else ""
+    cwd_key = os.getcwd() if (not t_dir and not cwd_hint and not workspace_paths) else ""
+    key = (t_dir, cwd_hint, tuple(workspace_paths), env_root, plugin_root_env, cwd_key)
+    with _CACHE_LOCK:
+        if key in _WS_OPT_CACHE:
+            hit = _WS_OPT_CACHE[key]
+            if hit is None or hit.exists():
+                return hit
+    found = resolve_workspace_root_optional(
+        target_file=target_file,
+        cwd_hint=cwd_hint,
+        workspace_paths=workspace_paths,
+    )
+    with _CACHE_LOCK:
+        if len(_WS_OPT_CACHE) >= _MEMO_MAX:
+            _WS_OPT_CACHE.clear()
+        _WS_OPT_CACHE[key] = found
+    return found
+
+
 def _get_git_info_cached(eff_root: Path) -> Any:
     key = str(eff_root)
     with _CACHE_LOCK:
@@ -829,14 +862,15 @@ def _get_git_info_cached(eff_root: Path) -> Any:
     return info
 
 
-def _resolve_db_cached(eff_root: Path, eff_cfg: ConvMeshConfig) -> Path:
+def _resolve_db_cached(eff_root: Path, eff_cfg: ConvMeshConfig, *, ensure_exclude: bool = True) -> Path:
     env_db = os.environ.get("CONV_MESH_DB_PATH", "").strip()
-    key = (str(eff_root), eff_cfg.db_path if eff_cfg.trusted else "", env_db)
+    data_env = os.environ.get("PLUGIN_DATA", "").strip() or os.environ.get("CONV_MESH_DATA_DIR", "").strip()
+    key = (str(eff_root), eff_cfg.db_path if eff_cfg.trusted else "", env_db, data_env, bool(ensure_exclude))
     with _CACHE_LOCK:
         hit = _DB_CACHE.get(key)
     if hit is not None:
         return hit
-    dbp = resolve_db_path(eff_root, config=eff_cfg, ensure_exclude=True)
+    dbp = resolve_db_path(eff_root, config=eff_cfg, ensure_exclude=ensure_exclude)
     with _CACHE_LOCK:
         if len(_DB_CACHE) >= _MEMO_MAX:
             _DB_CACHE.clear()
@@ -903,7 +937,7 @@ def _fast_worktree_id(eff_root: Path) -> str:
         hit = _WT_ID_CACHE.get(key)
     if hit is not None:
         return hit
-    wt_id = _get_git_info_cached(eff_root).worktree_id if (eff_root / ".git").is_file() else "main"
+    wt_id = "main" if (eff_root / ".git").is_dir() else _get_git_info_cached(eff_root).worktree_id
     with _CACHE_LOCK:
         if len(_WT_ID_CACHE) >= _MEMO_MAX:
             _WT_ID_CACHE.clear()
@@ -1097,7 +1131,14 @@ def _fast_sqlite_advisory_touch(
                 ON CONFLICT(worktree_id, canonical_rel_path) DO UPDATE SET
                     owner_cid = excluded.owner_cid,
                     parent_run_id = excluded.parent_run_id,
-                    intent_summary = excluded.intent_summary,
+                    intent_summary = CASE
+                        WHEN file_leases.owner_cid = excluded.owner_cid
+                             AND file_leases.intent_summary != ''
+                             AND file_leases.intent_summary NOT LIKE '[hook]%'
+                             AND excluded.intent_summary LIKE '[hook]%'
+                        THEN file_leases.intent_summary
+                        ELSE excluded.intent_summary
+                    END,
                     acquired_ns = excluded.acquired_ns,
                     expires_ns = MAX(file_leases.expires_ns, excluded.expires_ns),
                     version = CASE WHEN file_leases.owner_cid = excluded.owner_cid THEN file_leases.version + 1 ELSE 1 END,
@@ -1208,6 +1249,16 @@ def _fast_sqlite_advisory_touch(
             )
         new_ver = (int(row[3]) + 1) if row is not None else 1
         if row is not None:
+            existing_intent_row = str(row[2] or "")
+            eff_adv_intent = (
+                existing_intent_row
+                if (
+                    existing_intent_row
+                    and not existing_intent_row.startswith("[hook]")
+                    and str(intent_summary or "").startswith("[hook]")
+                )
+                else intent_summary
+            )
             conn.execute(
                 """
                 UPDATE file_leases
@@ -1215,7 +1266,7 @@ def _fast_sqlite_advisory_touch(
                        version = ?, fencing_token = ?, last_edit_ns = ?
                  WHERE worktree_id = ? AND canonical_rel_path = ?
                 """,
-                (eff_parent_ft, intent_summary, cur_ns, exp_ns, new_ver, new_tok, cur_ns, worktree_id, rel_path),
+                (eff_parent_ft, eff_adv_intent, cur_ns, exp_ns, new_ver, new_tok, cur_ns, worktree_id, rel_path),
             )
         else:
             conn.execute(
@@ -1340,13 +1391,40 @@ def _resolve_hook_ttl(rule_ttl: float) -> float:
     return float(rule_ttl)
 
 
+def _select_hook_file_intent(backend: Any, rel_path: str, cid: str, hook_intent: str) -> str:
+    """Preserve an existing explicit non-[hook] lease intent held by cid in this worktree."""
+    if not rel_path or not cid or not str(hook_intent or "").startswith("[hook]"):
+        return hook_intent
+    try:
+        snap = backend.status_snapshot()
+    except Exception:
+        return hook_intent
+    if not isinstance(snap, dict):
+        return hook_intent
+    wt_id = str(getattr(backend, "worktree_id", "main") or "main")
+    norm_target = str(rel_path or "").replace("\\", "/").lower()
+    for coll in ("manifests", "advisory_files"):
+        for row in snap.get(coll) or ():
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("worktree_id") or "main") != wt_id:
+                continue
+            r_path = str(row.get("canonical_rel_path") or "").replace("\\", "/").lower()
+            if r_path == norm_target and str(row.get("owner_cid") or "") == cid:
+                existing = str(row.get("intent_summary") or "").strip()
+                if existing and not existing.startswith("[hook]"):
+                    return existing
+                return hook_intent
+    return hook_intent
+
+
 def _append_denial_recovery_hint(
     resp: Dict[str, Any],
     *,
     slot_name: str = "",
     manifest_rel: str = "",
 ) -> Dict[str, Any]:
-    """Attach a concise 1-line CLI recovery hint to hard PreToolUse denials."""
+    """Attach a concise 1-line CLI or MCP recovery hint to hard PreToolUse denials."""
     if str(resp.get("decision") or "").strip().lower() != "deny":
         return resp
     reason = str(resp.get("reason") or "").strip()
@@ -1354,8 +1432,19 @@ def _append_denial_recovery_hint(
         return resp
     upper = reason.upper()
     slot_arg = str(slot_name or "").strip().split(":")[-1] or "<slot>"
+    plugin_only = False
+    if os.environ.get("PLUGIN_ROOT", "").strip():
+        import shutil
+
+        plugin_only = not bool(shutil.which("conv-mesh-hook"))
     if "TAINTED" in upper:
-        hint = f"inspect GPU/RAM health, then run 'conv-mesh-hook clear-taint {slot_arg} .'"
+        if plugin_only:
+            hint = (
+                f"inspect GPU/RAM health, then call "
+                f"mesh_claim_slot(slot_name='{slot_arg}', action='clear_taint') or open mesh_open_panel"
+            )
+        else:
+            hint = f"inspect GPU/RAM health, then run 'conv-mesh-hook clear-taint {slot_arg} .'"
     elif any(
         tok in upper
         for tok in (
@@ -1367,10 +1456,19 @@ def _append_denial_recovery_hint(
             "COMPUTE_LEASE_ERROR",
         )
     ):
-        hint = "inspect active holder with 'conv-mesh-hook status .' or wait for release"
+        if plugin_only:
+            hint = (
+                f"inspect active holder with mesh_status / mesh_open_panel or wait with "
+                f"mesh_wait_slot(slot_name='{slot_arg}')"
+            )
+        else:
+            hint = "inspect active holder with 'conv-mesh-hook status .' or wait for release"
     elif any(tok in upper for tok in ("HARD_EXCLUSIVE_LEASE", "MVCC_OCC_", "MANIFEST", "LOCKED")):
         target_label = f" ({manifest_rel})" if manifest_rel else ""
-        hint = f"wait for peer commit/release{target_label} or inspect with 'conv-mesh-hook status .'"
+        if plugin_only:
+            hint = f"wait for peer commit/release{target_label} or inspect with mesh_status / mesh_open_panel"
+        else:
+            hint = f"wait for peer commit/release{target_label} or inspect with 'conv-mesh-hook status .'"
     else:
         return resp
     out = dict(resp)
@@ -1571,11 +1669,13 @@ def evaluate_payload(
         eff_root = _fast_resolve_path(project_root)
     else:
         primary_target = target_files[0] if target_files else ""
-        eff_root = _resolve_workspace_cached(
+        eff_root = _resolve_workspace_optional_cached(
             target_file=primary_target,
             cwd_hint=cwd_hint,
             workspace_paths=ws_paths,
         )
+        if eff_root is None or is_plugin_root_path(eff_root):
+            return {"decision": "allow"}
 
     if config is not None:
         eff_cfg = config
@@ -1810,6 +1910,7 @@ def evaluate_payload(
         for rel_m in inferred_manifests:
             try:
                 inferred_sha, on_disk = _safe_manifest_disk_sha(rel_m, rel_m, eff_root)
+                eff_cmd_m_intent = _select_hook_file_intent(eff_backend, rel_m, cid, hook_intent)
                 try:
                     m_dec = eff_backend.claim_manifest(
                         rel_m,
@@ -1817,7 +1918,7 @@ def evaluate_payload(
                         file_sha256=inferred_sha,
                         parent_run_id=parent_run_id,
                         root_conversation_id=root_conversation_id,
-                        intent_summary=hook_intent,
+                        intent_summary=eff_cmd_m_intent,
                         ttl_sec=eff_cfg.manifest_ttl_sec,
                         strict=eff_cfg.hooks_strict,
                         require_sha256=bool(on_disk),
@@ -1830,7 +1931,7 @@ def evaluate_payload(
                             file_sha256=inferred_sha,
                             parent_run_id=parent_run_id,
                             root_conversation_id=root_conversation_id,
-                            intent_summary=hook_intent,
+                            intent_summary=eff_cmd_m_intent,
                             ttl_sec=eff_cfg.manifest_ttl_sec,
                             strict=eff_cfg.hooks_strict,
                         )
@@ -1840,7 +1941,7 @@ def evaluate_payload(
                             cid,
                             file_sha256=inferred_sha,
                             parent_run_id=parent_run_id,
-                            intent_summary=hook_intent,
+                            intent_summary=eff_cmd_m_intent,
                             ttl_sec=eff_cfg.manifest_ttl_sec,
                             strict=eff_cfg.hooks_strict,
                         )
@@ -1907,7 +2008,8 @@ def evaluate_payload(
             eff_db = wakeup_db if (db_path is not None and wakeup_db is not None) else (
                 _fast_resolve_path(db_path) if db_path is not None else _resolve_db_cached(eff_root, eff_cfg)
             )
-            intent_summary = extract_intent_summary(payload, tool_args, tool_name)
+            raw_intent = extract_intent_summary(payload, tool_args, tool_name)
+            intent_summary = raw_intent if raw_intent.startswith("[hook]") else f"[hook] {raw_intent or tool_name}"[:160]
             has_explicit_intent = any(
                 isinstance(c, dict)
                 and any(
@@ -2020,7 +2122,10 @@ def evaluate_payload(
                 if sym_adv_on and sym_annotate is not None and len(repo_targets) > 1:
                     ptf = _resolve_contained_file(tf)
                     if ptf is not None:
-                        tf_intent = sym_annotate(extract_intent_summary(payload, tool_args, tool_name), ptf, tool_args)
+                        base_tf = extract_intent_summary(payload, tool_args, tool_name)
+                        base_tf = base_tf if base_tf.startswith("[hook]") else f"[hook] {base_tf or tool_name}"[:160]
+                        tf_intent = sym_annotate(base_tf, ptf, tool_args)
+                eff_tf_intent = _select_hook_file_intent(eff_backend, rel_path, cid, tf_intent)
                 try:
                     if used_manifest_claim:
                         eff_sha = expected_sha
@@ -2034,7 +2139,7 @@ def evaluate_payload(
                                 file_sha256=eff_sha,
                                 parent_run_id=parent_run_id,
                                 root_conversation_id=root_conversation_id,
-                                intent_summary=tf_intent,
+                                intent_summary=eff_tf_intent,
                                 ttl_sec=eff_cfg.manifest_ttl_sec,
                                 strict=eff_cfg.hooks_strict,
                                 require_sha256=bool(on_disk_edit or eff_sha),
@@ -2047,7 +2152,7 @@ def evaluate_payload(
                                     file_sha256=eff_sha,
                                     parent_run_id=parent_run_id,
                                     root_conversation_id=root_conversation_id,
-                                    intent_summary=tf_intent,
+                                    intent_summary=eff_tf_intent,
                                     ttl_sec=eff_cfg.manifest_ttl_sec,
                                     strict=eff_cfg.hooks_strict,
                                 )
@@ -2057,7 +2162,7 @@ def evaluate_payload(
                                     cid,
                                     file_sha256=eff_sha,
                                     parent_run_id=parent_run_id,
-                                    intent_summary=tf_intent,
+                                    intent_summary=eff_tf_intent,
                                     ttl_sec=eff_cfg.manifest_ttl_sec,
                                     strict=eff_cfg.hooks_strict,
                                 )
@@ -2068,7 +2173,7 @@ def evaluate_payload(
                                 cid,
                                 parent_run_id=parent_run_id,
                                 root_conversation_id=root_conversation_id,
-                                intent_summary=tf_intent,
+                                intent_summary=eff_tf_intent,
                                 ttl_sec=eff_cfg.advisory_file_ttl_sec,
                                 release_prior=single_handoff,
                             )
@@ -2077,7 +2182,7 @@ def evaluate_payload(
                                 tf,
                                 cid,
                                 parent_run_id=parent_run_id,
-                                intent_summary=tf_intent,
+                                intent_summary=eff_tf_intent,
                                 ttl_sec=eff_cfg.advisory_file_ttl_sec,
                                 release_prior=single_handoff,
                             )
@@ -2166,3 +2271,46 @@ def evaluate_payload(
         require_sidecar=True,
     )
     return _finish_pretool(res_other, eff_db_p=wakeup_db)
+
+
+def handle_pre_invocation(
+    payload: Any,
+    *,
+    project_root: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
+    config: Optional[ConvMeshConfig] = None,
+    active_wakeup_enabled: Optional[bool] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {}
+    eff_active_wakeup = is_active_wakeup_enabled() if active_wakeup_enabled is None else bool(active_wakeup_enabled)
+    if not eff_active_wakeup:
+        return {}
+    norm = normalize_hook_input(payload, default_event="PreInvocation")
+    cid = norm["conversation_id"]
+    if not cid:
+        return {}
+    root_cid = str(norm.get("root_conversation_id") or "")
+    if project_root is not None:
+        eff_root = _fast_resolve_path(project_root)
+    else:
+        eff_root = _resolve_workspace_optional_cached(
+            target_file="",
+            cwd_hint=norm["cwd_hint"],
+            workspace_paths=norm["workspace_paths"],
+        )
+        if eff_root is None or is_plugin_root_path(eff_root):
+            return {}
+    if db_path is not None:
+        eff_db = _fast_resolve_path(db_path)
+    else:
+        eff_cfg = config if config is not None else _load_config_fast(eff_root)
+        eff_db = _resolve_db_cached(eff_root, eff_cfg, ensure_exclude=False)
+    try:
+        os.stat(f"{eff_db}.mailbox_open")
+    except OSError:
+        return {}
+    hint = _check_unread_mailbox_hint_fast(eff_db, cid, require_sidecar=True, root_cid=root_cid)
+    if not hint:
+        return {}
+    return {"additionalContext": hint}

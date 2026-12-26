@@ -54,22 +54,38 @@ re-runs update cleanly without overwriting user instructions.
 
 ## Distribution Profiles & Startup Latency
 
-`conv-mesh` ships in two distribution profiles from the same pure-stdlib codebase:
+`conv-mesh` ships three distribution flavors from the same pure-stdlib codebase:
 
-- **Profile A (OS-Targeted Vendored Plugin Bundles, `-I -S -O`, `< 75 ms` target):**
+- **Universal Marketplace Bundle (`conv-mesh-plugin-marketplace.zip`):**
+  Single cross-OS plugin archive (Windows, macOS, Linux; also stageable for a
+  self-contained `marketplace` Git branch via `build_plugin_zips.py --stage-marketplace-dir`)
+  requiring Node.js 18+ and Python 3.11+ on `PATH`, using zero-dependency Node
+  ESM `./scripts/launch.mjs` and vendored Python under `scripts/_vendor/`:
+  - Hooks (`hooks.json`): tightly matched `PreToolUse` / `PostToolUse` plus flat
+    `PreInvocation` (`conv-mesh-wakeup`) and `Stop` (`conv-mesh-cleanup`) via
+    `node ./scripts/launch.mjs <mode>`. Idle `PreInvocation` (no `.mailbox_open`
+    sidecar), `Stop` (no `mesh.db`), and safe `PostToolUse` idle paths return `{}`
+    in Node without spawning Python.
+  - MCP server (`mcp_config.json`): `node "${PLUGIN_ROOT}/scripts/launch.mjs" mcp`
+    (with `title` and `annotations` metadata across all 11 tools).
+  - Discovers Python `>= 3.11` automatically (`CONV_MESH_PYTHON`, `py -3`,
+    `python`, `python3`, skipping Windows Store stubs) and caches the resolved
+    direct `sys.executable` path in `${PLUGIN_DATA}/python_bin.json`
+    (eliminating the Windows `py.exe` launcher hop on subsequent invocations).
+- **Profile A (OS-Targeted Direct-Python Plugin Bundles, `-I -S -O -X utf8`, `< 75 ms` target):**
   `conv-mesh-plugin-win.zip` and `conv-mesh-plugin-unix.zip` invoke Python directly
-  with `-I -S -O`:
-  - Windows hooks (`hooks.json`): `py -3 -I -S -O "./hooks/run_hook.py" pretool`
-  - Unix/macOS hooks (`hooks.json`): `python3 -I -S -O "./hooks/run_hook.py" pretool`
-  - MCP server (`mcp_config.json`): `py -3 -I -S -O "${PLUGIN_ROOT}/mcp/run_server.py"`
-    (Windows) or `python3 -I -S -O "${PLUGIN_ROOT}/mcp/run_server.py"` (Unix).
-  Hooks use relative `./hooks/run_hook.py` because plugin hosts execute hook
-  commands from the plugin root without interpolating `${PLUGIN_ROOT}` inside
-  shell strings, while `mcp_config.json` expands `${PLUGIN_ROOT}` in `args`.
-  Skipping `site.py` (`-S`) and assertions (`-O`) avoids `console_scripts`
-  wrapper hops, measuring `63.870 ms` RO P50 (`68.025 ms` P95 / `70.150 ms` P99;
-  `8.75%` faster than `69.993 ms` default Python) on Windows AMD64. On Windows
-  without `py -3`, replace `py -3` with `python`.
+  with `-I -S -O -X utf8` (and `-u` for MCP) using `vendor/conv_mesh/`:
+  - Windows hooks (`hooks.json`): `py -3 -I -S -O -X utf8 "./scripts/run_hook.py" <mode>`
+  - Unix/macOS hooks (`hooks.json`): `python3 -I -S -O -X utf8 "./scripts/run_hook.py" <mode>`
+  - MCP server (`mcp_config.json`): `py -3 -I -S -O -X utf8 -u "${PLUGIN_ROOT}/scripts/run_server.py"`
+    (Windows) or `python3 -I -S -O -X utf8 -u "${PLUGIN_ROOT}/scripts/run_server.py"` (Unix).
+  Hooks use relative `./scripts/run_hook.py` (or `./scripts/launch.mjs`) because
+  plugin hosts execute hook commands from the plugin root without interpolating
+  `${PLUGIN_ROOT}` inside shell strings, while `mcp_config.json` expands
+  `${PLUGIN_ROOT}` in `args`. Skipping `site.py` (`-S`) and assertions (`-O`)
+  avoids `console_scripts` wrapper hops, measuring `63.870 ms` RO P50 (`68.025 ms`
+  P95 / `70.150 ms` P99; `8.75%` faster than `69.993 ms` default Python) on
+  Windows AMD64. On Windows without `py -3`, replace `py -3` with `python`.
 - **Profile B (Standard Python Package via `pip` / `pipx` / `uv tool`):**
   Exposes `conv-mesh-mcp`, `conv-mesh-hook`, and `conv-mesh-triage`.
   1. **Windows `console_scripts` latency:** `.exe` wrappers initialize `site.py`
@@ -77,4 +93,4 @@ re-runs update cleanly without overwriting user instructions.
   2. **GUI `PATH` isolation:** Desktop hosts launched outside a login shell often
      omit `~/.local/bin` or virtualenv `Scripts/`. Pass `--resolve-paths` to
      `conv-mesh-hook init` to bake absolute entrypoints (or `-I -S -O`
-     `sys.executable` module fallbacks), or use Profile A plugin ZIPs.
+     `sys.executable` module fallbacks), or use Marketplace / Profile A plugin ZIPs.

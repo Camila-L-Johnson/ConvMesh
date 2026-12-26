@@ -360,6 +360,14 @@ def _build_check_entry(
     return entry
 
 
+_PROFILE_A_HOOK_TOKENS: Tuple[str, ...] = (
+    "./hooks/run_hook.py",
+    "./scripts/run_hook.py",
+    "./scripts/launch.mjs",
+    "run_hook.py",
+)
+
+
 def _inspect_hook_configs(root: Path) -> Tuple[bool, bool, List[str]]:
     found_any = False
     found_fast = False
@@ -372,10 +380,12 @@ def _inspect_hook_configs(root: Path) -> Tuple[bool, bool, List[str]]:
             raw = fp.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        if "conv-mesh-hook" in raw or "run_hook.py" in raw:
+        raw_norm = raw.replace("\\", "/")
+        has_profile_a = any(tok in raw_norm for tok in _PROFILE_A_HOOK_TOKENS)
+        if "conv-mesh-hook" in raw_norm or has_profile_a:
             found_any = True
             sources.append(rel)
-            if ("-S" in raw and "-O" in raw) or "run_hook.py" in raw:
+            if ("-S" in raw_norm and "-O" in raw_norm) or has_profile_a:
                 found_fast = True
     return found_any, found_fast, sources
 
@@ -400,8 +410,11 @@ def _inspect_mcp_configs(root: Path) -> Tuple[bool, List[str]]:
 def _inspect_installed_skills_and_rules(root: Path) -> Tuple[bool, List[str]]:
     found: List[str] = []
     for rel in (
+        ".agents/skills/conv-mesh/SKILL.md",
         ".agents/skills/conv_mesh/SKILL.md",
+        ".claude/skills/conv-mesh/SKILL.md",
         ".claude/skills/conv_mesh/SKILL.md",
+        ".gemini/skills/conv-mesh/SKILL.md",
         ".gemini/skills/conv_mesh/SKILL.md",
         ".cursor/rules/conv-mesh.mdc",
     ):

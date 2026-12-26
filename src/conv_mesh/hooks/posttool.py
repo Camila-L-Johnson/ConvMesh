@@ -25,6 +25,8 @@ from conv_mesh.hooks.pretool import (
     _normalize_rel_cached,
     _resolve_db_cached,
     _resolve_workspace_cached,
+    _resolve_workspace_optional_cached,
+    _to_sqlite_ro_uri,
     is_lease_mesh_enabled,
 )
 from conv_mesh.hooks.wire_adapter import is_command_tool, is_file_edit_tool, normalize_hook_input
@@ -32,6 +34,7 @@ from conv_mesh.paths import (
     _is_hard_exclusive_manifest,
     _validate_ttl_ns,
     compute_file_sha256 as _compute_file_sha256,
+    is_plugin_root_path,
     resolve_disk_target as _resolve_disk_target,
 )
 
@@ -419,6 +422,277 @@ def _refresh_or_release_file_leases(
             )
 
 
+def _fast_sqlite_release_hook_leases_on_error(
+    db_path: Path,
+    worktree_id: str,
+    repo_files: List[str],
+    owner_cid: str,
+    *,
+    project_root: Path,
+) -> bool:
+    if not db_path.is_file():
+        return True
+    rels = [_normalize_rel_cached(tf, project_root) for tf in repo_files]
+    rels = [r for r in rels if r]
+    if not rels:
+        return True
+    sqlite3 = sys.modules.get("sqlite3")
+    if sqlite3 is None:
+        import _sqlite3 as sqlite3  # type: ignore[no-redef]
+    conn: Any = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        _apply_fast_wal_no_ckpt(sqlite3, conn)
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("BEGIN IMMEDIATE")
+        for rel in rels:
+            row = conn.execute(
+                "SELECT owner_cid, intent_summary FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ?",
+                (worktree_id, rel),
+            ).fetchone()
+            if row is None or str(row[0] or "") != owner_cid:
+                continue
+            intent = str(row[1] or "")
+            if not intent.startswith("[hook]"):
+                continue
+            conn.execute(
+                "DELETE FROM file_leases WHERE worktree_id = ? AND canonical_rel_path = ? AND owner_cid = ?",
+                (worktree_id, rel, owner_cid),
+            )
+        conn.execute("COMMIT")
+        return True
+    except Exception:
+        if conn is not None and conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _release_hook_file_leases_on_error(
+    backend: Any,
+    repo_files: List[str],
+    owner_cid: str,
+    *,
+    project_root: Path,
+    config: ConvMeshConfig,
+) -> None:
+    cur_ns = time.time_ns()
+    wt_id = str(getattr(backend, "worktree_id", "main") or "main")
+    norm_rels = {_normalize_rel_cached(tf, project_root) for tf in repo_files}
+    norm_rels.discard("")
+    if not norm_rels:
+        return
+    try:
+        snap = backend.status_snapshot(now_ns=cur_ns)
+    except Exception:
+        return
+    if not isinstance(snap, dict):
+        return
+    for coll in ("manifests", "advisory_files"):
+        for row in snap.get(coll) or ():
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("worktree_id") or "main") != wt_id:
+                continue
+            rel = str(row.get("canonical_rel_path") or "")
+            if rel not in norm_rels:
+                continue
+            if str(row.get("owner_cid") or "") != owner_cid:
+                continue
+            intent = str(row.get("intent_summary") or "")
+            if not intent.startswith("[hook]"):
+                continue
+            try:
+                if coll == "manifests" or _is_hard_exclusive_manifest(rel, config.effective_manifests):
+                    backend.release_manifest(rel, owner_cid, now_ns=cur_ns)
+                else:
+                    backend.release_advisory_file(rel, owner_cid, release=True, now_ns=cur_ns)
+            except Exception:
+                pass
+
+
+def _has_hook_owned_state_ro(
+    db_path: Path,
+    worktree_id: str,
+    cid: str,
+    table_prefix: str = "mesh_",
+) -> bool:
+    sqlite3 = sys.modules.get("sqlite3")
+    if sqlite3 is None:
+        import _sqlite3 as sqlite3  # type: ignore[no-redef]
+    slots_tbl = f"{table_prefix}slots"
+    conn: Any = None
+    try:
+        conn = sqlite3.connect(_to_sqlite_ro_uri(db_path), uri=True, timeout=1.0)
+        try:
+            f_row = conn.execute(
+                "SELECT 1 FROM file_leases WHERE worktree_id = ? AND owner_cid = ? AND intent_summary LIKE '[hook]%' LIMIT 1",
+                (worktree_id, cid),
+            ).fetchone()
+            if f_row is not None:
+                return True
+        except Exception:
+            pass
+        try:
+            s_rows = conn.execute(
+                f"SELECT pid, mode, intent_summary FROM {slots_tbl} WHERE health_state = 'HELD' AND owner_cid = ?",
+                (cid,),
+            ).fetchall()
+            cur_pid = os.getpid()
+            for r_pid, r_mode, r_intent in s_rows:
+                if str(r_mode or "").upper() == "SHARED_PARENT":
+                    continue
+                if int(r_pid or 0) not in (0, cur_pid):
+                    continue
+                if str(r_intent or "").startswith("[hook]"):
+                    return True
+        except Exception:
+            pass
+        return False
+    except Exception:
+        return True
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def handle_stop(
+    payload: Any,
+    *,
+    project_root: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
+    config: Optional[ConvMeshConfig] = None,
+    backend: Any = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {}
+    norm = normalize_hook_input(payload, default_event="Stop")
+    cid = norm["conversation_id"]
+    if not cid:
+        return {}
+    if project_root is not None:
+        eff_root = _fast_resolve_path(project_root)
+    else:
+        eff_root = _resolve_workspace_optional_cached(
+            target_file="",
+            cwd_hint=norm["cwd_hint"],
+            workspace_paths=norm["workspace_paths"],
+        )
+        if eff_root is None or is_plugin_root_path(eff_root):
+            return {}
+    eff_cfg = config if config is not None else _load_config_fast(eff_root)
+    eff_db = _fast_resolve_path(db_path) if db_path is not None else _resolve_db_cached(eff_root, eff_cfg, ensure_exclude=False)
+    if backend is None and _is_sqlite_fast_eligible(None, eff_cfg):
+        if not eff_db.is_file():
+            return {}
+        wt_id_fast = _fast_worktree_id(eff_root)
+        eff_prefix = str(getattr(eff_cfg, "table_prefix", "mesh_") or "mesh_").strip() or "mesh_"
+        if not _has_hook_owned_state_ro(eff_db, wt_id_fast, cid, eff_prefix):
+            return {}
+
+    eff_cfg = _ensure_full_config(eff_root, eff_cfg)
+    eff_hp: Any = None
+    if getattr(eff_cfg, "trusted", False) and getattr(eff_cfg, "health_provider", ""):
+        from conv_mesh.health import create_default_health_provider
+
+        try:
+            eff_hp = create_default_health_provider(config=eff_cfg)
+        except Exception:
+            eff_hp = None
+
+    if backend is not None:
+        eff_backend = backend
+    else:
+        eff_backend = _get_cached_backend(
+            db_path=eff_db,
+            project_root=eff_root,
+            config=eff_cfg,
+            health_provider=eff_hp,
+        )
+
+    try:
+        snap = eff_backend.status_snapshot()
+    except Exception:
+        return {}
+    if not isinstance(snap, dict):
+        return {}
+
+    wt_id = str(getattr(eff_backend, "worktree_id", "main") or "main")
+    for row in snap.get("advisory_files") or ():
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("worktree_id") or "main") != wt_id:
+            continue
+        if str(row.get("owner_cid") or "") != cid:
+            continue
+        if not str(row.get("intent_summary") or "").startswith("[hook]"):
+            continue
+        rel = str(row.get("canonical_rel_path") or "")
+        if rel:
+            try:
+                eff_backend.release_advisory_file(rel, cid, release=True)
+            except Exception:
+                pass
+
+    for row in snap.get("manifests") or ():
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("worktree_id") or "main") != wt_id:
+            continue
+        if str(row.get("owner_cid") or "") != cid:
+            continue
+        if not str(row.get("intent_summary") or "").startswith("[hook]"):
+            continue
+        rel = str(row.get("canonical_rel_path") or "")
+        if rel:
+            try:
+                eff_backend.release_manifest(rel, cid)
+            except Exception:
+                pass
+
+    cur_pid = os.getpid()
+    for slot in snap.get("slots") or ():
+        if not isinstance(slot, dict):
+            continue
+        if str(slot.get("health_state") or "") != "HELD":
+            continue
+        if str(slot.get("mode") or "").upper() == "SHARED_PARENT":
+            continue
+        if str(slot.get("owner_cid") or "") != cid:
+            continue
+        if int(slot.get("pid") or 0) not in (0, cur_pid):
+            continue
+        if not str(slot.get("intent_summary") or "").startswith("[hook]"):
+            continue
+        slot_key = str(slot.get("slot_key") or "").strip()
+        if slot_key:
+            try:
+                _release_hook_slot_safe(
+                    eff_backend,
+                    slot_key,
+                    cid,
+                    has_error=False,
+                    health_provider=eff_hp,
+                    config=eff_cfg,
+                )
+            except Exception:
+                pass
+
+    return {}
+
+
 def handle_post_tool_use(
     payload: Any,
     *,
@@ -454,11 +728,13 @@ def handle_post_tool_use(
         eff_root = _fast_resolve_path(project_root)
     else:
         primary = target_files[0] if target_files else ""
-        eff_root = _resolve_workspace_cached(
+        eff_root = _resolve_workspace_optional_cached(
             target_file=primary,
             cwd_hint=cwd_hint,
             workspace_paths=ws_paths,
         )
+        if eff_root is None or is_plugin_root_path(eff_root):
+            return {}
 
     eff_cfg = config if config is not None else _load_config_fast(eff_root, force_full=(policy is not None))
     eff_lease_enabled = is_lease_mesh_enabled() if lease_mesh_enabled is None else bool(lease_mesh_enabled)
@@ -587,6 +863,38 @@ def handle_post_tool_use(
                 cid,
                 explicit_rel=explicit_release,
                 auto_rel=auto_rel,
+                project_root=eff_root,
+                config=eff_cfg,
+            )
+    elif has_error and eff_lease_enabled:
+        eff_db = _fast_resolve_path(db_path) if db_path is not None else _resolve_db_cached(eff_root, eff_cfg, ensure_exclude=False)
+        handled_err = False
+        if _is_sqlite_fast_eligible(backend, eff_cfg):
+            wt_id = _fast_worktree_id(eff_root)
+            handled_err = _fast_sqlite_release_hook_leases_on_error(
+                eff_db,
+                wt_id,
+                repo_targets,
+                cid,
+                project_root=eff_root,
+            )
+        if not handled_err:
+            eff_cfg = _ensure_full_config(eff_root, eff_cfg)
+            if backend is not None:
+                eff_backend = backend
+            elif backend_factory is not None:
+                eff_backend = backend_factory()
+            else:
+                eff_backend = _get_cached_backend(
+                    db_path=eff_db,
+                    project_root=eff_root,
+                    config=eff_cfg,
+                    health_provider=health_provider,
+                )
+            _release_hook_file_leases_on_error(
+                eff_backend,
+                repo_targets,
+                cid,
                 project_root=eff_root,
                 config=eff_cfg,
             )

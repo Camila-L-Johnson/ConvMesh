@@ -280,14 +280,20 @@ class TestNonMathConsumerRemediations(unittest.TestCase):
         from conv_mesh.paths import resolve_git_common_dir
         from conv_mesh.workspace_audit import audit_workspace, detect_repo_stacks
 
-        for fname in ("hooks.win.json", "hooks.unix.json"):
+        for fname in ("hooks.json", "hooks.win.json", "hooks.unix.json"):
             doc = json.loads((PKG_ROOT / "plugin_bundle" / fname).read_text(encoding="utf-8"))
             for section in ("conv-mesh-pretool", "conv-mesh-posttool"):
                 for entries in doc[section].values():
                     for item in entries:
                         matcher = str(item.get("matcher", ""))
-                        self.assertEqual(matcher, "")
-                        re.compile(matcher)
+                        self.assertTrue(matcher, f"{fname}:{section} missing tight tool matcher")
+                        pat = re.compile(matcher)
+                        self.assertIsNotNone(pat.fullmatch("run_command"))
+                        self.assertIsNotNone(pat.fullmatch("edit_file"))
+                        self.assertIsNotNone(pat.fullmatch("write_file"))
+                        self.assertIsNone(pat.fullmatch("read_file"))
+            self.assertIsInstance(doc["conv-mesh-wakeup"]["PreInvocation"], list)
+            self.assertIsInstance(doc["conv-mesh-cleanup"]["Stop"], list)
 
         repo = _init_git_repo(self.tmp_root / "repo_audit_cli")
         sub = repo / "packages" / "frontend"

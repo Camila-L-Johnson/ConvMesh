@@ -37,14 +37,17 @@ Apply these model-agnostic habits in every IDE.
 
 ## 3. Measure Context Discipline
 
-Check your session's KV-cache preservation and estimated injected hook context
-with:
+Inspect your session's KV-cache preservation and estimated injected hook context
+directly with `mesh_status` or the Metrics tab of the 4-panel dashboard
+(`mesh_open_panel`).
+
+If you also install the optional CLI (`pipx install conv-mesh`), you can run
+terminal reports and prompt-budget audits:
 
 ```sh
 conv-mesh-hook metrics . --format markdown
+conv-mesh-hook audit .
 ```
 
 Target `prefix_preserved_turns_pct >= 90%` on steady-state sessions and keep
-`conv-mesh-hook audit .` green on the `instruction_prompt_budget` check.
-Profile A plugin fallback (without `pip install`): use `mesh_status` or
-`python -I -S -O "$PLUGIN_ROOT/hooks/run_hook.py" metrics . --format markdown`.
+`instruction_prompt_budget` green.

@@ -14,12 +14,12 @@ SKILLS_DIR = COMMUNITY_ROOT / "skills"
 
 # Ordered tuple of (skill_slug, directory_name)
 SKILL_SPECS: Tuple[Tuple[str, str], ...] = (
-    ("conv-mesh", "conv_mesh"),
-    ("conv-mesh-worktree-flow", "conv_mesh_worktree_flow"),
-    ("conv-mesh-workspace-audit", "conv_mesh_workspace_audit"),
-    ("conv-mesh-perf-triage", "conv_mesh_perf_triage"),
-    ("conv-mesh-context-hygiene", "conv_mesh_context_hygiene"),
-    ("conv-mesh-safe-handoff", "conv_mesh_safe_handoff"),
+    ("conv-mesh", "conv-mesh"),
+    ("conv-mesh-worktree-flow", "conv-mesh-worktree-flow"),
+    ("conv-mesh-workspace-audit", "conv-mesh-workspace-audit"),
+    ("conv-mesh-perf-triage", "conv-mesh-perf-triage"),
+    ("conv-mesh-context-hygiene", "conv-mesh-context-hygiene"),
+    ("conv-mesh-safe-handoff", "conv-mesh-safe-handoff"),
 )
 
 SKILL_NAMES: Tuple[str, ...] = tuple(slug for slug, _ in SKILL_SPECS)
@@ -41,7 +41,7 @@ _COMPACT_RULE_BODY = (
 
 
 def resolve_skill_dir_name(name: str) -> str:
-    clean = str(name or "").strip().lower()
+    clean = str(name or "").strip().lower().replace("_", "-")
     if clean in _SLUG_TO_DIR:
         return _SLUG_TO_DIR[clean]
     if clean in _DIR_TO_SLUG:

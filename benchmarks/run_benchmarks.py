@@ -357,7 +357,7 @@ def run_axis1_hook_startup(work_dir: Path, *, quick: bool = False) -> Dict[str, 
     env = _clean_bench_env(plugin_data)
     env["CONV_MESH_DB_PATH"] = str(db_path)
 
-    launcher = BUNDLE_DIR / "hooks" / "run_hook.py"
+    launcher = BUNDLE_DIR / "scripts" / "run_hook.py"
     ro_payload = {
         "tool_name": "read_file",
         "tool_input": {"path": str(repo / "app.py")},

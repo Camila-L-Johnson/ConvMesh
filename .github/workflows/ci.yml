@@ -48,10 +48,86 @@ jobs:
           conv-mesh-hook audit . --markdown
           python -c "from pathlib import Path; import conv_mesh.mcp.server as s; assert s.APP_HTML_PATH.is_file(); skills = list((Path(s.__file__).resolve().parents[1] / 'community' / 'skills').glob('*/SKILL.md')); assert len(skills) == 6, skills"
 
-      - name: Verify Profile A ZIP build and benchmark quick smoke (Python 3.11+)
+      - name: Verify Profile A ZIP build, staged Marketplace tree, and benchmark quick smoke (Python 3.11+)
         run: |
-          python scripts/build_plugin_zips.py --out-dir dist_plugins --write-checksums --verify --json
+          python scripts/build_plugin_zips.py --out-dir dist_plugins --stage-marketplace-dir dist_marketplace --write-checksums --verify --json
           python benchmarks/run_benchmarks.py --quick --markdown
+
+      - name: Smoke-test staged Marketplace plugin launcher (Node -> Python)
+        shell: bash
+        run: |
+          if command -v node >/dev/null 2>&1; then
+            node --version
+            python - <<'PY'
+          import json, os, subprocess, tempfile
+          from pathlib import Path
+
+          stage = Path("dist_marketplace").resolve()
+          with tempfile.TemporaryDirectory(prefix="cm_ci_mkt_") as td:
+              repo = Path(td) / "repo"
+              data = Path(td) / "data"
+              repo.mkdir()
+              data.mkdir()
+              env = {
+                  k: v
+                  for k, v in os.environ.items()
+                  if k != "PYTHONPATH" and not k.startswith("CONV_MESH_")
+              }
+              env["PLUGIN_ROOT"] = str(stage)
+              env["PLUGIN_DATA"] = str(data)
+              cases = [
+                  (
+                      "pretool",
+                      {
+                          "conversationId": "ci-1",
+                          "cwd": str(repo),
+                          "workspacePaths": [str(repo)],
+                          "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+                      },
+                      "allow",
+                  ),
+                  (
+                      "preinvocation",
+                      {
+                          "conversationId": "ci-1",
+                          "cwd": str(repo),
+                          "workspacePaths": [str(repo)],
+                          "invocationNum": 0,
+                      },
+                      None,
+                  ),
+                  (
+                      "stop",
+                      {
+                          "conversationId": "ci-1",
+                          "cwd": str(repo),
+                          "workspacePaths": [str(repo)],
+                          "terminationReason": "NO_TOOL_CALL",
+                      },
+                      None,
+                  ),
+              ]
+              for mode, payload, expected_dec in cases:
+                  proc = subprocess.run(
+                      ["node", "./scripts/launch.mjs", mode],
+                      cwd=str(stage),
+                      env=env,
+                      input=json.dumps(payload, allow_nan=False),
+                      capture_output=True,
+                      text=True,
+                      timeout=20,
+                      check=False,
+                  )
+                  assert proc.returncode == 0, f"{mode} rc={proc.returncode} err={proc.stderr}"
+                  assert "ModuleNotFoundError" not in proc.stderr, proc.stderr
+                  out = json.loads(proc.stdout)
+                  if expected_dec is not None:
+                      assert out.get("decision") == expected_dec, out
+                  else:
+                      assert isinstance(out, dict), out
+              print("MARKETPLACE_NODE_SMOKE_OK")
+          PY
+          fi
 
   wheel-clean-install:
     timeout-minutes: 15

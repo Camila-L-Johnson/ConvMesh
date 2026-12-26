@@ -250,6 +250,23 @@ def _norm_path_key(path: Path) -> str:
     return resolved.lower() if sys.platform == "win32" else resolved
 
 
+def is_plugin_root_path(path: Path | str) -> bool:
+    raw_root = os.environ.get("PLUGIN_ROOT", "").strip()
+    if not raw_root:
+        return False
+    try:
+        cand_key = _norm_path_key(Path(path).expanduser())
+        root_key = _norm_path_key(Path(raw_root).expanduser())
+    except OSError:
+        return False
+    if not root_key:
+        return False
+    if cand_key == root_key:
+        return True
+    prefix = root_key if root_key.endswith("/") else (root_key + "/")
+    return cand_key.startswith(prefix)
+
+
 def plugin_data_dir() -> Path:
     for env_key in ("PLUGIN_DATA", "CONV_MESH_DATA_DIR"):
         raw = os.environ.get(env_key, "").strip()
@@ -294,11 +311,11 @@ def _walk_up_for_marker(start_raw: str) -> Optional[Path]:
     return None
 
 
-def resolve_workspace_root(
+def resolve_workspace_root_optional(
     target_file: str = "",
     cwd_hint: str = "",
     workspace_paths: Sequence[str] = (),
-) -> Path:
+) -> Optional[Path]:
     env_root = os.environ.get("CONV_MESH_PROJECT_ROOT", "").strip()
     if env_root:
         try:
@@ -306,39 +323,69 @@ def resolve_workspace_root(
         except OSError:
             pass
 
+    saw_plugin_hint = False
+
     if target_file:
-        found = _walk_up_for_marker(target_file)
-        if found is not None:
-            return found
+        if is_plugin_root_path(target_file):
+            saw_plugin_hint = True
+        else:
+            found = _walk_up_for_marker(target_file)
+            if found is not None and not is_plugin_root_path(found):
+                return found
 
     if cwd_hint:
-        found = _walk_up_for_marker(cwd_hint)
-        if found is not None:
-            return found
+        if is_plugin_root_path(cwd_hint):
+            saw_plugin_hint = True
+        else:
+            found = _walk_up_for_marker(cwd_hint)
+            if found is not None and not is_plugin_root_path(found):
+                return found
 
     for wp in workspace_paths or ():
         wp_str = str(wp or "").strip()
         if not wp_str:
             continue
+        if is_plugin_root_path(wp_str):
+            saw_plugin_hint = True
+            continue
         found = _walk_up_for_marker(wp_str)
-        if found is not None:
+        if found is not None and not is_plugin_root_path(found):
             return found
         try:
             wp_path = Path(wp_str).expanduser().resolve()
-            if wp_path.is_dir():
+            if wp_path.is_dir() and not is_plugin_root_path(wp_path):
                 return wp_path
         except OSError:
             continue
 
-    if cwd_hint:
+    if cwd_hint and not is_plugin_root_path(cwd_hint):
         try:
             cwd_p = Path(cwd_hint).expanduser().resolve()
-            if cwd_p.is_dir():
+            if cwd_p.is_dir() and not is_plugin_root_path(cwd_p):
                 return cwd_p
         except OSError:
             pass
 
-    return Path.cwd().resolve()
+    if saw_plugin_hint:
+        return None
+
+    cwd_res = Path.cwd().resolve()
+    if is_plugin_root_path(cwd_res):
+        return None
+    return cwd_res
+
+
+def resolve_workspace_root(
+    target_file: str = "",
+    cwd_hint: str = "",
+    workspace_paths: Sequence[str] = (),
+) -> Path:
+    found = resolve_workspace_root_optional(
+        target_file=target_file,
+        cwd_hint=cwd_hint,
+        workspace_paths=workspace_paths,
+    )
+    return found if found is not None else Path.cwd().resolve()
 
 
 def _is_reparse_point(path: Path) -> bool:
@@ -929,6 +976,61 @@ def ensure_git_info_exclude(git_common_dir: Optional[Path]) -> bool:
         return False
 
 
+def _is_conv_mesh_storage_writable(git_common_dir: Path) -> bool:
+    if _is_reparse_point(git_common_dir) or _has_reparse_conv_mesh_storage(git_common_dir):
+        return False
+    cm_dir = git_common_dir / "conv-mesh"
+    probe_suffix = f"{os.getpid()}_{os.urandom(4).hex()}"
+    if cm_dir.exists():
+        if not cm_dir.is_dir():
+            return False
+        if sys.platform != "win32" and not os.access(str(cm_dir), os.W_OK | os.X_OK):
+            return False
+        mesh_db = cm_dir / "mesh.db"
+        try:
+            if mesh_db.exists():
+                if not mesh_db.is_file() or not os.access(str(mesh_db), os.W_OK):
+                    return False
+        except OSError:
+            return False
+        probe_file = cm_dir / f".cm_wprobe_{probe_suffix}.tmp"
+        fd: Optional[int] = None
+        try:
+            fd = os.open(str(probe_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            fd = None
+            return True
+        except OSError:
+            return False
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                if probe_file.exists():
+                    probe_file.unlink()
+            except OSError:
+                pass
+    if not git_common_dir.is_dir():
+        return False
+    if sys.platform != "win32" and not os.access(str(git_common_dir), os.W_OK | os.X_OK):
+        return False
+    probe_dir = git_common_dir / f".cm_dprobe_{probe_suffix}"
+    try:
+        probe_dir.mkdir(parents=False, exist_ok=False)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            if probe_dir.is_dir():
+                probe_dir.rmdir()
+        except OSError:
+            pass
+
+
 def resolve_db_path(
     project_root: Optional[Path | str] = None,
     *,
@@ -947,8 +1049,11 @@ def resolve_db_path(
             return Path(cfg_db).expanduser().resolve()
     eff_root = Path(project_root).resolve() if project_root is not None else resolve_workspace_root()
     info = resolve_git_common_dir(eff_root)
-    if ensure_exclude and info.is_git_repo and info.git_common_dir is not None:
-        ensure_git_info_exclude(info.git_common_dir)
+    if info.is_git_repo and info.git_common_dir is not None:
+        if not _is_conv_mesh_storage_writable(info.git_common_dir):
+            return (plugin_data_dir() / "workspaces" / info.repo_hash[:16] / "mesh.db").resolve()
+        if ensure_exclude:
+            ensure_git_info_exclude(info.git_common_dir)
     return info.default_db_path
 
 

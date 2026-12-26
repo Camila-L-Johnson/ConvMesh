@@ -13,7 +13,10 @@ hardware contention.
 
 ## 1. Run Read-Only Diagnostics First
 
-Execute the read-only workspace audit (never modifies repository files):
+Marketplace plugin users can inspect live readiness, hotspots, and trust posture
+directly with `mesh_status` and `mesh_open_panel`. For the offline 0-100 CLI
+scorer (`audit`, `init`, `doctor`), install the optional `pipx install conv-mesh`
+CLI package and run read-only diagnostics (never modifies repository files):
 
 ```sh
 conv-mesh-hook audit . --markdown --explain
@@ -56,7 +59,3 @@ Note: `audit` is strictly repo-hermetic (Goose global `~/.config/goose/config.ya
    ```
 3. Verify environment readiness with `conv-mesh-hook doctor .` and re-run
    `conv-mesh-hook audit . --markdown` to confirm score improvement.
-
-Profile A plugin fallback (without `conv-mesh-hook` on `PATH`): substitute
-`python -I -S -O "$PLUGIN_ROOT/hooks/run_hook.py"` for `conv-mesh-hook` on any
-`audit`, `init`, `doctor`, or `trust` command above.

@@ -1,0 +1,48 @@
+{
+  "conv-mesh-pretool": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/launch.mjs pretool",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "conv-mesh-posttool": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/launch.mjs posttool",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "conv-mesh-wakeup": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/launch.mjs preinvocation",
+        "timeout": 5
+      }
+    ]
+  },
+  "conv-mesh-cleanup": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/launch.mjs stop",
+        "timeout": 5
+      }
+    ]
+  }
+}
